@@ -579,7 +579,6 @@ bool WalletImpl::create(const std::string &path, const std::string &password, co
     crypto::secret_key recovery_val, secret_key;
     try {
         recovery_val = m_wallet->generate(path, password, secret_key, /* recover */ false, non_deterministic, create_address_file);
-        m_password = password;
         clearStatus();
     } catch (const std::exception &e) {
         LOG_ERROR("Error creating wallet: " << e.what());
@@ -770,7 +769,6 @@ bool WalletImpl::recoverFromKeysWithPassword(const std::string &path,
         setStatusCritical(string(tr("failed to generate new wallet: ")) + e.what());
         return false;
     }
-    m_password = password;
     m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return true;
 }
@@ -862,7 +860,6 @@ bool WalletImpl::recoverFromDevice(const std::string &path, const std::string &p
         setStatusCritical(string(tr("failed to generate new wallet: ")) + e.what());
         return false;
     }
-    m_password = password;
     return true;
 }
 
@@ -886,7 +883,6 @@ bool WalletImpl::createFromPolyseed(const std::string &path, const std::string &
         setStatusCritical(e.what());
         return false;
     }
-    m_password = password;
     m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return true;
 }
@@ -912,9 +908,7 @@ bool WalletImpl::open(const std::string &path, const std::string &password)
             m_rebuildWalletCache = true;
         }
         m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
-        m_wallet->load(path, password);
-
-        m_password = password;
+        m_wallet->load(path, epee::wipeable_string(password));
     } catch (const std::exception &e) {
         LOG_ERROR("Error opening wallet: " << e.what());
         setStatusCritical(e.what());
@@ -959,7 +953,6 @@ bool WalletImpl::recover(const std::string &path,
             // Note to callers of this 'recover' method: Having a need to OVERRIDE the refresh height derived
             // from the Polyseed birthday should be an exception, usually you do NOT set the restore height
             // yourself beforehand if a Polyseed gets used.
-            m_password = password;
         }
         catch (const std::exception &e) {
             setStatusCritical(e.what());
@@ -978,7 +971,6 @@ bool WalletImpl::recover(const std::string &path,
             if (!statusOk())
                 return false;
             m_wallet->generate(path, password, recovery_key, /*recover*/ true, /*non_deterministic*/ false, create_address_file);
-            m_password = password;
         } catch (const std::exception &e) {
             setStatusCritical(e.what());
         }
@@ -1167,23 +1159,23 @@ void WalletImpl::statusWithErrorString(int& status, std::string& errorString, in
         *extendedStatusOut = m_extendedStatus;
 }
 
-bool WalletImpl::setPassword(const std::string &password)
+bool WalletImpl::setPassword(const std::string_view &old_password, const std::string_view &new_password)
 {
     if (checkBackgroundSync("cannot change password"))
         return false;
     clearStatus();
+    if (!verifyPassword(old_password)) {
+        setStatusError(tr("invalid password"));
+        return false;
+    }
     try {
-        m_wallet->change_password(m_wallet->get_wallet_file(), m_password, password);
-        m_password = password;
+        m_wallet->change_password(m_wallet->get_wallet_file(),
+                                  epee::wipeable_string(old_password.data(), old_password.size()),
+                                  epee::wipeable_string(new_password.data(), new_password.size()));
     } catch (const std::exception &e) {
         setStatusError(e.what());
     }
     return statusOk();
-}
-
-const std::string& WalletImpl::getPassword() const
-{
-    return m_password;
 }
 
 bool WalletImpl::setDevicePin(const std::string &pin)
@@ -1300,15 +1292,23 @@ void WalletImpl::stop()
 void WalletImpl::shutdown()
 { m_wallet->shutdown(); }
 
-bool WalletImpl::store(const std::string &path)
+bool WalletImpl::store(const std::string &path,
+                       const optional<std::string_view> &password /* = empty optional */)
 {
     clearStatus();
     try {
         boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         if (path.empty()) {
             m_wallet->store();
+        } else if (password) {
+            if (!verifyPassword(*password)) {
+                setStatusError(tr("invalid password"));
+                return false;
+            }
+            m_wallet->store_to(path, epee::wipeable_string((*password).data(), (*password).size()));
         } else {
-            m_wallet->store_to(path, m_password);
+            setStatusError(tr("saving the wallet to a new path requires a password."));
+            return false;
         }
     } catch (const std::exception &e) {
         LOG_ERROR("Error saving wallet: " << e.what());
@@ -2060,7 +2060,9 @@ string WalletImpl::getMultisigInfo() const {
     return string();
 }
 
-string WalletImpl::makeMultisig(const vector<string>& info, const uint32_t threshold) {
+string WalletImpl::makeMultisig(const vector<string>& info, const uint32_t threshold, const std::string_view &password) {
+    if (!filename().empty() && !verifyPassword(password))
+        return string();
     if (checkBackgroundSync("cannot make multisig"))
         return string();
     try {
@@ -2070,7 +2072,7 @@ string WalletImpl::makeMultisig(const vector<string>& info, const uint32_t thres
             throw runtime_error("Wallet is already multisig");
         }
 
-        return m_wallet->make_multisig(epee::wipeable_string(m_password), info, threshold);
+        return m_wallet->make_multisig(epee::wipeable_string(password.data(), password.size()), info, threshold);
     } catch (const exception& e) {
         LOG_ERROR("Error on making multisig wallet: " << e.what());
         setStatusError(string(tr("Failed to make multisig: ")) + e.what());
@@ -2079,7 +2081,9 @@ string WalletImpl::makeMultisig(const vector<string>& info, const uint32_t thres
     return string();
 }
 
-string WalletImpl::makeMultisigNofNFastNoninteractive(const vector<string>& info) {
+string WalletImpl::makeMultisigNofNFastNoninteractive(const vector<string>& info, const std::string_view &password) {
+    if (!filename().empty() && !verifyPassword(password))
+        return string();
     if (checkBackgroundSync("cannot make multisig"))
         return string();
     try {
@@ -2089,7 +2093,7 @@ string WalletImpl::makeMultisigNofNFastNoninteractive(const vector<string>& info
             throw runtime_error("Wallet is already multisig");
         }
 
-        return m_wallet->multisig_nofn_fast_noninteractive_setup(epee::wipeable_string(m_password), info);
+        return m_wallet->multisig_nofn_fast_noninteractive_setup(epee::wipeable_string(password.data(), password.size()), info);
     } catch (const exception& e) {
         LOG_ERROR("Error on making N-of-N multisig wallet (fast setup): " << e.what());
         setStatusError(string(tr("Failed to make multisig: ")) + e.what());
@@ -2098,12 +2102,14 @@ string WalletImpl::makeMultisigNofNFastNoninteractive(const vector<string>& info
     return string();
 }
 
-std::string WalletImpl::exchangeMultisigKeys(const std::vector<std::string> &info, const bool force_update_use_with_caution /*= false*/) {
+std::string WalletImpl::exchangeMultisigKeys(const std::vector<std::string> &info, const std::string_view &password, const bool force_update_use_with_caution /*= false*/) {
+    if (!filename().empty() && !verifyPassword(password))
+        return string();
     try {
         clearStatus();
         checkMultisigWalletNotReady(m_wallet);
 
-        return m_wallet->exchange_multisig_keys(epee::wipeable_string(m_password), info, force_update_use_with_caution);
+        return m_wallet->exchange_multisig_keys(epee::wipeable_string(password.data(), password.size()), info, force_update_use_with_caution);
     } catch (const exception& e) {
         LOG_ERROR("Error on exchanging multisig keys: " << e.what());
         setStatusError(string(tr("Failed to exchange multisig keys: ")) + e.what());
@@ -2114,11 +2120,12 @@ std::string WalletImpl::exchangeMultisigKeys(const std::vector<std::string> &inf
 
 std::string WalletImpl::getMultisigKeyExchangeBooster(const std::vector<std::string> &info,
     const std::uint32_t threshold,
-    const std::uint32_t num_signers) {
+    const std::uint32_t num_signers,
+    const std::string_view &password) {
     try {
         clearStatus();
 
-        return m_wallet->get_multisig_key_exchange_booster(epee::wipeable_string(m_password), info, threshold, num_signers);
+        return m_wallet->get_multisig_key_exchange_booster(epee::wipeable_string(password.data(), password.size()), info, threshold, num_signers);
     } catch (const exception& e) {
         LOG_ERROR("Error on boosting multisig key exchange: " << e.what());
         setStatusError(string(tr("Failed to boost multisig key exchange: ")) + e.what());
