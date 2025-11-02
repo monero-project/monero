@@ -1,8 +1,8 @@
 package=sodium
-$(package)_version=1.0.18
+$(package)_version=1.0.23
 $(package)_download_path=https://github.com/jedisct1/libsodium/releases/download/$($(package)_version)-RELEASE
 $(package)_file_name=libsodium-$($(package)_version).tar.gz
-$(package)_sha256_hash=6f504490b342a4f8a4c4a02fc9b866cbef8622d5df4e5452b46be121e46636c1
+$(package)_sha256_hash=7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4
 
 define $(package)_set_vars
 $(package)_config_opts=--enable-static --disable-shared
