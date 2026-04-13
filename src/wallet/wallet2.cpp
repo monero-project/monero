@@ -1182,6 +1182,12 @@ wallet_keys_unlocker::wallet_keys_unlocker(wallet2 &w, const epee::wipeable_stri
 
   w.generate_chacha_key_from_password(*password, key);
 
+  std::unique_lock<std::recursive_timed_mutex> key_encryption_lock(w.m_key_encryption_mutex);
+  if (!w.is_key_encryption_enabled())
+  {
+    should_relock = false;
+    return;
+  }
   boost::lock_guard<boost::mutex> lock(lockers_lock);
   wallet2* w_ptr = std::addressof(w);
   if (lockers_per_wallet[w_ptr]++ > 0)
@@ -1206,6 +1212,7 @@ wallet_keys_unlocker::~wallet_keys_unlocker()
 
   try
   {
+    std::unique_lock<std::recursive_timed_mutex> key_encryption_lock(w.m_key_encryption_mutex);
     boost::lock_guard<boost::mutex> lock(lockers_lock);
     wallet2* w_ptr = std::addressof(w);
     if (lockers_per_wallet[w_ptr] == 0)
@@ -1216,7 +1223,6 @@ wallet_keys_unlocker::~wallet_keys_unlocker()
     if (--lockers_per_wallet[w_ptr] > 0)
       return; // there are other unlock-ers for this wallet, do nothing for now
     lockers_per_wallet.erase(w_ptr);
-
     w.encrypt_keys(key);
   }
   catch (...)
@@ -5132,11 +5138,13 @@ void wallet2::setup_keys(const epee::wipeable_string &password)
   crypto::chacha_key key;
   crypto::generate_chacha_key(password.data(), password.size(), key, m_kdf_rounds);
 
+  m_keys_encrypted = false;
   // re-encrypt, but keep viewkey unencrypted
   if (m_ask_password == AskPasswordToDecrypt && !m_unattended && !m_watch_only)
   {
     m_account.encrypt_keys(key);
     m_account.decrypt_viewkey(key);
+    m_keys_encrypted = true;
   }
 
   m_cache_key = derive_cache_key(key, config::HASH_KEY_WALLET_CACHE);
@@ -5790,20 +5798,35 @@ bool wallet2::is_key_encryption_enabled() const
     && !is_background_syncing();
 }
 
+bool wallet2::is_key_encryption_enabled_try_with_lock(std::optional<std::unique_lock<std::recursive_timed_mutex>> &key_encryption_lock_out) const
+{
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex, std::defer_lock);
+  key_encryption_lock_out = std::nullopt;
+  if (lock.try_lock_for(1s))
+    key_encryption_lock_out = std::move(lock);
+  return is_key_encryption_enabled();
+}
+
 void wallet2::encrypt_keys(const crypto::chacha_key &key)
 {
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   verify_password_with_cached_key(key);
+  THROW_WALLET_EXCEPTION_IF(m_keys_encrypted, error::wallet_internal_error, "keys are already encrypted");
 
   m_account.encrypt_keys(key);
   m_account.decrypt_viewkey(key);
+  m_keys_encrypted = true;
 }
 
 void wallet2::decrypt_keys(const crypto::chacha_key &key)
 {
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   verify_password_with_cached_key(key);
+  THROW_WALLET_EXCEPTION_IF(!m_keys_encrypted, error::wallet_internal_error, "keys are already decrypted");
 
   m_account.encrypt_viewkey(key);
   m_account.decrypt_keys(key);
+  m_keys_encrypted = false;
 }
 
 void wallet2::encrypt_keys(const epee::wipeable_string &password)
@@ -6516,7 +6539,7 @@ std::string wallet2::get_multisig_key_exchange_booster(const epee::wipeable_stri
   CHECK_AND_ASSERT_THROW_MES(kex_messages.size() > 0, "No key exchange messages passed in.");
 
   // decrypt account keys
-  std::optional<wallet_keys_unlocker> unlocker(std::in_place, *this, &password);
+  wallet_keys_unlocker unlocker(*this, &password);
 
   // prepare multisig account
   multisig::multisig_account multisig_account;
@@ -8815,7 +8838,8 @@ bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<too
     return false;
   }
 
-  // `do_handle_key_images = true` was (and is) the default behavior, but for more flexibility in the Wallet API it can be turned off now
+  // allows the Wallet API to just parse the tx
+  // then need to handle key images and final verification after receiving user confirmation
   if (do_handle_key_images)
   {
     // import key images
@@ -8824,18 +8848,18 @@ bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<too
 
     // remember key images for this tx, for when we get those txes from the blockchain
     insert_cold_key_images(signed_txs.tx_key_images);
-  }
 
-  try
-  {
-    // extra/redundant validation making sure key images line up
-    for (const auto &ptx : signed_txs.ptx)
-      this->sanity_check_pending_tx(ptx, true, true, std::nullopt, true);
-  }
-  catch (const std::exception &e)
-  {
-    LOG_PRINT_L0("Failed to validate signed transaction (post import): " << e.what());
-    return false;
+    try
+    {
+      // extra/redundant validation making sure key images line up
+      for (const auto &ptx : signed_txs.ptx)
+        this->sanity_check_pending_tx(ptx, true, true, std::nullopt, true);
+    }
+    catch (const std::exception &e)
+    {
+      LOG_PRINT_L0("Failed to validate signed transaction (post import): " << e.what());
+      return false;
+    }
   }
 
   ptx = signed_txs.ptx;
@@ -8998,8 +9022,7 @@ bool wallet2::load_multisig_tx(cryptonote::blobdata s, multisig_tx_set &exported
     LOG_PRINT_L1("Transactions rejected by callback");
     return false;
   }
-  finish_loading_accepted_multisig_tx(exported_txs);
-  return true;
+  return finish_loading_accepted_multisig_tx(exported_txs);
 }
 //----------------------------------------------------------------------------------------------------
 bool wallet2::load_multisig_tx_from_file(const std::string &filename, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func, bool skip_callback /* = false */)
@@ -9026,7 +9049,7 @@ bool wallet2::load_multisig_tx_from_file(const std::string &filename, multisig_t
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs)
+bool wallet2::finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs)
 {
   const bool is_signed = exported_txs.m_signers.size() >= m_multisig_threshold;
   if (is_signed)
@@ -9059,6 +9082,7 @@ void wallet2::finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs)
       }
     }
   }
+  return true;
 }
 //----------------------------------------------------------------------------------------------------
 bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<crypto::hash> &txids)
@@ -14354,7 +14378,7 @@ uint64_t wallet2::import_key_images(const std::vector<std::pair<crypto::key_imag
 
 bool wallet2::import_key_images(std::vector<crypto::key_image> key_images, size_t offset, boost::optional<std::unordered_set<size_t>> selected_transfers)
 {
-  if (key_images.size() + offset > m_transfers.size())
+  if (offset > m_transfers.size() || key_images.size() > m_transfers.size() - offset)
   {
     LOG_PRINT_L1("More key images returned that we know outputs for");
     return false;
@@ -14729,6 +14753,8 @@ void wallet2::start_background_sync()
 
   // Wipe the spend key from memory
   m_account.forget_spend_key();
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
+  m_keys_encrypted = false;
 
   MDEBUG("Background sync started at height " << m_background_sync_data.start_height);
 }
@@ -14791,6 +14817,7 @@ void wallet2::stop_background_sync(const epee::wipeable_string &wallet_password,
   }
   m_background_syncing = false;
 
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   // Set the plaintext spend key
   m_account.set_spend_key(recovered_spend_key);
 

@@ -30,7 +30,7 @@
 
 
 #include "wallet.h"
-#include "device/device.hpp"
+#include "wallet_manager.h"
 #include "crypto/crypto.h"
 #include "enote_details.h"
 #include "device/device.hpp"
@@ -43,13 +43,17 @@
 #include "subaddress.h"
 #include "subaddress_account.h"
 #include "common_defines.h"
+#include "common/notify.h"
 #include "common/util.h"
 #include "multisig/multisig_account.h"
+#include "memwipe.h"
+#include "scope_guard.h"
 
 #include "mnemonics/electrum-words.h"
 #include "mnemonics/english.h"
 #include <algorithm>
 #include "wallet/fee_priority.h"
+#include "wallet/wallet_errors.h"
 #include <boost/format.hpp>
 #include <cstring>
 #include <sstream>
@@ -73,7 +77,7 @@ using namespace cryptonote;
     stop(); \
     m_refreshCV.notify_one(); \
     boost::mutex::scoped_lock lock(m_refreshMutex); \
-    boost::mutex::scoped_lock lock2(m_refreshMutex2); \
+    boost::lock_guard<boost::recursive_mutex> lock2(m_refreshMutex2); \
     const epee::scope_guard scope_exit_handler([&](){ \
         /* m_refreshMutex's still locked here */ \
         if (refresh_enabled) \
@@ -110,8 +114,6 @@ namespace {
     static const int    MAX_REFRESH_INTERVAL_MILLIS = 1000 * 60 * 1;
     // Default refresh interval when connected to remote node
     static const int    DEFAULT_REMOTE_NODE_REFRESH_INTERVAL_MILLIS = 1000 * 10;
-    // Connection timeout 20 sec
-    static const int    DEFAULT_CONNECTION_TIMEOUT_MILLIS = 1000 * 20;
 
     std::string get_default_ringdb_path(cryptonote::network_type nettype)
     {
@@ -217,7 +219,7 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
                      << ", idx: " << subaddr_index);
         // do not signal on received tx if unattended wallet is not synchronized completely
         if (m_listener && (m_wallet->synchronized() || !m_wallet->m_wallet->is_unattended())) {
-            m_listener->moneyReceived(tx_hash, amount - burnt, burnt, enote_pub_key_str, is_change, cryptonote::is_coinbase(tx));
+            m_listener->moneyReceived(tx_hash, amount - burnt, burnt, enote_pub_key_str, is_change, tx.is_coinbase());
             m_listener->updated();
         }
     }
@@ -318,18 +320,12 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
         if (m_listener) {
             auto password = m_listener->onGetPassword(reason);
             if (password) {
-                return boost::optional<epee::wipeable_string>(*password);
+                auto wipeable_pw = boost::optional<epee::wipeable_string>(*password);
+                memwipe(&((*password)[0]), (*password).size());
+                return wipeable_pw;
             }
         }
         return boost::none;
-    }
-
-    virtual void on_pool_tx_removed(const crypto::hash &txid)
-    {
-        std::string txid_hex = epee::string_tools::pod_to_hex(txid);
-        if (m_listener) {
-            m_listener->onPoolTxRemoved(txid_hex);
-        }
     }
 
     WalletListener * m_listener;
@@ -505,7 +501,7 @@ WalletImpl::WalletImpl(NetworkType nettype, uint64_t kdf_rounds, const bool unat
     , m_synchronized(false)
     , m_rebuildWalletCache(false)
     , m_is_connected(false)
-    , m_refreshShouldRescan(false)
+    , m_refreshRescanOptions(0)
     , m_kdf_rounds(kdf_rounds)
 {
     m_wallet.reset(new tools::wallet2(static_cast<cryptonote::network_type>(nettype), kdf_rounds, unattended));
@@ -531,13 +527,14 @@ WalletImpl::~WalletImpl()
 {
 
     LOG_PRINT_L1(__FUNCTION__);
-    m_wallet->callback(NULL);
     // Pause refresh thread - prevents refresh from starting again
     WalletImpl::pauseRefresh(); // Call the method directly (not polymorphically) to protect against UB in destructor.
     // Close wallet - stores cache and stops ongoing refresh operation 
     close(false); // do not store wallet as part of the closing activities
     // Stop refresh thread
     stopRefresh();
+    // Clear callback after refresh thread joined
+    m_wallet->callback(NULL);
 
     if (m_wallet2Callback->getListener()) {
       m_wallet2Callback->getListener()->onSetWallet(nullptr);
@@ -574,13 +571,14 @@ bool WalletImpl::create(const std::string &path, const std::string &password, co
     crypto::secret_key recovery_val, secret_key;
     try {
         recovery_val = m_wallet->generate(path, password, secret_key, /* recover */ false, non_deterministic, create_address_file);
+        m_password = password;
         clearStatus();
     } catch (const std::exception &e) {
         LOG_ERROR("Error creating wallet: " << e.what());
         setStatusCritical(e.what());
         return false;
     }
-
+    m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return true;
 }
 
@@ -676,8 +674,12 @@ bool WalletImpl::recoverFromKeysWithPassword(const std::string &path,
                                  const std::string &language,
                                  const std::string &address_string,
                                  const std::string &viewkey_string,
-                                 const std::string &spendkey_string)
+                                 const std::string &spendkey_string /* = "" */,
+                                 const bool create_address_file /* = false */)
 {
+    clearStatus();
+    m_recoveringFromSeed = true;
+    m_recoveringFromDevice = false;
     cryptonote::address_parse_info info;
     if(!get_account_address_from_str(info, m_wallet->nettype(), address_string))
     {
@@ -746,15 +748,15 @@ bool WalletImpl::recoverFromKeysWithPassword(const std::string &path,
     try
     {
         if (has_spendkey && has_viewkey) {
-            m_wallet->generate(path, password, info.address, spendkey, viewkey);
+            m_wallet->generate(path, password, info.address, spendkey, viewkey, create_address_file);
             LOG_PRINT_L1("Generated new wallet from spend key and view key");
         }
         if(!has_spendkey && has_viewkey) {
-            m_wallet->generate(path, password, info.address, viewkey);
+            m_wallet->generate(path, password, info.address, viewkey, create_address_file);
             LOG_PRINT_L1("Generated new view only wallet from keys");
         }
         if(has_spendkey && !has_viewkey) {
-           m_wallet->generate(path, password, spendkey, /* recover */ true, /* non-deterministic */ false);
+           m_wallet->generate(path, password, spendkey, /* recover */ true, /* non-deterministic */ false, create_address_file);
            setSeedLanguage(language);
            if (!statusOk())
                return false;
@@ -773,31 +775,38 @@ bool WalletImpl::recoverFromKeysWithPassword(const std::string &path,
 
 bool WalletImpl::createFromJson(const std::string &json_file_path, std::string &pw_out)
 {
+    clearStatus();
+    m_recoveringFromSeed = true;
+    m_recoveringFromDevice = false;
     try
     {
         boost::program_options::variables_map vm;
-        boost::program_options::store(
-            boost::program_options::command_line_parser({
-                nettype() == TESTNET ? "--testnet" : nettype() == STAGENET ? "--stagenet" : "",
-            }).options([]{
+        std::vector<std::string> args{
+                "--offline",
+                "--kdf-rounds",
+                std::to_string(m_kdf_rounds),
+            };
+        if (nettype() != MAINNET)
+            args.emplace_back(nettype() == TESTNET ? "--testnet" : "--stagenet");
+        boost::program_options::store(boost::program_options::command_line_parser(args).options([]{
                 boost::program_options::options_description options_description{};
                 tools::wallet2::init_options(options_description);
                 return options_description;
             }()
             ).run(),
-            vm
-        );
+            vm);
         auto r = m_wallet->make_from_json(vm, m_wallet->is_unattended(), json_file_path, /* password_promper */ {});
         if (!r.first) {
-            setStatusError(tr("failed to generate new wallet from json"));
+            setStatusCritical(tr("failed to generate new wallet from json"));
             return false;
         }
         m_wallet = std::move(r.first);
+        m_wallet->callback(m_wallet2Callback.get());
         pw_out = std::string(r.second.password().data(), r.second.password().size());
         LOG_PRINT_L1("Generated new wallet from json");
     }
     catch (const std::exception& e) {
-        setStatusError(string(tr("failed to generate new wallet from json: ")) + e.what());
+        setStatusCritical(string(tr("failed to generate new wallet from json: ")) + e.what());
         return false;
     }
     m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
@@ -811,6 +820,9 @@ bool WalletImpl::recoverFromMultisigSeed(const std::string &path,
                                          const std::string seed_pass /* = "" */,
                                          const bool do_create_address_file /* = false */)
 {
+    clearStatus();
+    m_recoveringFromSeed = true;
+    m_recoveringFromDevice = false;
     try
     {
         if (seed_pass.empty())
@@ -827,21 +839,21 @@ bool WalletImpl::recoverFromMultisigSeed(const std::string &path,
         LOG_PRINT_L1("Generated new multisig wallet from multisig seed");
     }
     catch (const std::exception& e) {
-        setStatusError(string(tr("failed to generate new multisig wallet: ")) + e.what());
+        setStatusCritical(string(tr("failed to generate new multisig wallet: ")) + e.what());
         return false;
     }
     m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return true;
 }
 
-bool WalletImpl::recoverFromDevice(const std::string &path, const std::string &password, const std::string &device_name)
+bool WalletImpl::recoverFromDevice(const std::string &path, const std::string &password, const std::string &device_name, const bool create_address_file /* = false */)
 {
     clearStatus();
     m_recoveringFromSeed = false;
     m_recoveringFromDevice = true;
     try
     {
-        m_wallet->restore(path, password, device_name);
+        m_wallet->restore(path, password, device_name, create_address_file);
         LOG_PRINT_L1("Generated new wallet from device: " + device_name);
     }
     catch (const std::exception& e) {
@@ -853,7 +865,7 @@ bool WalletImpl::recoverFromDevice(const std::string &path, const std::string &p
 }
 
 bool WalletImpl::createFromPolyseed(const std::string &path, const std::string &password, const std::string &seed,
-                                    const std::string &passphrase, bool newWallet, uint64_t restoreHeight)
+                                    const std::string &passphrase, bool newWallet, uint64_t restoreHeight, const bool create_address_file /* = false */)
 {
     clearStatus();
     m_recoveringFromSeed = !newWallet;
@@ -866,13 +878,14 @@ bool WalletImpl::createFromPolyseed(const std::string &path, const std::string &
         normalized_seed.push_back('\0');
         auto lang = polyseed.decode(normalized_seed.data());
         m_wallet->set_seed_language(lang.name());
-        m_wallet->generate(path, password, polyseed, passphrase, !newWallet, restoreHeight);
+        m_wallet->generate(path, password, polyseed, passphrase, !newWallet, restoreHeight, create_address_file);
     }
     catch (const std::exception &e) {
         setStatusCritical(e.what());
         return false;
     }
     m_password = password;
+    m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return true;
 }
 
@@ -912,10 +925,14 @@ bool WalletImpl::recover(const std::string &path, const std::string &seed)
     return recover(path, "", seed);
 }
 
-bool WalletImpl::recover(const std::string &path, const std::string &password, const std::string &seed, const std::string &seed_offset/* = {}*/)
+bool WalletImpl::recover(const std::string &path,
+                         const std::string &password,
+                         const std::string &seed,
+                         const std::string &seed_offset/* = {}*/,
+                         const std::string &seed_language /* = {} */,
+                         const bool create_address_file /* false */)
 {
     clearStatus();
-    m_errorString.clear();
     if (seed.empty()) {
         LOG_ERROR("Mnemonic seed is empty");
         setStatusError(tr("Mnemonic seed is empty"));
@@ -928,7 +945,7 @@ bool WalletImpl::recover(const std::string &path, const std::string &password, c
     std::string old_language;
     bool is_polyseed;
     polyseed::data polyseed(POLYSEED_MONERO);
-    if (!crypto::ElectrumWords::words_to_bytes_ex(seed, recovery_key, old_language, is_polyseed, polyseed)) {
+    if (!crypto::ElectrumWords::words_to_bytes_ex(seed, recovery_key, old_language, is_polyseed, polyseed, seed_language)) {
         setStatusError(tr("Mnemonic seed failed verification"));
         return false;
     }
@@ -936,7 +953,7 @@ bool WalletImpl::recover(const std::string &path, const std::string &password, c
         try {
             const polyseed::language &lang = polyseed::get_lang_by_name(old_language);
             m_wallet->set_seed_language(lang.name());
-            m_wallet->generate(path, password, polyseed, seed_offset, true, m_wallet->get_refresh_from_block_height());
+            m_wallet->generate(path, password, polyseed, seed_offset, true, m_wallet->get_refresh_from_block_height(), create_address_file);
             // Note to callers of this 'recover' method: Having a need to OVERRIDE the refresh height derived
             // from the Polyseed birthday should be an exception, usually you do NOT set the restore height
             // yourself beforehand if a Polyseed gets used.
@@ -955,15 +972,16 @@ bool WalletImpl::recover(const std::string &path, const std::string &password, c
             old_language = Language::English().get_language_name();
 
         try {
-            setSeedLanguage(old_language);
+            setSeedLanguage(seed_language.empty() ? old_language : seed_language);
             if (!statusOk())
                 return false;
-            m_wallet->generate(path, password, recovery_key, true, false);
+            m_wallet->generate(path, password, recovery_key, /*recover*/ true, /*non_deterministic*/ false, create_address_file);
             m_password = password;
         } catch (const std::exception &e) {
             setStatusCritical(e.what());
         }
     }
+    m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
     return statusOk();
 }
 
@@ -977,7 +995,10 @@ bool WalletImpl::close(bool do_store)
             // Do not store wallet with invalid status
             // Status Critical refers to errors on opening or creating wallets.
             if (status() != Status_Critical)
-                store("");
+            {
+                boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+                m_wallet->store();
+            }
             else
                 LOG_ERROR("Status_Critical - not saving wallet");
             LOG_PRINT_L1("wallet::store done");
@@ -995,30 +1016,105 @@ bool WalletImpl::close(bool do_store)
     return result;
 }
 
-std::string WalletImpl::seed(const std::string& seed_offset) const
+std::string WalletImpl::seed(const std::string& seed_offset, const optional<std::string_view> &password /* = {} */)
 {
     if (checkBackgroundSync("cannot get seed"))
         return std::string();
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
+        return std::string();
+
     epee::wipeable_string seed;
-    if (m_wallet)
+    try
+    {
+        epee::wipeable_string tmp_pw{};
+        if (password)
+            tmp_pw = {(*password).data(), (*password).size()};
+        tools::wallet_keys_unlocker unlocker(*m_wallet.get(), password ? &tmp_pw : nullptr);
         m_wallet->get_seed(seed, seed_offset, m_wallet->is_polyseed());
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(std::string(tr("failed to get seed: ")) + e.what());
+        return std::string();
+    }
     return std::string(seed.data(), seed.size()); // TODO
 }
 
-bool WalletImpl::getPolyseed(std::string &seed_words, uint64_t &birthday, bool &is_encrypted) const
+bool WalletImpl::getPolyseed(std::string &seed_words, uint64_t &birthday, bool &is_encrypted, const optional<std::string_view> &password /* = {} */)
 {
-    epee::wipeable_string seed_words_epee;
-    clearStatus();
+    if (checkBackgroundSync("cannot get polyseed"))
+        return false;
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
+        return false;
 
-    if (!m_wallet) {
+    epee::wipeable_string seed_words_epee;
+    bool result = false;
+    try
+    {
+        epee::wipeable_string tmp_pw{};
+        if (password)
+            tmp_pw = {(*password).data(), (*password).size()};
+        tools::wallet_keys_unlocker unlocker(*m_wallet.get(), password ? &tmp_pw : nullptr);
+        result = m_wallet->get_polyseed(seed_words_epee, birthday, is_encrypted);
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(std::string(tr("failed to get polyseed: ")) + e.what());
         return false;
     }
-
-    bool result = m_wallet->get_polyseed(seed_words_epee, birthday, is_encrypted);
 
     seed_words.assign(seed_words_epee.data(), seed_words_epee.size());
 
     return result;
+}
+
+bool WalletImpl::setPolyseed(const std::string_view &polyseed_storage, const optional<std::string_view> &password /* = {} */, bool verify /* = false */)
+{
+    if (checkBackgroundSync("cannot set polyseed"))
+        return false;
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
+        return false;
+
+    crypto::secret_key polyseed_storage_sk = crypto::null_skey;
+    try
+    {
+        epee::wipeable_string tmp_pw{};
+        if (password)
+            tmp_pw = {(*password).data(), (*password).size()};
+        tools::wallet_keys_unlocker unlocker(*m_wallet.get(), password ? &tmp_pw : nullptr);
+
+        std::string tmp_polyseed_storage = std::string(polyseed_storage.data(), polyseed_storage.size());
+        const epee::scope_guard scope_exit_handler([&](){
+            memwipe(&tmp_polyseed_storage[0], tmp_polyseed_storage.size());
+        });
+        if (!epee::string_tools::hex_to_pod(tmp_polyseed_storage, polyseed_storage_sk))
+        {
+            setStatusError("failed to parse polyseed");
+            return false;
+        }
+
+        crypto::secret_key ssk_restored = crypto::null_skey;
+        polyseed::data polyseed_check(POLYSEED_MONERO);
+        polyseed_check.load(polyseed_storage_sk);
+        if (verify)
+        {
+            polyseed_check.keygen(&ssk_restored, sizeof(crypto::secret_key));
+            if (ssk_restored != m_wallet->get_account().get_keys().m_spend_secret_key)
+                throw runtime_error("restored secret key does not match known secret key");
+        }
+
+        m_wallet->get_account().set_polyseed(polyseed_storage_sk);
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(std::string(tr("failed to set polyseed: ")) + e.what());
+        return false;
+    }
+    m_wallet->set_is_polyseed(polyseed_storage_sk != crypto::null_skey);
+    return true;
 }
 
 std::vector<std::pair<std::string, std::string>> Wallet::getPolyseedLanguages()
@@ -1067,10 +1163,12 @@ std::string WalletImpl::errorString() const
     return m_errorString;
 }
 
-void WalletImpl::statusWithErrorString(int& status, std::string& errorString) const {
+void WalletImpl::statusWithErrorString(int& status, std::string& errorString, int* extendedStatusOut /* = nullptr */) const {
     boost::lock_guard<boost::mutex> l(m_statusMutex);
     status = m_status;
     errorString = m_errorString;
+    if (extendedStatusOut)
+        *extendedStatusOut = m_extendedStatus;
 }
 
 bool WalletImpl::setPassword(const std::string &password)
@@ -1136,7 +1234,11 @@ std::string WalletImpl::integratedAddress(const std::string &payment_id) const
 
 std::string WalletImpl::secretViewKey() const
 {
-    return epee::string_tools::pod_to_hex(unwrap(unwrap(m_wallet->get_account().get_keys().m_view_secret_key)));
+    crypto::secret_key viewkey = m_wallet->get_account().get_keys().m_view_secret_key;
+    bool available = viewkey != crypto::null_skey;
+    if (!available && getDeviceState().key_on_device)
+        available = m_wallet->get_account().get_device().get_cached_view_key(viewkey);
+    return available ? epee::string_tools::pod_to_hex(unwrap(unwrap(viewkey))) : "";
 }
 
 std::string WalletImpl::publicViewKey() const
@@ -1144,9 +1246,44 @@ std::string WalletImpl::publicViewKey() const
     return epee::string_tools::pod_to_hex(m_wallet->get_account().get_keys().m_account_address.m_view_public_key);
 }
 
-std::string WalletImpl::secretSpendKey() const
+std::string WalletImpl::secretSpendKey(const optional<std::string_view> &password /* = {} */, bool verify /* = false */)
 {
-    return epee::string_tools::pod_to_hex(unwrap(unwrap(m_wallet->get_account().get_keys().m_spend_secret_key)));
+    if (checkBackgroundSync("cannot get secret spend key"))
+        return std::string();
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
+        return std::string();
+
+    crypto::secret_key ssk = crypto::null_skey;
+    try
+    {
+        epee::wipeable_string tmp_pw{};
+        if (password)
+            tmp_pw = {(*password).data(), (*password).size()};
+        tools::wallet_keys_unlocker unlocker(*m_wallet.get(), password ? &tmp_pw : nullptr);
+        ssk = m_wallet->get_account().get_keys().m_spend_secret_key;
+        if (verify)
+        {
+            crypto::public_key pkey;
+            if (!crypto::secret_key_to_public_key(ssk, pkey))
+            {
+                setStatusError(tr("failed to verify key"));
+                return std::string();
+            }
+            if (m_wallet->get_account().get_keys().m_account_address.m_spend_public_key != pkey)
+            {
+                setStatusError(tr("generated public key from secret key does not match actual public key"));
+                return std::string();
+            }
+        }
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(std::string(tr("failed to get secret spend key: ")) + e.what());
+        return std::string();
+    }
+
+    return epee::string_tools::pod_to_hex(unwrap(unwrap(ssk)));
 }
 
 std::string WalletImpl::publicSpendKey() const
@@ -1174,10 +1311,14 @@ void WalletImpl::stop()
     m_wallet->stop();
 }
 
+void WalletImpl::shutdown()
+{ m_wallet->shutdown(); }
+
 bool WalletImpl::store(const std::string &path)
 {
     clearStatus();
     try {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         if (path.empty()) {
             m_wallet->store();
         } else {
@@ -1202,14 +1343,14 @@ string WalletImpl::keysFilename() const
     return m_wallet->get_keys_file();
 }
 
-bool WalletImpl::init(const std::string &daemon_address, uint64_t upper_transaction_size_limit, const std::string &daemon_username, const std::string &daemon_password, bool use_ssl, bool lightWallet, const std::string &proxy_address)
+bool WalletImpl::init(const std::string &daemon_address, uint64_t upper_transaction_size_limit, const std::string &daemon_username, const std::string &daemon_password, const SSLOptions &ssl, bool lightWallet, const std::string &proxy_address)
 {
     clearStatus();
     if(daemon_username != "")
         m_daemon_login.emplace(daemon_username, daemon_password);
     else
         m_daemon_login = std::nullopt;
-    return doInit(daemon_address, proxy_address, upper_transaction_size_limit, use_ssl);
+    return doInit(daemon_address, proxy_address, upper_transaction_size_limit, ssl);
 }
 
 void WalletImpl::setRingDatabase(const std::string &path)
@@ -1227,26 +1368,67 @@ void WalletImpl::setRecoveringFromDevice(bool recoveringFromDevice)
     m_recoveringFromDevice = recoveringFromDevice;
 }
 
-uint64_t WalletImpl::balance(uint32_t accountIndex) const
+std::vector<Wallet::AccountBalance> WalletImpl::balancesPerAccount(const std::vector<uint32_t> &accountIndices, bool is_strict /* = false */) const
 {
-    return m_wallet->balance(accountIndex, false);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    const auto &bpa = m_wallet->balances_per_account(accountIndices, is_strict);
+    std::vector<AccountBalance> balances_out;
+    balances_out.reserve(bpa.size());
+    for (size_t i = 0; i < bpa.size(); ++i)
+        balances_out.push_back({(uint32_t) i, bpa[i].balance, bpa[i].unlocked_balance});
+    return balances_out;
 }
 
-std::map<uint32_t, uint64_t> WalletImpl::balancePerSubaddress(uint32_t accountIndex /* = 0 */) const
+std::vector<std::map<std::uint32_t, Wallet::SubaddressBalance>> WalletImpl::balancesPerSubaddressAll(bool is_strict /* = false */) const
 {
-    return m_wallet->balance_per_subaddress(accountIndex, false);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    const auto &bps = m_wallet->balances_per_subaddress_all(is_strict);
+    std::vector<std::map<std::uint32_t, SubaddressBalance>> balances_out;
+    balances_out.reserve(bps.size());
+    for (size_t major_i = 0; major_i < bps.size(); ++major_i)
+    {
+        balances_out.push_back({});
+        for (const auto &subaddress : bps[major_i])
+        {
+            std::uint32_t minor_i = subaddress.first;
+            const auto &sa = subaddress.second;
+            balances_out[major_i][minor_i] = {(uint32_t) major_i,
+                                              minor_i,
+                                              sa.balance,
+                                              sa.unlocked_balance,
+                                              sa.blocks_to_unlock,
+                                              sa.time_to_unlock,
+                                              sa.num_unspent_outputs};
+        }
+    }
+    return balances_out;
+}
+
+uint64_t WalletImpl::balance(uint32_t accountIndex, bool is_strict /* = false */) const
+{
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    return m_wallet->balance(accountIndex, is_strict);
+}
+
+std::map<uint32_t, uint64_t> WalletImpl::balancePerSubaddress(uint32_t accountIndex /* = 0 */, bool is_strict /* = false */) const
+{
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    return m_wallet->balance_per_subaddress(accountIndex, is_strict);
 }
 
 uint64_t WalletImpl::unlockedBalance(uint32_t accountIndex /* = 0 */,
                                      uint64_t *blocks_to_unlock /* = NULL */,
-                                     uint64_t *time_to_unlock /* = NULL */) const
+                                     uint64_t *time_to_unlock /* = NULL */,
+                                     bool is_strict /* = false */) const
 {
-    return m_wallet->unlocked_balance(accountIndex, false, blocks_to_unlock, time_to_unlock);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    return m_wallet->unlocked_balance(accountIndex, is_strict, blocks_to_unlock, time_to_unlock);
 }
 
-std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> WalletImpl::unlockedBalancePerSubaddress(uint32_t accountIndex /* = 0 */) const
+std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> WalletImpl::unlockedBalancePerSubaddress(uint32_t accountIndex /* = 0 */, bool is_strict /* = false */) const
 {
-    return m_wallet->unlocked_balance_per_subaddress(accountIndex, false);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    return m_wallet->unlocked_balance_per_subaddress(accountIndex, is_strict);
 }
 
 uint64_t WalletImpl::blockChainHeight() const
@@ -1258,9 +1440,9 @@ uint64_t WalletImpl::approximateBlockChainHeight() const
     return m_wallet->get_approximate_blockchain_height();
 }
 
-uint64_t WalletImpl::estimateBlockChainHeight() const
+uint64_t WalletImpl::estimateBlockChainHeight(std::uint64_t timestamp /* = 0 */) const
 {
-    return m_wallet->estimate_blockchain_height();
+    return m_wallet->estimate_blockchain_height(timestamp);
 }
 
 uint64_t WalletImpl::daemonBlockChainHeight() const
@@ -1313,14 +1495,15 @@ bool WalletImpl::synchronized() const
 
 bool WalletImpl::refresh(std::uint64_t start_height /* = 0 */,
                          bool check_pool /* = true */,
-                         bool try_incremental /* = false */,
+                         bool try_incremental /* = true */,
                          std::uint64_t max_blocks /* = std::numeric_limits<uint64_t>::max() */,
+                         bool skip_refresh_if_daemon_not_synced /* = true */,
                          std::uint64_t *blocks_fetched_out /* = nullptr */,
                          bool *received_money_out /* = nullptr */)
 {
     clearStatus();
     bool did_error_occur;
-    doRefresh(start_height, check_pool, try_incremental, max_blocks, &did_error_occur, blocks_fetched_out, received_money_out);
+    doRefresh(start_height, check_pool, try_incremental, max_blocks, skip_refresh_if_daemon_not_synced, &did_error_occur, blocks_fetched_out, received_money_out);
     return !did_error_occur;
 }
 
@@ -1336,9 +1519,17 @@ bool WalletImpl::rescanBlockchain(bool do_hard_rescan /* = false */, bool do_kee
     if (checkBackgroundSync("cannot rescan blockchain"))
         return false;
     clearStatus();
-    m_refreshShouldRescan = true;
-    m_do_hard_rescan = do_hard_rescan;
-    m_do_keep_key_images_on_rescan = do_keep_key_images;
+    if (do_hard_rescan && do_keep_key_images)
+    {
+        setStatusError("cannot keep key images on hard rescan");
+        return false;
+    }
+    std::uint8_t refresh_options = RescanFlags::Rescan;
+    if (do_hard_rescan)
+        refresh_options |= RescanFlags::HardRescan;
+    if (do_keep_key_images)
+        refresh_options |= RescanFlags::KeepKeyImages;
+    m_refreshRescanOptions.store(refresh_options);
     if (!do_skip_refresh)
         doRefresh();
     return statusOk();
@@ -1348,9 +1539,17 @@ void WalletImpl::rescanBlockchainAsync(bool do_hard_rescan /* = false */, bool d
 {
     if (checkBackgroundSync("cannot rescan blockchain"))
         return;
-    m_refreshShouldRescan = true;
-    m_do_hard_rescan = do_hard_rescan;
-    m_do_keep_key_images_on_rescan = do_keep_key_images;
+    if (do_hard_rescan && do_keep_key_images)
+    {
+        setStatusError("cannot keep key images on hard rescan");
+        return;
+    }
+    std::uint8_t refresh_options = RescanFlags::Rescan;
+    if (do_hard_rescan)
+        refresh_options |= RescanFlags::HardRescan;
+    if (do_keep_key_images)
+        refresh_options |= RescanFlags::KeepKeyImages;
+    m_refreshRescanOptions.store(refresh_options);
     refreshAsync();
 }
 
@@ -1373,6 +1572,7 @@ int WalletImpl::autoRefreshInterval() const
 UnsignedTransaction *WalletImpl::loadUnsignedTx(const std::string &unsigned_filename) {
   clearStatus();
   UnsignedTransactionImpl * transaction = new UnsignedTransactionImpl(*this);
+  boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
   if (checkBackgroundSync("cannot load tx") || !m_wallet->load_unsigned_tx(unsigned_filename, transaction->m_unsigned_tx_set)){
     setStatusError(tr("Failed to load unsigned transactions"));
     transaction->m_status = UnsignedTransaction::Status::Status_Error;
@@ -1385,8 +1585,8 @@ UnsignedTransaction *WalletImpl::loadUnsignedTx(const std::string &unsigned_file
   std::string extra_message;
   if (!std::get<2>(transaction->m_unsigned_tx_set.transfers).empty())
     extra_message = (boost::format("%u outputs to import. ") % (unsigned)std::get<2>(transaction->m_unsigned_tx_set.transfers).size()).str();
-  transaction->checkLoadedTx([&transaction](){return transaction->m_unsigned_tx_set.txes.size();}, [&transaction](size_t n)->const tools::wallet2::tx_construction_data&{return transaction->m_unsigned_tx_set.txes[n];}, extra_message);
-  setStatus(transaction->status(), transaction->errorString());
+  if (!transaction->checkLoadedTx([&transaction](){return transaction->m_unsigned_tx_set.txes.size();}, [&transaction](size_t n)->const tools::wallet2::tx_construction_data&{return transaction->m_unsigned_tx_set.txes[n];}, extra_message))
+    setStatus(transaction->status(), transaction->errorString());
     
   return transaction;
 }
@@ -1395,6 +1595,7 @@ UnsignedTransaction *WalletImpl::loadUnsignedTxFromStr(const std::string &unsign
 {
     clearStatus();
     std::unique_ptr<UnsignedTransactionImpl> transaction(new UnsignedTransactionImpl(*this));
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     if (checkBackgroundSync("cannot load tx") || !m_wallet->parse_unsigned_tx_from_str(unsigned_tx_str, transaction->m_unsigned_tx_set))
     {
         setStatusError(tr("Failed to load unsigned transaction"));
@@ -1408,8 +1609,8 @@ UnsignedTransaction *WalletImpl::loadUnsignedTxFromStr(const std::string &unsign
     std::string extra_message;
     if (!std::get<2>(transaction->m_unsigned_tx_set.transfers).empty())
         extra_message = (boost::format("%u outputs to import. ") % (unsigned)std::get<2>(transaction->m_unsigned_tx_set.transfers).size()).str();
-    transaction->checkLoadedTx([&transaction](){return transaction->m_unsigned_tx_set.txes.size();}, [&transaction](size_t n)->const tools::wallet2::tx_construction_data&{return transaction->m_unsigned_tx_set.txes[n];}, extra_message);
-    setStatus(transaction->status(), transaction->errorString());
+    if (!transaction->checkLoadedTx([&transaction](){return transaction->m_unsigned_tx_set.txes.size();}, [&transaction](size_t n)->const tools::wallet2::tx_construction_data&{return transaction->m_unsigned_tx_set.txes[n];}, extra_message))
+      setStatus(transaction->status(), transaction->errorString());
 
     return transaction.release();
 }
@@ -1419,6 +1620,7 @@ bool WalletImpl::submitTransaction(const string &fileName) {
   if (checkBackgroundSync("cannot submit tx"))
     return false;
   std::unique_ptr<PendingTransactionImpl> transaction(new PendingTransactionImpl(*this));
+  boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
 
   bool r = m_wallet->load_tx(fileName, transaction->m_pending_tx);
   if (!r) {
@@ -1474,6 +1676,7 @@ std::string WalletImpl::exportKeyImagesAsString(bool all /* = false */)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         return m_wallet->export_key_images_to_str(all);
     }
     catch (const std::exception &e)
@@ -1483,6 +1686,36 @@ std::string WalletImpl::exportKeyImagesAsString(bool all /* = false */)
         return "";
     }
     return "";
+}
+
+void WalletImpl::exportKeyImages(bool all, std::uint64_t &offset_out, std::vector<std::pair<std::string, std::string>> &key_images_and_signatures_out)
+{
+    clearStatus();
+    if (watchOnly())
+    {
+        setStatusError(tr("Wallet is view only"));
+        return;
+    }
+    if (checkBackgroundSync("cannot export key images"))
+        return;
+
+    try
+    {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+        auto ski = m_wallet->export_key_images(all);
+        offset_out = ski.first;
+        key_images_and_signatures_out.resize(ski.second.size());
+        for (size_t i = 0; i < ski.second.size(); ++i)
+        {
+            key_images_and_signatures_out[i].first = epee::string_tools::pod_to_hex(ski.second[i].first);
+            key_images_and_signatures_out[i].second = epee::string_tools::pod_to_hex(ski.second[i].second);
+        }
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR("Error exporting key images: " << e.what());
+        setStatusError(e.what());
+    }
 }
 
 bool WalletImpl::importKeyImages(const std::string &filename, std::uint64_t *spent_out /* = nullptr */, std::uint64_t *unspent_out /* = nullptr */, std::uint64_t *import_height /* = nullptr */)
@@ -1495,6 +1728,7 @@ bool WalletImpl::importKeyImages(const std::string &filename, std::uint64_t *spe
   }
   try
   {
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     uint64_t spent = 0, unspent = 0, height;
     if (!spent_out)
         spent_out = &spent;
@@ -1527,6 +1761,7 @@ bool WalletImpl::importKeyImagesFromStr(const std::string &data)
     }
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         uint64_t spent = 0, unspent = 0;
         uint64_t height = m_wallet->import_key_images_from_str(data, spent, unspent);
         LOG_PRINT_L2("Signed key images imported to height " << height << ", "
@@ -1595,6 +1830,7 @@ bool WalletImpl::importOutputs(const string &filename)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         size_t n_outputs = m_wallet->import_outputs_from_str(data);
         if (!statusOk())
             throw runtime_error(errorString());
@@ -1635,6 +1871,7 @@ bool WalletImpl::scanTransactions(const std::vector<std::string> &txids, bool *w
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->scan_tx(txids_u);
     }
     catch (const tools::error::wont_reprocess_recent_txs_via_untrusted_daemon &e)
@@ -1713,13 +1950,25 @@ bool WalletImpl::startBackgroundSync()
     return true;
 }
 
-bool WalletImpl::stopBackgroundSync(const std::string &wallet_password)
+bool WalletImpl::stopBackgroundSync(const std::string &wallet_password, const std::string_view *spend_secret_key /* = nullptr */)
 {
     try
     {
         PRE_VALIDATE_BACKGROUND_SYNC();
         LOCK_REFRESH();
-        m_wallet->stop_background_sync(epee::wipeable_string(wallet_password));
+        crypto::secret_key spendkey = crypto::null_skey;
+        if (spend_secret_key) {
+            std::string tmp_spend_key = std::string(spend_secret_key->data(), spend_secret_key->size());
+            const epee::scope_guard ssk_scope_exit_handler([&](){
+                memwipe(&tmp_spend_key[0], tmp_spend_key.size());
+            });
+            if(!epee::string_tools::hex_to_pod(tmp_spend_key, spendkey))
+            {
+                setStatusError(tr("failed to parse secret spend key"));
+                return false;
+            }
+        }
+        m_wallet->stop_background_sync(epee::wipeable_string(wallet_password), spendkey);
     }
     catch (const std::exception &e)
     {
@@ -1734,7 +1983,15 @@ void WalletImpl::addSubaddressAccount(const std::string& label)
 {
     if (checkBackgroundSync("cannot add account"))
         return;
-    m_wallet->add_subaddress_account(label);
+    try
+    {
+        m_wallet->add_subaddress_account(label);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR("Error adding subaddress account: " << e.what());
+        setStatusError(string(tr("Failed to add subaddress account: ")) + e.what());
+    }
 }
 size_t WalletImpl::numSubaddressAccounts() const
 {
@@ -1748,7 +2005,21 @@ void WalletImpl::addSubaddress(uint32_t accountIndex, const std::string& label)
 {
     if (checkBackgroundSync("cannot add subaddress"))
         return;
-    m_wallet->add_subaddress(accountIndex, label);
+    try
+    {
+        m_wallet->add_subaddress(accountIndex, label);
+    }
+    catch (const tools::error::account_index_outofbound &e)
+    {
+        LOG_ERROR("Error adding subaddress: " << e.what());
+        int extended_error = ExtendedStatus_AccountIndexOutOfBounds;
+        setStatusError(string(tr("Failed to add subaddress: ")) + e.what(), &extended_error);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR("Error adding subaddress: " << e.what());
+        setStatusError(string(tr("Failed to add subaddress: ")) + e.what());
+    }
 }
 std::string WalletImpl::getSubaddressLabel(uint32_t accountIndex, uint32_t addressIndex) const
 {
@@ -1946,22 +2217,26 @@ PendingTransaction* WalletImpl::restoreMultisigTransaction(const string& signDat
         }
 
         tools::wallet2::multisig_tx_set txSet;
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         if (!m_wallet->load_multisig_tx(binary, txSet, {}, ask_for_confirmation)) {
           throw runtime_error("couldn't parse multisig transaction data");
         }
 
-        auto ptx = new PendingTransactionImpl(*this);
+        std::unique_ptr<PendingTransactionImpl> ptx(new PendingTransactionImpl(*this, /* needs_finish_loading */ true));
         ptx->m_pending_tx = txSet.m_ptx;
         ptx->m_signers = txSet.m_signers;
 
         // Check tx data and construct confirmation message
         if (ask_for_confirmation) {
             std::string extra_message;
-            ptx->checkLoadedTx([&ptx](){return ptx->txCount();}, [&ptx](size_t n)->const tools::wallet2::tx_construction_data&{return ptx->m_pending_tx[n].construction_data;}, extra_message);
-            setStatus(ptx->status(), ptx->errorString());
+            if (!ptx->checkLoadedTx([&ptx](){return ptx->txCount();}, [&ptx](size_t n)->const tools::wallet2::tx_construction_data&{return ptx->m_pending_tx[n].construction_data;}, extra_message))
+                setStatus(ptx->status(), ptx->errorString());
         }
+        // skip user confirmation - sanity check and add tx keys and additional tx keys
+        else if (!ptx->finishRestoringMultisigTransaction())
+            setStatusError(tr("failed sanity check for adding tx keys"));
 
-        return ptx;
+        return ptx.release();
     } catch (exception& e) {
         LOG_ERROR("Error on restoring multisig transaction: " << e.what());
         setStatusError(string(tr("Failed to restore multisig transaction: ")) + e.what());
@@ -1985,16 +2260,14 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
 {
     clearStatus();
     // Pause refresh thread while creating transaction
+    bool was_refresh_enabled = m_refreshEnabled;
     pauseRefresh();
       
-    cryptonote::address_parse_info info;
+    cryptonote::address_parse_info info{};
 
     const auto adjusted_priority = m_wallet->adjust_priority(static_cast<uint32_t>(priority));
 
     PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
-
-    if (!statusOk())
-        return transaction;
 
     do {
         if (checkBackgroundSync("cannot create transactions"))
@@ -2003,6 +2276,10 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
         std::vector<uint8_t> extra;
         std::string extra_nonce;
         vector<cryptonote::tx_destination_entry> dsts;
+        if (dst_addr.empty()) {
+            setStatusError(tr("Destination address required"));
+            break;
+        }
         if (!amount && dst_addr.size() > 1) {
             setStatusError(tr("Sending all requires one destination address"));
             break;
@@ -2012,13 +2289,8 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
             break;
         }
         if (!payment_id.empty()) {
-            crypto::hash payment_id_long;
-            if (tools::wallet2::parse_long_payment_id(payment_id, payment_id_long)) {
-                cryptonote::set_payment_id_to_tx_extra_nonce(extra_nonce, payment_id_long);
-            } else {
-                setStatusError(tr("payment id has invalid format, expected 64 character hex string: ") + payment_id);
-                break;
-            }
+            setStatusError(tr("Standalone payment IDs are obsolete. Use subaddresses or integrated addresses instead"));
+            break;
         }
         bool error = false;
         for (size_t i = 0; i < dst_addr.size() && !error; i++) {
@@ -2061,7 +2333,9 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
         }
         try {
             size_t fake_outs_count = mixin_count > 0 ? mixin_count : defaultMixin();
-            fake_outs_count = m_wallet->adjust_mixin(fake_outs_count);
+            fake_outs_count = m_wallet->adjust_mixin(mixin_count);
+
+            boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
 
             if (amount) {
                 transaction->m_pending_tx = m_wallet->create_transactions_2(dsts, fake_outs_count,
@@ -2080,9 +2354,10 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
                                                                                  info.is_subaddress,
                                                                                  outputs,
                                                                                  fake_outs_count,
-                                                                                 tools::fee_priority_utilities::from_integral(priority),
+                                                                                 adjusted_priority,
                                                                                  extra);
-            } else { // sweep_account, sweep_all, sweep_below
+            }
+            else { // sweep_account, sweep_all, sweep_below
                 transaction->m_pending_tx = m_wallet->create_transactions_all(below, info.address, info.is_subaddress, outputs, fake_outs_count,
                                                                               adjusted_priority,
                                                                               extra, subaddr_account, subaddr_indices);
@@ -2095,9 +2370,11 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
                 transaction->m_signers = tx_set.m_signers;
             }
         } catch (const tools::error::daemon_busy&) {
-            setStatusError(tr("daemon is busy. Please try again later."));
+            int extended_error = ExtendedStatus_DaemonIsBusy;
+            setStatusError(tr("daemon is busy. Please try again later."), &extended_error);
         } catch (const tools::error::no_connection_to_daemon&) {
-            setStatusError(tr("no connection to daemon. Please make sure daemon is running."));
+            int extended_error = ExtendedStatus_NoDaemonConnection;
+            setStatusError(tr("no connection to daemon. Please make sure daemon is running."), &extended_error);
         } catch (const tools::error::wallet_rpc_error& e) {
             setStatusError(tr("RPC error: ") +  e.to_string());
         } catch (const tools::error::get_outs_error &e) {
@@ -2108,14 +2385,16 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
             writer << boost::format(tr("not enough money to transfer, available only %s, sent amount %s")) %
                       print_money(e.available()) %
                       print_money(e.tx_amount());
-            setStatusError(writer.str());
+            int extended_error = ExtendedStatus_NotEnoughUnlockedMoney;
+            setStatusError(writer.str(), &extended_error);
         } catch (const tools::error::not_enough_money& e) {
             std::ostringstream writer;
 
             writer << boost::format(tr("not enough money to transfer, overall balance only %s, sent amount %s")) %
                       print_money(e.available()) %
                       print_money(e.tx_amount());
-            setStatusError(writer.str());
+            int extended_error = ExtendedStatus_NotEnoughMoney;
+            setStatusError(writer.str(), &extended_error);
         } catch (const tools::error::tx_not_possible& e) {
             std::ostringstream writer;
 
@@ -2124,7 +2403,8 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
                       print_money(e.tx_amount() + e.fee())  %
                       print_money(e.tx_amount()) %
                       print_money(e.fee());
-            setStatusError(writer.str());
+            int extended_error = ExtendedStatus_TxNotPossible;
+            setStatusError(writer.str(), &extended_error);
         } catch (const tools::error::not_enough_outs_to_mix& e) {
             std::ostringstream writer;
             writer << tr("not enough outputs for specified ring size") << " = " << (e.mixin_count() + 1) << ":";
@@ -2132,7 +2412,8 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
                 writer << "\n" << tr("output amount") << " = " << print_money(outs_for_amount.first) << ", " << tr("found outputs to use") << " = " << outs_for_amount.second;
             }
             writer << "\n" << tr("Please sweep unmixable outputs.");
-            setStatusError(writer.str());
+            int extended_error = ExtendedStatus_NotEnoughOutsToMix;
+            setStatusError(writer.str(), &extended_error);
         } catch (const tools::error::tx_not_constructed&) {
             setStatusError(tr("transaction was not constructed"));
         } catch (const tools::error::tx_rejected& e) {
@@ -2142,9 +2423,11 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
         } catch (const tools::error::tx_sum_overflow& e) {
             setStatusError(e.what());
         } catch (const tools::error::zero_amount&) {
-            setStatusError(tr("destination amount is zero"));
+            int extended_error = ExtendedStatus_ZeroAmount;
+            setStatusError(tr("destination amount is zero"), &extended_error);
         } catch (const tools::error::zero_destination&) {
-            setStatusError(tr("transaction has no destination"));
+            int extended_error = ExtendedStatus_ZeroDestination;
+            setStatusError(tr("transaction has no destination"), &extended_error);
         } catch (const tools::error::tx_too_big& e) {
             setStatusError(tr("failed to find a suitable way to split transactions"));
         } catch (const tools::error::transfer_error& e) {
@@ -2159,10 +2442,8 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
     } while (false);
 
     statusWithErrorString(transaction->m_status, transaction->m_errorString);
-    // Resume refresh thread for unattended wallet (like GUI).
-    // A non-unattended wallet (like CLI) could be waiting for confirmation prompt
-    // and a refresh could mess up the output
-    if (m_wallet->is_unattended())
+    // Resume refresh thread
+    if (was_refresh_enabled)
         startRefresh();
     return transaction;
 }
@@ -2178,6 +2459,9 @@ PendingTransaction *WalletImpl::createSweepUnmixableTransaction()
 
 {
     clearStatus();
+    // Pause refresh thread while creating transaction
+    bool was_refresh_enabled = m_refreshEnabled;
+    pauseRefresh();
     cryptonote::tx_destination_entry de;
 
     PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
@@ -2187,13 +2471,16 @@ PendingTransaction *WalletImpl::createSweepUnmixableTransaction()
             break;
 
         try {
+            boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
             transaction->m_pending_tx = m_wallet->create_unmixable_sweep_transactions();
             pendingTxPostProcess(transaction);
 
         } catch (const tools::error::daemon_busy&) {
-            setStatusError(tr("daemon is busy. Please try again later."));
+            int extended_error = ExtendedStatus_DaemonIsBusy;
+            setStatusError(tr("daemon is busy. Please try again later."), &extended_error);
         } catch (const tools::error::no_connection_to_daemon&) {
-            setStatusError(tr("no connection to daemon. Please make sure daemon is running."));
+            int extended_error = ExtendedStatus_NoDaemonConnection;
+            setStatusError(tr("no connection to daemon. Please make sure daemon is running."), &extended_error);
         } catch (const tools::error::wallet_rpc_error& e) {
             setStatusError(tr("RPC error: ") +  e.to_string());
         } catch (const tools::error::get_outs_error&) {
@@ -2255,6 +2542,9 @@ PendingTransaction *WalletImpl::createSweepUnmixableTransaction()
     } while (false);
 
     statusWithErrorString(transaction->m_status, transaction->m_errorString);
+    // Resume refresh thread
+    if (was_refresh_enabled)
+        startRefresh();
     return transaction;
 }
 
@@ -2269,21 +2559,32 @@ uint64_t WalletImpl::estimateTransactionFee(const std::vector<std::pair<std::str
     const size_t pubkey_size = 33;
     const size_t encrypted_paymentid_size = 11;
     const size_t extra_size = pubkey_size + encrypted_paymentid_size;
-    const bool use_per_byte_fee = m_wallet->use_fork_rules(HF_VERSION_PER_BYTE_FEE, 0);
+    uint64_t tx_fee_estimate = 0;
 
-    return m_wallet->estimate_fee(
-        use_per_byte_fee,
-        m_wallet->use_fork_rules(4, 0),
-        1,
-        std::max<uint64_t>(m_wallet->get_min_ring_size(), 1) - 1,
-        destinations.size() + 1,
-        extra_size,
-        m_wallet->use_fork_rules(8, 0),
-        m_wallet->use_fork_rules(HF_VERSION_CLSAG, 0),
-        m_wallet->use_fork_rules(HF_VERSION_BULLETPROOF_PLUS, 0),
-        m_wallet->use_fork_rules(HF_VERSION_VIEW_TAGS, 0),
-        m_wallet->get_base_fee(static_cast<uint32_t>(priority), use_per_byte_fee),
-        m_wallet->get_fee_quantization_mask());
+    try
+    {
+        const bool use_per_byte_fee = m_wallet->use_fork_rules(HF_VERSION_PER_BYTE_FEE, 0);
+        tx_fee_estimate = m_wallet->estimate_fee(
+                use_per_byte_fee,
+                m_wallet->use_fork_rules(4, 0),
+                1,
+                std::max<uint64_t>(m_wallet->get_min_ring_size(), 1) - 1,
+                destinations.size() + 1,
+                extra_size,
+                m_wallet->use_fork_rules(8, 0),
+                m_wallet->use_fork_rules(HF_VERSION_CLSAG, 0),
+                m_wallet->use_fork_rules(HF_VERSION_BULLETPROOF_PLUS, 0),
+                m_wallet->use_fork_rules(HF_VERSION_VIEW_TAGS, 0),
+                m_wallet->get_base_fee(static_cast<uint32_t>(priority), use_per_byte_fee),
+                m_wallet->get_fee_quantization_mask());
+
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(std::string(tr("failed to get fee estimate: ")) + e.what());
+    }
+
+    return tx_fee_estimate;
 }
 
 TransactionHistory *WalletImpl::history()
@@ -2650,11 +2951,7 @@ std::string WalletImpl::signMessage(const std::string &message, const std::strin
     }
 }
 
-bool WalletImpl::verifySignedMessage(const std::string &message,
-                                     const std::string &address,
-                                     const std::string &signature,
-                                     bool *is_old_out /* = nullptr */,
-                                     std::string *signature_type_out /* = nullptr */) const
+bool WalletImpl::verifySignedMessage(const std::string &message, const std::string &address, const std::string &signature) const
 {
   return verifySignedMessageWithDetails(message, address, signature).valid;
 }
@@ -2723,7 +3020,7 @@ bool WalletImpl::verifyMessageWithPublicKey(const std::string &message, const st
 
 bool WalletImpl::connectToDaemon(uint32_t *version /* = NULL*/,
                                  bool *ssl /* = NULL */,
-                                 uint32_t timeout /* = 20000 */, // TODO : can we put DEFAULT_CONNECTION_TIMEOUT_MILLIS into wallet2_api.h and have it as default param?
+                                 uint32_t timeout /* = DEFAULT_CONNECTION_TIMEOUT_MILLIS */,
                                  bool *wallet_is_outdated /* = NULL */,
                                  bool *daemon_is_outdated /* = NULL */)
 {
@@ -2809,11 +3106,12 @@ void WalletImpl::clearStatus() const
     boost::lock_guard<boost::mutex> l(m_statusMutex);
     m_status = Status_Ok;
     m_errorString.clear();
+    m_extendedStatus = ExtendedStatus_Ok;
 }
 
-void WalletImpl::setStatusError(const std::string& message) const
+void WalletImpl::setStatusError(const std::string& message, const int* extended_status /* = nullptr */) const
 {
-    setStatus(Status_Error, message);
+    setStatus(Status_Error, message, extended_status);
 }
 
 void WalletImpl::setStatusCritical(const std::string& message) const
@@ -2821,11 +3119,12 @@ void WalletImpl::setStatusCritical(const std::string& message) const
     setStatus(Status_Critical, message);
 }
 
-void WalletImpl::setStatus(int status, const std::string& message) const
+void WalletImpl::setStatus(int status, const std::string& message, const int* extended_status /* = nullptr */) const
 {
     boost::lock_guard<boost::mutex> l(m_statusMutex);
     m_status = status;
     m_errorString = message;
+    m_extendedStatus = (extended_status ? *extended_status : status == Status_Ok ? ExtendedStatus_Ok : ExtendedStatus_Unknown_Error);
 }
 
 void WalletImpl::refreshThreadFunc()
@@ -2850,7 +3149,7 @@ void WalletImpl::refreshThreadFunc()
         LOG_PRINT_L3(__FUNCTION__ << ": refresh lock acquired...");
         LOG_PRINT_L3(__FUNCTION__ << ": m_refreshEnabled: " << m_refreshEnabled);
         LOG_PRINT_L3(__FUNCTION__ << ": m_status: " << status());
-        LOG_PRINT_L3(__FUNCTION__ << ": m_refreshShouldRescan: " << m_refreshShouldRescan);
+        LOG_PRINT_L3(__FUNCTION__ << ": m_refreshRescanOptions: " << m_refreshRescanOptions);
         if (m_refreshEnabled) {
             LOG_PRINT_L3(__FUNCTION__ << ": refreshing...");
             doRefresh();
@@ -2861,24 +3160,34 @@ void WalletImpl::refreshThreadFunc()
 
 void WalletImpl::doRefresh(std::uint64_t start_height /* = 0 */,
                            bool check_pool /* = true */,
-                           bool try_incremental /* = false */,
+                           bool try_incremental /* = true */,
                            std::uint64_t max_blocks /* = std::numeric_limits<uint64_t>::max() */,
+                           bool skip_refresh_if_daemon_not_synced /* = true */,
                            bool *error_out /* = nullptr */,
                            std::uint64_t *blocks_fetched_out /* = nullptr */,
                            bool *received_money_out /* = nullptr */)
 {
     if (error_out)
         *error_out = false;
-    bool rescan = m_refreshShouldRescan.exchange(false);
+    std::uint8_t rescan_options = m_refreshRescanOptions.exchange(0);
+    crypto::hash enotes_hash;
+    std::size_t n_enotes = 0;
     // synchronizing async and sync refresh calls
-    boost::lock_guard<boost::mutex> guarg(m_refreshMutex2);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     do try {
+        bool rescan = rescan_options & RescanFlags::Rescan;
+        bool do_hard_rescan = rescan_options & RescanFlags::HardRescan;
+        bool do_keep_key_images_on_rescan = rescan_options & RescanFlags::KeepKeyImages;
         LOG_PRINT_L3(__FUNCTION__ << ": doRefresh, rescan = "<<rescan);
         // Syncing daemon and refreshing wallet simultaneously is very resource intensive.
         // Disable refresh if wallet is disconnected or daemon isn't synced.
-        if (daemonSynced()) {
-            if(rescan)
-                m_wallet->rescan_blockchain(m_do_hard_rescan, /* refresh */ false, m_do_keep_key_images_on_rescan);
+        if (!skip_refresh_if_daemon_not_synced || daemonSynced()) {
+            if(rescan) {
+                n_enotes = getWalletState().n_enotes;
+                if (!do_hard_rescan && do_keep_key_images_on_rescan)
+                    m_wallet->hash_m_transfers(n_enotes == 0 ? boost::none : boost::optional<std::uint64_t>(n_enotes) , enotes_hash);
+                m_wallet->rescan_blockchain(do_hard_rescan, /* refresh */ false, do_keep_key_images_on_rescan);
+            }
             std::uint64_t blocks_fetched_ignored;
             bool received_money_ignored;
             m_wallet->refresh(trustedDaemon(),
@@ -2888,6 +3197,8 @@ void WalletImpl::doRefresh(std::uint64_t start_height /* = 0 */,
                               check_pool,
                               try_incremental,
                               max_blocks);
+            if (rescan && !do_hard_rescan && do_keep_key_images_on_rescan)
+                m_wallet->finish_rescan_bc_keep_key_images(n_enotes, enotes_hash);
             m_synchronized = m_wallet->is_synced();
             // assuming if we have empty history, it wasn't initialized yet
             // for further history changes client need to update history in
@@ -2899,10 +3210,12 @@ void WalletImpl::doRefresh(std::uint64_t start_height /* = 0 */,
            LOG_PRINT_L3(__FUNCTION__ << ": skipping refresh - daemon is not synced");
         }
     } catch (const tools::error::daemon_busy&) {
-        setStatusError(tr("daemon is busy. Please try again later."));
+        int extended_error = ExtendedStatus_DaemonIsBusy;
+        setStatusError(tr("daemon is busy. Please try again later."), &extended_error);
         break;
     } catch (const tools::error::no_connection_to_daemon&) {
-        setStatusError(tr("no connection to daemon. Please make sure daemon is running."));
+        int extended_error = ExtendedStatus_NoDaemonConnection;
+        setStatusError(tr("no connection to daemon. Please make sure daemon is running."), &extended_error);
         break;
     } catch (const tools::error::deprecated_rpc_access&) {
         setStatusError(tr("Daemon requires deprecated RPC payment. See https://github.com/monero-project/monero/issues/8722"));
@@ -2927,7 +3240,7 @@ void WalletImpl::doRefresh(std::uint64_t start_height /* = 0 */,
         LOG_ERROR("unknown error");
         setStatusError(tr("unknown error"));
         break;
-    }while(!rescan && (rescan=m_refreshShouldRescan.exchange(false))); // repeat if not rescanned and rescan was requested
+    }while(rescan_options == 0 && (rescan_options=m_refreshRescanOptions.exchange(0))); // repeat if not rescanned and rescan was requested
 
    if (error_out)
        *error_out = !statusOk();
@@ -2999,17 +3312,37 @@ void WalletImpl::pendingTxPostProcess(PendingTransactionImpl * pending)
   std::string extra_message;
   if (!exported_txs.key_images.empty())
     extra_message = (boost::format("%u key images to import. ") % (unsigned)exported_txs.key_images.size()).str();
-  pending->checkLoadedTx([&pending](){return pending->txCount();}, [&pending](size_t n)->const tools::wallet2::tx_construction_data&{return pending->m_pending_tx[n].construction_data;}, extra_message);
+  if (!pending->checkLoadedTx([&pending](){return pending->txCount();}, [&pending](size_t n)->const tools::wallet2::tx_construction_data&{return pending->m_pending_tx[n].construction_data;}, extra_message))
+    setStatus(pending->status(), pending->errorString());
 }
 
-bool WalletImpl::doInit(const string &daemon_address, const std::string &proxy_address, uint64_t upper_transaction_size_limit, bool ssl)
+
+bool WalletImpl::doInit(const string &daemon_address, const std::string &proxy_address, uint64_t upper_transaction_size_limit /* = 0 */, const SSLOptions &ssl /* = {} */)
 {
-    if (!m_wallet->init(daemon_address, m_daemon_login, proxy_address, upper_transaction_size_limit))
+    clearStatus();
+    bool trusted_daemon = false;
+    if (Utils::isAddressLocal(daemon_address)) {
+        trusted_daemon = true;
+        m_refreshIntervalMillis = DEFAULT_REFRESH_INTERVAL_MILLIS;
+    } else {
+        m_refreshIntervalMillis = DEFAULT_REMOTE_NODE_REFRESH_INTERVAL_MILLIS;
+    }
+    epee::net_utils::ssl_options_t ssl_options{epee::net_utils::ssl_support_t::e_ssl_support_autodetect};
+    std::string error_msg_out;
+    if (!WalletManagerImpl::sslOptionsToEpeeSslOptions(ssl, ssl_options, daemon_address, proxy_address, error_msg_out))
+    {
+        setStatusError(error_msg_out);
+        return false;
+    }
+
+    if (!m_wallet->init(daemon_address, m_daemon_login, proxy_address, upper_transaction_size_limit, trusted_daemon, ssl_options))
        return false;
 
     // in case new wallet, this will force fast-refresh (pulling hashes instead of blocks)
     // If daemon isn't synced a calculated block height will be used instead
-    if (isNewWallet() && daemonSynced()) {
+    // TODO : Currently I think there is one issue with this remaining:
+    //        - When creating a wallet offline, let's say you open it for example 3 months later, the code-block below will cause the restore height to be set to the current blockchain height at that time. So there would be 3 months worth of blocks where you could have received enotes which do not get scanned.
+    if (isNewWallet() && daemonSynced() && getRefreshFromBlockHeight() == 0 && !m_wallet->explicit_refresh_from_block_height()) {
         LOG_PRINT_L2(__FUNCTION__ << ":New Wallet - fast refresh until " << daemonBlockChainHeight());
         setRefreshFromBlockHeight(daemonBlockChainHeight());
     }
@@ -3017,13 +3350,6 @@ bool WalletImpl::doInit(const string &daemon_address, const std::string &proxy_a
     if (m_rebuildWalletCache)
       LOG_PRINT_L2(__FUNCTION__ << ": Rebuilding wallet cache, fast refresh until block " << getRefreshFromBlockHeight());
 
-    if (Utils::isAddressLocal(daemon_address)) {
-        this->setTrustedDaemon(true);
-        m_refreshIntervalMillis = DEFAULT_REFRESH_INTERVAL_MILLIS;
-    } else {
-        this->setTrustedDaemon(false);
-        m_refreshIntervalMillis = DEFAULT_REMOTE_NODE_REFRESH_INTERVAL_MILLIS;
-    }
     return true;
 }
 
@@ -3044,6 +3370,29 @@ bool WalletImpl::checkBackgroundSync(const std::string &message) const
     }
     return false;
 }
+
+bool WalletImpl::checkPasswordForUnlocker(const optional<std::string_view> &password,
+                                          std::optional<std::unique_lock<std::recursive_timed_mutex>> &key_encryption_lock_out)
+{
+    bool r = m_wallet->is_key_encryption_enabled_try_with_lock(key_encryption_lock_out);
+    if (!key_encryption_lock_out)
+    {
+        setStatusError(tr("failed to acquire key encryption lock"));
+        return true;
+    }
+    if (r)
+    {
+        if (!password)
+        {
+            setStatusError(tr("password needed"));
+            return true;
+        }
+        if (!verifyPassword(*password))
+            return true;
+    }
+    return false;
+}
+
 
 bool WalletImpl::parse_uri(const std::string &uri, std::string &address, std::string &payment_id, uint64_t &amount, std::string &tx_description, std::string &recipient_name, std::vector<std::string> &unknown_parameters, std::string &error)
 {
@@ -3070,16 +3419,19 @@ bool WalletImpl::rescanSpent()
         return false;
     }
     try {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->rescan_spent();
     }
     catch (const tools::error::daemon_busy&)
     {
-        setStatusError(tr("daemon is busy. Please try again later."));
+        int extended_error = ExtendedStatus_DaemonIsBusy;
+        setStatusError(tr("daemon is busy. Please try again later."), &extended_error);
         return false;
     }
     catch (const tools::error::no_connection_to_daemon&)
     {
-        setStatusError(tr("no connection to daemon. Please make sure daemon is running."));
+        int extended_error = ExtendedStatus_NoDaemonConnection;
+        setStatusError(tr("no connection to daemon. Please make sure daemon is running."), &extended_error);
         return false;
     }
     catch (const tools::error::deprecated_rpc_access&)
@@ -3221,24 +3573,18 @@ void WalletImpl::keyReuseMitigation2(bool mitigation)
     m_wallet->key_reuse_mitigation2(mitigation);
 }
 
-bool WalletImpl::lockKeysFile()
-{
-    return m_wallet->lock_keys_file();
-}
-
-bool WalletImpl::unlockKeysFile()
-{
-    return m_wallet->unlock_keys_file();
-}
-
-bool WalletImpl::isKeysFileLocked()
-{
-    return m_wallet->is_keys_file_locked();
-}
-
 std::unique_ptr<WalletKeysDecryptGuard> WalletImpl::createKeysDecryptGuard(const std::string_view &password)
 {
-    return std::unique_ptr<WalletKeysDecryptGuard>(new WalletKeysDecryptGuardImpl(*m_wallet, epee::wipeable_string(password.data(), password.size())));
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
+        return nullptr;
+    try {
+        return std::unique_ptr<WalletKeysDecryptGuard>(new WalletKeysDecryptGuardImpl(*m_wallet, epee::wipeable_string(password.data(), password.size())));
+    }
+    catch (const std::exception &e) {
+        setStatusError(std::string(tr("failed to create WalletKeysDecryptGuard: ")) + e.what());
+        return nullptr;
+    }
 }
 
 uint64_t WalletImpl::coldKeyImageSync(uint64_t &spent, uint64_t &unspent)
@@ -3293,17 +3639,24 @@ uint64_t WalletImpl::getBytesSent()
 }
 
 //-------------------------------------------------------------------------------------------------------------------
-std::string WalletImpl::getMultisigSeed(const std::string &seed_offset) const
+std::string WalletImpl::getMultisigSeed(const std::string &seed_offset /* = "" */, const optional<std::string_view> &password /* = {} */)
 {
     clearStatus();
 
     if (checkBackgroundSync("cannot get multisig seed"))
+        return std::string();
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock{};
+    if (checkPasswordForUnlocker(password, key_encryption_lock))
         return std::string();
 
     try
     {
         checkMultisigWalletReady(m_wallet);
 
+        epee::wipeable_string tmp_pw{};
+        if (password)
+            tmp_pw = {(*password).data(), (*password).size()};
+        tools::wallet_keys_unlocker unlocker(*m_wallet.get(), password ? &tmp_pw : nullptr);
         epee::wipeable_string seed;
         if (m_wallet->get_multisig_seed(seed, seed_offset))
             return std::string(seed.data(), seed.size());
@@ -3350,6 +3703,7 @@ void WalletImpl::freeze(const std::string &key_image)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->freeze(ki_pod);
     }
     catch (const std::exception &e)
@@ -3372,6 +3726,7 @@ void WalletImpl::freezeByPubKey(const std::string &enote_pub_key)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->freeze(m_wallet->get_output_index(pk));
     }
     catch (const std::exception &e)
@@ -3394,6 +3749,7 @@ void WalletImpl::thaw(const std::string &key_image)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->thaw(ki_pod);
     }
     catch (const std::exception &e)
@@ -3416,6 +3772,7 @@ void WalletImpl::thawByPubKey(const std::string &enote_pub_key)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->thaw(m_wallet->get_output_index(pk));
     }
     catch (const std::exception &e)
@@ -3438,6 +3795,7 @@ bool WalletImpl::isFrozen(const std::string &key_image) const
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         return m_wallet->frozen(ki_pod);
     }
     catch (const std::exception &e)
@@ -3451,6 +3809,7 @@ bool WalletImpl::isFrozen(const std::string &key_image) const
 //-------------------------------------------------------------------------------------------------------------------
 void WalletImpl::createOneOffSubaddress(std::uint32_t account_index, std::uint32_t address_index)
 {
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     m_wallet->create_one_off_subaddress({account_index, address_index});
 }
 //-------------------------------------------------------------------------------------------------------------------
@@ -3458,9 +3817,11 @@ Wallet::WalletState WalletImpl::getWalletState() const
 {
     WalletState wallet_state{};
 
+    wallet_state.is_polyseed    = m_wallet->is_polyseed();
     wallet_state.is_deprecated  = m_wallet->is_deprecated();
     wallet_state.is_unattended  = m_wallet->is_unattended();
     wallet_state.daemon_address = m_wallet->get_daemon_address();
+    wallet_state.proxy_address  = m_wallet->get_proxy();
     wallet_state.ring_database  = m_wallet->get_ring_database();
     wallet_state.n_enotes       = m_wallet->get_num_transfer_details();
 
@@ -3499,13 +3860,16 @@ void WalletImpl::rewriteWalletFile(const std::string &wallet_name, const std::st
     }
 }
 //-------------------------------------------------------------------------------------------------------------------
-void WalletImpl::writeWatchOnlyWallet(const std::string_view &password, std::string &new_keys_file_name)
+void WalletImpl::writeWatchOnlyWallet(const std::string_view &original_password,const std::string_view &new_password, std::string &new_keys_file_name)
 {
     clearStatus();
 
     try
     {
-        m_wallet->write_watch_only_wallet(m_wallet->get_wallet_file(), epee::wipeable_string(password.data(), password.size()), new_keys_file_name);
+        m_wallet->write_watch_only_wallet(m_wallet->get_wallet_file(),
+                                          epee::wipeable_string(original_password.data(), original_password.size()),
+                                          epee::wipeable_string(new_password.data(), new_password.size()),
+                                          new_keys_file_name);
     }
     catch (const std::exception &e)
     {
@@ -3514,9 +3878,11 @@ void WalletImpl::writeWatchOnlyWallet(const std::string_view &password, std::str
     }
 }
 //-------------------------------------------------------------------------------------------------------------------
-void WalletImpl::refreshPoolOnly(bool refreshed /*false*/, bool try_incremental /*false*/)
+void WalletImpl::refreshPoolOnly(bool refreshed /* = false */, bool try_incremental /* = false */, bool do_ignore_status /* = false */)
 {
-    clearStatus();
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    if (!do_ignore_status)
+        clearStatus();
 
     // Update pool state
     std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> process_txs_pod;
@@ -3524,10 +3890,18 @@ void WalletImpl::refreshPoolOnly(bool refreshed /*false*/, bool try_incremental 
     {
         m_wallet->update_pool_state(process_txs_pod, refreshed, try_incremental);
     }
+    catch (const tools::error::daemon_busy&)
+    {
+        int extended_error = ExtendedStatus_DaemonIsBusy;
+        if (!do_ignore_status)
+            setStatusError(string(tr("Failed to update pool state: daemon is busy")), &extended_error);
+        return;
+    }
     catch (const std::exception &e)
     {
         LOG_ERROR(__FUNCTION__ << " error: " << e.what());
-        setStatusError(string(tr("Failed to update pool state: ")) + e.what());
+        if (!do_ignore_status)
+            setStatusError(string(tr("Failed to update pool state: ")) + e.what());
         return;
     }
 
@@ -3542,19 +3916,26 @@ void WalletImpl::refreshPoolOnly(bool refreshed /*false*/, bool try_incremental 
     catch (const std::exception &e)
     {
         LOG_ERROR(__FUNCTION__ << " error: " << e.what());
-        setStatusError(string(tr("Failed to process pool state: ")) + e.what());
+        if (!do_ignore_status)
+            setStatusError(string(tr("Failed to process pool state: ")) + e.what());
     }
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::vector<std::unique_ptr<EnoteDetails>> WalletImpl::getEnoteDetails() const
 {
+    clearStatus();
+
     std::vector<std::unique_ptr<EnoteDetails>> enotes_details{};
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     std::size_t n_transfers = m_wallet->get_num_transfer_details();
     enotes_details.reserve(n_transfers);
 
     for (std::size_t i = 0; i < n_transfers; ++i)
     {
-        enotes_details.push_back(getEnoteDetails(i));
+        auto ed = getEnoteDetails(i);
+        if (ed == nullptr)
+            return {};
+        enotes_details.push_back(std::move(ed));
     }
     return enotes_details;
 }
@@ -3570,6 +3951,7 @@ std::unique_ptr<EnoteDetails> WalletImpl::getEnoteDetails(const std::string &eno
         return nullptr;
     }
 
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     std::size_t enote_index{};
     try { enote_index = m_wallet->get_output_index(pk); }
     catch (const exception &e)
@@ -3586,15 +3968,23 @@ std::unique_ptr<EnoteDetails> WalletImpl::getEnoteDetails(const std::size_t enot
 
     std::unique_ptr<EnoteDetails> enote_details = nullptr;
     tools::wallet2::transfer_details td{};
-    try { td = m_wallet->get_transfer_details(enote_index); }
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    try {
+        td = m_wallet->get_transfer_details(enote_index);
+    }
     catch (const exception &e)
     {
         setStatusError(std::string(tr("Could not find enote details for index: ")) + std::to_string(enote_index));
         return nullptr;
     }
 
-    std::unique_ptr<EnoteDetailsImpl> ed(new EnoteDetailsImpl);
+    std::unique_ptr<EnoteDetailsImpl> ed(new EnoteDetailsImpl());
     crypto::public_key enote_pub_key{};
+    if (td.m_internal_output_index >= td.m_tx.vout.size())
+    {
+        setStatusError(tr("Enotes internal_output_index out of bounds"));
+        return nullptr;
+    }
     cryptonote::get_output_public_key(td.m_tx.vout[td.m_internal_output_index], enote_pub_key);
     auto view_tag = cryptonote::get_output_view_tag(td.m_tx.vout[td.m_internal_output_index]);
 
@@ -3628,43 +4018,17 @@ std::unique_ptr<EnoteDetails> WalletImpl::getEnoteDetails(const std::size_t enot
     return enote_details;
 }
 //-------------------------------------------------------------------------------------------------------------------
-std::string WalletImpl::convertMultisigTxToStr(const PendingTransaction &multisig_ptx) const
-{
-    clearStatus();
-
-    if (checkBackgroundSync("cannot get multisig seed"))
-        return std::string();
-
-    try
-    {
-        checkMultisigWalletReady(m_wallet);
-
-        const PendingTransactionImpl *ptx_impl = dynamic_cast<const PendingTransactionImpl*>(&multisig_ptx);
-
-        tools::wallet2::multisig_tx_set multisig_tx_set;
-        multisig_tx_set.m_ptx = ptx_impl->m_pending_tx;
-        multisig_tx_set.m_signers = ptx_impl->m_signers;
-
-        return m_wallet->save_multisig_tx(multisig_tx_set);
-    }
-    catch (const exception &e)
-    {
-        setStatusError(string(tr("Failed to convert pending multisig tx to string: ")) + e.what());
-    }
-
-    return "";
-}
-//-------------------------------------------------------------------------------------------------------------------
 bool WalletImpl::saveMultisigTx(const PendingTransaction &multisig_ptx, const std::string &filename) const
 {
     clearStatus();
 
-    if (checkBackgroundSync("cannot get multisig seed"))
+    if (checkBackgroundSync("cannot save multisig tx"))
         return false;
 
     try
     {
         checkMultisigWalletReady(m_wallet);
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
 
         const PendingTransactionImpl *ptx_impl = dynamic_cast<const PendingTransactionImpl*>(&multisig_ptx);
 
@@ -3682,11 +4046,12 @@ bool WalletImpl::saveMultisigTx(const PendingTransaction &multisig_ptx, const st
     return false;
 }
 //-------------------------------------------------------------------------------------------------------------------
-PendingTransaction* WalletImpl::parseTxFromStr(const std::string &signed_tx_str)
+std::unique_ptr<PendingTransaction> WalletImpl::parseTxFromStr(const std::string &signed_tx_str)
 {
     clearStatus();
-    std::unique_ptr<PendingTransactionImpl> ptx(new PendingTransactionImpl(*this));
+    std::unique_ptr<PendingTransactionImpl> ptx(new PendingTransactionImpl(*this, /* needs_finish_loading */ true));
     std::shared_ptr<tools::wallet2::signed_tx_set> signed_tx_set_out = std::make_shared<tools::wallet2::signed_tx_set>();
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     bool r = m_wallet->parse_tx_from_str(signed_tx_str,
                                          ptx->m_pending_tx,
                                          /* accept_func = */ NULL,
@@ -3695,26 +4060,26 @@ PendingTransaction* WalletImpl::parseTxFromStr(const std::string &signed_tx_str)
     if (!r)
     {
         setStatusError(tr("Failed to parse signed tx from str"));
-        ptx->m_status = PendingTransaction::Status::Status_Error;
-        ptx->m_errorString = errorString();
-        return ptx.release();
+        return nullptr;
     }
 
     ptx->m_tx_key_images = signed_tx_set_out->tx_key_images;
+    ptx->m_key_images = signed_tx_set_out->key_images;
 
     // Check tx data and construct confirmation message
     std::string extra_message;
-    ptx->checkLoadedTx([&ptx](){return ptx->txCount();}, [&ptx](size_t n)->const tools::wallet2::tx_construction_data & {return ptx->m_pending_tx[n].construction_data;}, extra_message);
-    setStatus(ptx->status(), ptx->errorString());
+    if (!ptx->checkLoadedTx([&ptx](){return ptx->txCount();}, [&ptx](size_t n)->const tools::wallet2::tx_construction_data & {return ptx->m_pending_tx[n].construction_data;}, extra_message))
+      setStatus(ptx->status(), ptx->errorString());
 
-    return ptx.release();
+    return statusOk() ? std::move(ptx) : nullptr;
 }
 //-------------------------------------------------------------------------------------------------------------------
-PendingTransaction* WalletImpl::parseMultisigTxFromStr(const std::string &multisig_tx_str)
+std::unique_ptr<PendingTransaction> WalletImpl::parseMultisigTxFromStr(const std::string &multisig_tx_str, bool ask_for_confirmation /* = false */)
 {
     clearStatus();
 
-    std::unique_ptr<PendingTransactionImpl> ptx(new PendingTransactionImpl(*this));
+    std::unique_ptr<PendingTransactionImpl> ptx(new PendingTransactionImpl(*this, /* needs_finish_loading */ true));
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     try
     {
         checkMultisigWalletReady(m_wallet);
@@ -3733,7 +4098,57 @@ PendingTransaction* WalletImpl::parseMultisigTxFromStr(const std::string &multis
         return nullptr;
     }
 
-    return ptx.release();
+    // Check tx data and construct confirmation message
+    if (ask_for_confirmation) {
+        std::string extra_message;
+        if (!ptx->checkLoadedTx([&ptx](){return ptx->txCount();}, [&ptx](size_t n)->const tools::wallet2::tx_construction_data&{return ptx->m_pending_tx[n].construction_data;}, extra_message))
+          setStatus(ptx->status(), ptx->errorString());
+    }
+    // skip user confirmation - sanity check and add tx keys and additional tx keys
+    else if (!ptx->finishRestoringMultisigTransaction())
+    {
+        setStatusError(tr("Failed to parse multisig transaction: failed sanity check for adding tx keys"));
+        return nullptr;
+    }
+
+    return statusOk() ? std::move(ptx) : nullptr;
+}
+//-------------------------------------------------------------------------------------------------------------------
+std::unique_ptr<PendingTransaction> WalletImpl::deserializePtxFromBlobStr(const std::string &tx_blob)
+{
+    clearStatus();
+
+    std::unique_ptr<PendingTransactionImpl> pending_tx(new PendingTransactionImpl(*this));
+    auto &ptx = pending_tx->m_pending_tx.emplace_back();
+    try
+    {
+        binary_archive<false> ar{epee::strspan<std::uint8_t>(tx_blob)};
+        if (!::serialization::serialize(ar, ptx))
+            throw runtime_error("Failed to parse tx metadata");
+
+    }
+    catch(const exception &e) {
+        setStatusError(e.what());
+        return nullptr;
+    }
+
+    try
+    {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+        m_wallet->sanity_check_pending_tx(ptx,
+                /* redacted */ false,
+                /* expect_imported_key_images */ true,
+                /* transfer_ki_resolver */ std::nullopt,
+                /* allow_read_only */ true);
+    }
+    catch (const std::exception &e)
+    {
+        LOG_PRINT_L0("Failed to validate deserialized transaction: " << e.what());
+        setStatusError(std::string(tr("failed to validate deserialized transaction: ")) + e.what());
+        return nullptr;
+    }
+
+    return statusOk() ? std::move(pending_tx) : nullptr;
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getFeeMultiplier(std::uint32_t priority, int fee_algorithm) const
@@ -3754,7 +4169,16 @@ std::uint64_t WalletImpl::getFeeMultiplier(std::uint32_t priority, int fee_algor
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getBaseFee() const
 {
-    return m_wallet->get_base_fee();
+    clearStatus();
+    try
+    {
+        return m_wallet->get_base_fee();
+    }
+    catch (const exception &e)
+    {
+        setStatusError(string(tr("Failed to get base fee: ")) + e.what());
+    }
+    return 0;
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint32_t WalletImpl::adjustPriority(std::uint32_t priority)
@@ -3770,6 +4194,7 @@ void WalletImpl::coldTxAuxImport(const PendingTransaction &ptx, const std::vecto
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->cold_tx_aux_import(ptx_impl->m_pending_tx, tx_device_aux);
     }
     catch (const std::exception &e)
@@ -3789,6 +4214,7 @@ void WalletImpl::coldSignTx(const PendingTransaction &ptx_in, PendingTransaction
         tools::wallet2::signed_tx_set signed_txs;
         std::vector<cryptonote::address_parse_info> dsts_info;
 
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->cold_sign_tx(ptx_impl_in->m_pending_tx, signed_txs, dsts_info, ptx_impl_out->m_tx_device_aux);
         ptx_impl_out->m_key_images = signed_txs.key_images;
         ptx_impl_out->m_pending_tx = signed_txs.ptx;
@@ -3806,6 +4232,7 @@ void WalletImpl::discardUnmixableEnotes()
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->discard_unmixable_outputs();
     }
     catch (const std::exception &e)
@@ -3842,7 +4269,7 @@ void WalletImpl::setTxKey(const std::string &txid, const std::string &tx_key, co
             setStatusError(string(tr("Failed to parse additional tx key: ")) + additional_tx_key);
             return;
         }
-        additional_tx_keys_pod.push_back(tmp_additional_tx_key_pod);
+        additional_tx_keys_pod.push_back(std::move(tmp_additional_tx_key_pod));
     }
 
     boost::optional<cryptonote::account_public_address> single_destination_subaddress_pod = boost::none;
@@ -3854,12 +4281,18 @@ void WalletImpl::setTxKey(const std::string &txid, const std::string &tx_key, co
             setStatusError(string(tr("Failed to get account address from string: ")) + single_destination_subaddress);
             return;
         }
+        if (!info.is_subaddress)
+        {
+            setStatusError(tr("given address is not a subaddress"));
+            return;
+        }
         single_destination_subaddress_pod = info.address;
     }
 
     try
     {
-        m_wallet->set_tx_key(txid_pod, tx_key_pod, additional_tx_keys_pod, info.address);
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+        m_wallet->set_tx_key(txid_pod, tx_key_pod, additional_tx_keys_pod, single_destination_subaddress_pod);
     }
     catch (const std::exception &e)
     {
@@ -3867,8 +4300,9 @@ void WalletImpl::setTxKey(const std::string &txid, const std::string &tx_key, co
     }
 }
 //-------------------------------------------------------------------------------------------------------------------
-const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& WalletImpl::getAccountTags() const
+const std::pair<std::map<std::string, std::string>, std::vector<std::string>> WalletImpl::getAccountTags() const
 {
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     return m_wallet->get_account_tags();
 }
 //-------------------------------------------------------------------------------------------------------------------
@@ -3878,6 +4312,7 @@ void WalletImpl::setAccountTag(const std::set<uint32_t> &account_indices, const 
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->set_account_tag(account_indices, tag);
     }
     catch (const std::exception &e)
@@ -3892,6 +4327,7 @@ void WalletImpl::setAccountTagDescription(const std::string &tag, const std::str
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         m_wallet->set_account_tag_description(tag, description);
     }
     catch (const std::exception &e)
@@ -3913,6 +4349,7 @@ std::string WalletImpl::exportEnotesToStr(bool all, std::uint32_t start, std::ui
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         return m_wallet->export_outputs_to_str(all, start, count);
     }
     catch (const std::exception &e)
@@ -3935,6 +4372,7 @@ std::size_t WalletImpl::importEnotesFromStr(const std::string &enotes_str)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         return m_wallet->import_outputs_from_str(enotes_str);
     }
     catch (const std::exception &e)
@@ -3980,6 +4418,7 @@ std::uint64_t WalletImpl::hashEnotes(std::uint64_t enote_idx, std::string &hash)
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         crypto::hash hash_pod;
         boost::optional<std::uint64_t> idx = enote_idx == 0 ? boost::none : boost::optional<std::uint64_t>(enote_idx);
         std::uint64_t current_height = m_wallet->hash_m_transfers(idx, hash_pod);
@@ -3999,6 +4438,7 @@ void WalletImpl::finishRescanBcKeepKeyImages(std::uint64_t enote_idx, const std:
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         crypto::hash hash_pod;
         if (!epee::string_tools::hex_to_pod(hash, hash_pod))
             setStatusError(tr("Failed to parse hash"));
@@ -4051,11 +4491,16 @@ std::pair<std::size_t, std::uint64_t> WalletImpl::estimateTxSizeAndWeight(bool u
 std::uint64_t WalletImpl::importKeyImages(const std::vector<std::pair<std::string, std::string>> &signed_key_images, std::size_t offset, std::uint64_t &spent, std::uint64_t &unspent, bool check_spent)
 {
     clearStatus();
+    if (checkBackgroundSync("cannot import key images"))
+        return false;
+    if (check_spent && !trustedDaemon()) {
+        setStatusError(tr("Key images can only be imported with a trusted daemon"));
+        return false;
+    }
 
     std::vector<std::pair<crypto::key_image, crypto::signature>> signed_key_images_pod;
     crypto::key_image tmp_key_image_pod;
     crypto::signature tmp_signature_pod{};
-    size_t sig_size = sizeof(crypto::signature);
 
     signed_key_images_pod.reserve(signed_key_images.size());
 
@@ -4064,59 +4509,26 @@ std::uint64_t WalletImpl::importKeyImages(const std::vector<std::pair<std::strin
         if (!epee::string_tools::hex_to_pod(ski.first, tmp_key_image_pod))
         {
             setStatusError(string(tr("Failed to parse key image: ")) + ski.first);
-            return false;
+            return 0;
         }
-        if (!epee::string_tools::hex_to_pod(ski.second.substr(0, sig_size/2), tmp_signature_pod.c))
+        if (!epee::string_tools::hex_to_pod(ski.second, tmp_signature_pod))
         {
-            setStatusError(string(tr("Failed to parse signature.c: ")) + ski.second.substr(0, sig_size/2));
-            return false;
-        }
-        if (!epee::string_tools::hex_to_pod(ski.second.substr(sig_size/2, sig_size), tmp_signature_pod.r))
-        {
-            setStatusError(string(tr("Failed to parse signature.r: ")) + ski.second.substr(sig_size/2, sig_size));
-            return false;
+            setStatusError(string(tr("Failed to parse signature: ")) + ski.second);
+            return 0;
         }
         signed_key_images_pod.push_back(std::make_pair(tmp_key_image_pod, tmp_signature_pod));
     }
 
     try
     {
+        boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
         return m_wallet->import_key_images(signed_key_images_pod, offset, spent, unspent, check_spent);
     }
     catch (const std::exception &e)
     {
         setStatusError(string(tr("Failed to import key images: ")) + e.what());
     }
-    return false;
-}
-//-------------------------------------------------------------------------------------------------------------------
-bool WalletImpl::importKeyImages(const std::vector<std::string> &key_images, std::size_t offset, const std::unordered_set<std::size_t> &selected_enotes_indices)
-{
-    clearStatus();
-
-    std::vector<crypto::key_image> key_images_pod;
-    crypto::key_image tmp_key_image_pod;
-    key_images_pod.reserve(key_images.size());
-    for (std::string key_image : key_images)
-    {
-        if (!epee::string_tools::hex_to_pod(key_image, tmp_key_image_pod))
-        {
-            setStatusError(string(tr("Failed to parse key image: ")) + key_image);
-            return false;
-        }
-        key_images_pod.push_back(tmp_key_image_pod);
-    }
-
-    try
-    {
-        boost::optional<std::unordered_set<std::size_t>> optional_selected_enote_indices = selected_enotes_indices.empty() ? boost::none : boost::optional<std::unordered_set<std::size_t>>(selected_enotes_indices);
-        return m_wallet->import_key_images(key_images_pod, offset, optional_selected_enote_indices);
-    }
-    catch (const std::exception &e)
-    {
-        setStatusError(string(tr("Failed to import key images: ")) + e.what());
-    }
-    return false;
+    return 0;
 }
 //-------------------------------------------------------------------------------------------------------------------
 bool WalletImpl::getAllowMismatchedDaemonVersion() const
@@ -4139,81 +4551,18 @@ void WalletImpl::setDeviceDerivationPath(std::string device_derivation_path)
     m_wallet->device_derivation_path(device_derivation_path);
 }
 //-------------------------------------------------------------------------------------------------------------------
-bool WalletImpl::setDaemon(const std::string &daemon_address,
-        const std::string &daemon_username /* = "" */,
-        const std::string &daemon_password /* = "" */,
-        bool trusted_daemon /* = false */,
-        Wallet::SSLSupport ssl_support /* = Wallet::SSLSupport::SSLSupport_Autodetect */,
-        const std::string &ssl_private_key_path /* = "" */,
-        const std::string &ssl_certificate_path /* = "" */,
-        const std::string &ssl_ca_file_path /* = "" */,
-        const std::vector<std::string> &ssl_allowed_fingerprints_str /* = {} */,
-        bool ssl_allow_any_cert /* = false */,
-        const std::string &proxy /* = "" */)
-{
-    clearStatus();
-
-    // SSL allowed fingerprints
-    std::vector<std::vector<uint8_t>> ssl_allowed_fingerprints;
-    ssl_allowed_fingerprints.reserve(ssl_allowed_fingerprints_str.size());
-    for (const std::string &fp: ssl_allowed_fingerprints_str)
-    {
-        ssl_allowed_fingerprints.push_back({});
-        std::vector<uint8_t> &v = ssl_allowed_fingerprints.back();
-        for (auto c: fp)
-            v.push_back(c);
-    }
-
-    // SSL options
-    epee::net_utils::ssl_options_t ssl_options = epee::net_utils::ssl_support_t::e_ssl_support_enabled;
-    if (ssl_allow_any_cert)
-        ssl_options.verification = epee::net_utils::ssl_verification_t::none;
-    else if (!ssl_allowed_fingerprints.empty() || !ssl_ca_file_path.empty())
-        ssl_options = epee::net_utils::ssl_options_t{std::move(ssl_allowed_fingerprints), ssl_ca_file_path};
-
-    ssl_options.support = static_cast<epee::net_utils::ssl_support_t>(ssl_support);
-
-    ssl_options.auth = epee::net_utils::ssl_authentication_t{
-        std::move(ssl_private_key_path), std::move(ssl_certificate_path)
-    };
-
-    const bool verification_required =
-        ssl_options.verification != epee::net_utils::ssl_verification_t::none &&
-        ssl_options.support == epee::net_utils::ssl_support_t::e_ssl_support_enabled;
-
-    if (verification_required && !ssl_options.has_strong_verification(boost::string_ref{}))
-    {
-        setStatusError(string(tr("SSL is enabled but no user certificate or fingerprints were provided")));
-        return false;
-    }
-
-    // daemon login
-    if(daemon_username != "")
-        m_daemon_login.emplace(daemon_username, daemon_password);
-
-    // set daemon
-    try
-    {
-        return m_wallet->set_daemon(daemon_address, m_daemon_login, trusted_daemon, ssl_options, proxy);
-    }
-    catch (const std::exception &e)
-    {
-        setStatusError(string(tr("Failed to set daemon: ")) + e.what());
-    }
-    return false;
-}
-//-------------------------------------------------------------------------------------------------------------------
 bool WalletImpl::verifyPassword(const std::string_view &password)
 {
+    boost::lock_guard<boost::mutex> guarg(m_verifyPasswordMutex);
     clearStatus();
 
     bool r = false;
     bool was_locked = false;
 
-    if (isKeysFileLocked())
+    if (m_wallet->is_keys_file_locked())
     {
         was_locked = true;
-        unlockKeysFile();
+        m_wallet->unlock_keys_file();
     }
 
     try
@@ -4222,7 +4571,7 @@ bool WalletImpl::verifyPassword(const std::string_view &password)
         r = tools::wallet2::verify_password(keysFilename(),
                                             epee::wipeable_string(password.data(), password.size()),
                                             no_spend_key,
-                                            hw::get_device("default"),
+                                            m_wallet->get_account().get_device(),
                                             m_kdf_rounds);
     }
     catch (const std::exception &e)
@@ -4231,43 +4580,46 @@ bool WalletImpl::verifyPassword(const std::string_view &password)
     }
 
     if (was_locked)
-        lockKeysFile();
+        m_wallet->lock_keys_file();
+
+    if (!r)
+        setStatusError(tr("invalid password"));
 
     return r;
 }
 //-------------------------------------------------------------------------------------------------------------------
-void WalletImpl::encryptKeys(const std::string_view &password)
-{
-    m_wallet->encrypt_keys(epee::wipeable_string(password.data(), password.size()));
-}
-//-------------------------------------------------------------------------------------------------------------------
-void WalletImpl::decryptKeys(const std::string_view &password)
-{
-    m_wallet->decrypt_keys(epee::wipeable_string(password.data(), password.size()));
-}
-//-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getMinRingSize() const
 {
+    clearStatus();
     try { return m_wallet->get_min_ring_size(); }
     catch (const std::exception &e)
-    { setStatusError(std::string(tr("failed to get min ring size")) + e.what()); }
+    { setStatusError(std::string(tr("failed to get min ring size: ")) + e.what()); }
     return 0;
 }
 std::uint64_t WalletImpl::getMaxRingSize() const
 {
+    clearStatus();
     try { return m_wallet->get_max_ring_size(); }
     catch (const std::exception &e)
-    { setStatusError(std::string(tr("failed to get max ring size")) + e.what()); }
+    { setStatusError(std::string(tr("failed to get max ring size: ")) + e.what()); }
     return 0;
 }
 std::uint64_t WalletImpl::adjustMixin(const std::uint64_t fake_outs_count) const
 {
-    return m_wallet->adjust_mixin(fake_outs_count);
+    clearStatus();
+    try { return m_wallet->adjust_mixin(fake_outs_count); }
+    catch (const std::exception &e)
+    { setStatusError(std::string(tr("failed to adjust mixin: ")) + e.what()); }
+    return 0;
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getDaemonAdjustedTime() const
 {
-    return m_wallet->get_daemon_adjusted_time();
+    clearStatus();
+    try { return m_wallet->get_daemon_adjusted_time(); }
+    catch (const std::exception &e)
+    { setStatusError(std::string(tr("failed to get daemon adjusted time: ")) + e.what()); }
+    return 0;
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getLastBlockReward() const
@@ -4277,6 +4629,7 @@ std::uint64_t WalletImpl::getLastBlockReward() const
 //-------------------------------------------------------------------------------------------------------------------
 bool WalletImpl::hasUnknownKeyImages() const
 {
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     return m_wallet->has_unknown_key_images();
 }
 //-------------------------------------------------------------------------------------------------------------------
@@ -4288,6 +4641,11 @@ bool WalletImpl::getExplicitRefreshFromBlockHeight() const
 void WalletImpl::setExplicitRefreshFromBlockHeight(bool do_explicit_refresh)
 {
     m_wallet->explicit_refresh_from_block_height(do_explicit_refresh);
+}
+//-------------------------------------------------------------------------------------------------------------------
+void WalletImpl::setTxNotify(const std::string &tx_notify)
+{
+    m_wallet->set_tx_notify(std::shared_ptr<tools::Notify>(new tools::Notify(tx_notify.c_str())));
 }
 //-------------------------------------------------------------------------------------------------------------------
 // Wallet Settings getter/setter
@@ -4302,7 +4660,7 @@ void WalletImpl::setSeedLanguage(const std::string &arg)
     if (checkBackgroundSync("cannot set seed language"))
         return;
 
-    if (crypto::ElectrumWords::is_valid_language(arg))
+    if (arg.empty() || crypto::ElectrumWords::is_valid_language(arg, m_wallet->is_polyseed()))
         m_wallet->set_seed_language(arg);
     else
         setStatusError(string(tr("Failed to set seed language. Language not valid: ")) + arg);
@@ -4373,9 +4731,37 @@ Wallet::AskPasswordType WalletImpl::getAskPasswordType() const
     return static_cast<AskPasswordType>(m_wallet->ask_password());
 }
 //-------------------------------------------------------------------------------------------------------------------
-void WalletImpl::setAskPasswordType(AskPasswordType ask_password_type)
+bool WalletImpl::setAskPasswordType(AskPasswordType ask_password_type, const std::string_view &password /* = "" */)
 {
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
+    const AskPasswordType cur_ask = getAskPasswordType();
+    std::optional<std::unique_lock<std::recursive_timed_mutex>> key_encryption_lock = std::nullopt;
+    // we only care about the lock here
+    (void)m_wallet->is_key_encryption_enabled_try_with_lock(key_encryption_lock);
+    if (!m_wallet->is_unattended() && !watchOnly() && !isBackgroundWallet())
+    {
+        if (!verifyPassword(password))
+            return false;
+        if (!key_encryption_lock)
+        {
+            setStatusError(tr("failed to acquire key encryption lock"));
+            return false;
+        }
+        try {
+            if (cur_ask == Wallet::AskPasswordType::AskPassword_ToDecrypt && ask_password_type != Wallet::AskPasswordType::AskPassword_ToDecrypt)
+                m_wallet->decrypt_keys(epee::wipeable_string(password.data(), password.size()));
+            else if (cur_ask != Wallet::AskPasswordType::AskPassword_ToDecrypt && ask_password_type == Wallet::AskPasswordType::AskPassword_ToDecrypt)
+                m_wallet->encrypt_keys(epee::wipeable_string(password.data(), password.size()));
+        }
+        catch (const std::exception &e)
+        {
+            setStatusError(std::string(tr("failed to set ask_password_type: ")) + e.what());
+            return false;
+        }
+    }
+
     m_wallet->ask_password(static_cast<tools::wallet2::AskPasswordType>(ask_password_type));
+    return true;
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getMaxReorgDepth() const
@@ -4497,7 +4883,13 @@ std::pair<std::uint32_t, std::uint32_t> WalletImpl::getSubaddressLookahead() con
 //-------------------------------------------------------------------------------------------------------------------
 void WalletImpl::setSubaddressLookahead(uint32_t major, uint32_t minor)
 {
-    m_wallet->set_subaddress_lookahead(major, minor);
+    clearStatus();
+    try {
+        m_wallet->set_subaddress_lookahead(major, minor);
+    }
+    catch (const std::exception &e) {
+        setStatusError((boost::format(tr("failed to set subaddresss lookahead: %s")) % e.what()).str());
+    }
 }
 //-------------------------------------------------------------------------------------------------------------------
 std::uint64_t WalletImpl::getSegregationHeight() const
@@ -4610,31 +5002,19 @@ void WalletImpl::setEnableMultisig(bool do_enable_multisig)
     m_wallet->enable_multisig(do_enable_multisig);
 }
 //-------------------------------------------------------------------------------------------------------------------
+bool WalletImpl::getEnableDNS() const
+{
+    return m_wallet->is_dns_enabled();
+}
+//-------------------------------------------------------------------------------------------------------------------
+void WalletImpl::setEnableDNS(bool do_enable_dns)
+{
+    m_wallet->enable_dns(do_enable_dns);
+}
+//-------------------------------------------------------------------------------------------------------------------
 
 //-------------------------------------------------------------------------------------------------------------------
 // PRIVATE
-//-------------------------------------------------------------------------------------------------------------------
-std::size_t WalletImpl::getEnoteIndex(const std::string &key_image) const
-{
-    std::vector<std::unique_ptr<EnoteDetails>> enote_details = getEnoteDetails();
-    for (size_t idx = 0; idx < enote_details.size(); ++idx)
-    {
-        const auto &ed = dynamic_cast<EnoteDetailsImpl &>(*enote_details[idx].get());
-        if (ed.m_key_image == key_image)
-        {
-            if (ed.m_key_image_known)
-                return idx;
-            else if (ed.m_key_image_partial)
-            {
-                setStatusError("Failed to get enote index by key image: Enote detail lookups are not allowed for multisig partial key images");
-                return 0;
-            }
-        }
-    }
-
-    setStatusError("Failed to get enote index by key image: Key image not found");
-    return 0;
-}
 //-------------------------------------------------------------------------------------------------------------------
 std::string WalletImpl::getPaymentIdFromExtra(const std::vector<std::uint8_t> &tx_extra) const
 {
@@ -4667,6 +5047,202 @@ bool WalletImpl::statusOk() const
 {
     boost::lock_guard<boost::mutex> l(m_statusMutex);
     return m_status == Status_Ok;
+}
+//-------------------------------------------------------------------------------------------------------------------
+std::unique_ptr<TransactionDescription> WalletImpl::getTxDescription(const std::vector<tools::wallet2::tx_construction_data> &cds, const std::vector<std::uint64_t> &tx_weights, int &error_code_out, std::string &error_msg_out) const
+{
+    error_code_out = Status_Ok;
+    error_msg_out = "";
+
+    std::unique_ptr<TransactionDescription> tx_desc{new TransactionDescription{}};
+    TxSummary &tx_sum = tx_desc->tx_summary;
+    // init summary
+    tx_sum = TxSummary{
+        /* amount_in */ 0,
+        /* amount_out */ 0,
+        /* recipients */ {},
+        /* change_amount */ 0,
+        /* change_address */ "",
+        /* fee */ 0
+    };
+
+    if (!tx_weights.empty() && tx_weights.size() != cds.size())
+    {
+        error_code_out = Status_Error;
+        error_msg_out = tr("Size of tx_weights does not match size of tx_construction_data");
+        return nullptr;
+    }
+    try
+    {
+        std::unordered_map<cryptonote::account_public_address, std::pair<std::string, uint64_t>> tx_dests;
+        std::unordered_map<cryptonote::account_public_address, std::pair<std::string, uint64_t>> all_dests;
+        int first_known_non_zero_change_index = -1;
+
+        // construction data per tx
+        for (size_t n = 0; n < cds.size(); ++n)
+        {
+            const tools::wallet2::tx_construction_data &cd = cds[n];
+            // init construction data entry
+            tx_desc->tx_descriptions.push_back({
+                /* amount_in */ 0,
+                /* amount_out */ 0,
+                /* ring_size */ numeric_limits<std::uint32_t>::max(),
+                /* unlock_time */ 0,
+                /* sources */ {},
+                /* recipients */ {},
+                /* payment_id */ "",
+                /* change_amount */ 0,
+                /* change_address */ "",
+                /* fee */ 0,
+                /* weight */ 0,
+                /* dummy_outputs */ 0,
+                /* extra */ ""}
+            );
+            TxDescriptionSingle &desc = tx_desc->tx_descriptions.back();
+
+            // Clear the recipients collection ready for this loop iteration
+            tx_dests.clear();
+
+            // get payment id from tx extra
+            std::vector<cryptonote::tx_extra_field> tx_extra_fields;
+            bool has_encrypted_payment_id = false;
+            crypto::hash8 payment_id8 = crypto::null_hash8;
+            if (cryptonote::parse_tx_extra(cd.extra, tx_extra_fields))
+            {
+                cryptonote::tx_extra_nonce extra_nonce;
+                if (find_tx_extra_field_by_type(tx_extra_fields, extra_nonce))
+                {
+                    crypto::hash payment_id;
+                    if(cryptonote::get_encrypted_payment_id_from_tx_extra_nonce(extra_nonce.nonce, payment_id8))
+                    {
+                        if (payment_id8 != crypto::null_hash8)
+                        {
+                            desc.payment_id = epee::string_tools::pod_to_hex(payment_id8);
+                            has_encrypted_payment_id = true;
+                        }
+                    }
+                    else if (cryptonote::get_payment_id_from_tx_extra_nonce(extra_nonce.nonce, payment_id))
+                    {
+                        desc.payment_id = epee::string_tools::pod_to_hex(payment_id);
+                    }
+                }
+            }
+
+            // fill sources
+            for (size_t s = 0; s < cd.sources.size(); ++s)
+            {
+                const cryptonote::tx_source_entry &src_in = cd.sources[s];
+                const cryptonote::tx_source_entry::output_entry &real_ring_member = src_in.outputs.at(src_in.real_output);
+                TxSource &src_out = desc.sources.emplace_back();
+                src_out.amount = src_in.amount;
+                src_out.global_index = real_ring_member.first;
+                src_out.rct = src_in.rct;
+                src_out.pubkey = epee::string_tools::pod_to_hex(real_ring_member.second);
+                desc.amount_in += src_in.amount;
+                size_t ring_size = src_in.outputs.size();
+                if (ring_size < desc.ring_size)
+                    desc.ring_size = ring_size;
+            }
+
+            // fill destinations
+            for (size_t d = 0; d < cd.splitted_dsts.size(); ++d)
+            {
+                const cryptonote::tx_destination_entry &entry = cd.splitted_dsts[d];
+                std::string address = cryptonote::get_account_address_as_str(static_cast<cryptonote::network_type>(nettype()), entry.is_subaddress, entry.addr);
+                if (has_encrypted_payment_id && !entry.is_subaddress && address != entry.original)
+                    address = cryptonote::get_account_integrated_address_as_str(static_cast<cryptonote::network_type>(nettype()), entry.addr, payment_id8);
+                auto i = tx_dests.find(entry.addr);
+                if (i == tx_dests.end())
+                    tx_dests.insert(std::make_pair(entry.addr, std::make_pair(address, entry.amount)));
+                else
+                    i->second.second += entry.amount;
+                desc.amount_out += entry.amount;
+            }
+
+            // handle change amount
+            if (cd.change_dts.amount > 0)
+            {
+                auto it = tx_dests.find(cd.change_dts.addr);
+                if (it == tx_dests.end())
+                {
+                    error_code_out = Status_Error;
+                    error_msg_out = "Claimed change does not go to a paid address";
+                    return nullptr;
+                }
+                if (it->second.second < cd.change_dts.amount)
+                {
+                    error_code_out = Status_Error;
+                    error_msg_out = "Claimed change is larger than payment to the change address";
+                    return nullptr;
+                }
+                if (cd.change_dts.amount > 0)
+                {
+                    if (first_known_non_zero_change_index == -1)
+                        first_known_non_zero_change_index = n;
+                    const tools::wallet2::tx_construction_data &cdn = cds[first_known_non_zero_change_index];
+                    if (memcmp(&cd.change_dts.addr, &cdn.change_dts.addr, sizeof(cd.change_dts.addr)))
+                    {
+                        error_code_out = Status_Error;
+                        error_msg_out = "Change goes to more than one address";
+                        return nullptr;
+                    }
+                }
+                desc.change_amount += cd.change_dts.amount;
+                it->second.second -= cd.change_dts.amount;
+                if (it->second.second == 0)
+                    tx_dests.erase(cd.change_dts.addr);
+            }
+
+            // separate dummy outputs from real outputs
+            for (auto i = tx_dests.begin(); i != tx_dests.end(); ++i)
+            {
+                if (i->second.second > 0)
+                {
+                    desc.recipients.push_back({i->second.first, i->second.second});
+                    auto it_in_all = all_dests.find(i->first);
+                    if (it_in_all == all_dests.end())
+                        all_dests.insert(std::make_pair(i->first, i->second));
+                    else
+                        it_in_all->second.second += i->second.second;
+                }
+                else
+                    ++desc.dummy_outputs;
+            }
+
+            // set change address
+            if (desc.change_amount > 0)
+            {
+                desc.change_address = get_account_address_as_str(static_cast<cryptonote::network_type>(nettype()), cd.subaddr_account > 0, cd.change_dts.addr);
+                tx_sum.change_address = desc.change_address;
+            }
+
+            desc.fee = desc.amount_in - desc.amount_out;
+            // An unsigned txset does not contain a transaction with an exact weight yet.
+            if (!tx_weights.empty())
+                desc.weight = tx_weights[n];
+            desc.unlock_time = cd.unlock_time;
+            desc.extra = epee::to_hex::string({cd.extra.data(), cd.extra.size()});
+
+            // Update summary items
+            tx_sum.amount_in += desc.amount_in;
+            tx_sum.amount_out += desc.amount_out;
+            tx_sum.change_amount += desc.change_amount;
+            tx_sum.fee += desc.fee;
+        }
+
+        // Populate the summary recipients list
+        for (auto i = all_dests.begin(); i != all_dests.end(); ++i)
+        {
+            tx_sum.recipients.push_back({i->second.first, i->second.second});
+        }
+    }
+    catch (const std::exception &e)
+    {
+        error_code_out = Status_Error;
+        error_msg_out = "failed to describe transfer";
+        return nullptr;
+    }
+    return tx_desc;
 }
 //-------------------------------------------------------------------------------------------------------------------
 

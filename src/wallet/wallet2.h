@@ -115,7 +115,7 @@ private:
     wallet_keys_unlocker(wallet2 &w, const epee::wipeable_string *password);
     ~wallet_keys_unlocker();
   private:
-    tools::wallet2 &w;
+    wallet2 &w;
     bool should_relock;
     crypto::chacha_key key;
     static boost::mutex lockers_lock;
@@ -825,6 +825,7 @@ private:
     const cryptonote::account_base& get_account()const{return m_account;}
 
     bool is_key_encryption_enabled() const;
+    bool is_key_encryption_enabled_try_with_lock(std::optional<std::unique_lock<std::recursive_timed_mutex>> &key_encryption_lock_out) const;
     void encrypt_keys(const crypto::chacha_key &key);
     void encrypt_keys(const epee::wipeable_string &password);
     void decrypt_keys(const crypto::chacha_key &key);
@@ -1000,7 +1001,7 @@ private:
     bool load_multisig_tx(cryptonote::blobdata blob, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func = NULL, bool skip_callback = false);
     bool load_multisig_tx_from_file(const std::string &filename, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func = NULL, bool skip_callback = false);
     // call this after load_multisig_tx*(..., skip_callback = true), when loading the tx was accepted
-    void finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs);
+    bool finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs);
     bool sign_multisig_tx_from_file(const std::string &filename, std::vector<crypto::hash> &txids, std::function<bool(const multisig_tx_set&)> accept_func);
     bool sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<crypto::hash> &txids);
     bool sign_multisig_tx_to_file(multisig_tx_set &exported_txs, const std::string &filename, std::vector<crypto::hash> &txids);
@@ -1855,6 +1856,8 @@ private:
     crypto::chacha_key m_cache_key;
     boost::optional<crypto::chacha_key> m_custom_background_key = boost::none;
     std::shared_ptr<wallet_keys_unlocker> m_encrypt_keys_after_refresh;
+    std::atomic<bool> m_keys_encrypted{false};
+    mutable std::recursive_timed_mutex m_key_encryption_mutex;
 
     bool m_unattended;
     bool m_devices_registered;
