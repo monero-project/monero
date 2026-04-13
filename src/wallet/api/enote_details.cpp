@@ -34,7 +34,8 @@ namespace Monero {
 EnoteDetails::~EnoteDetails() {}
 
 
-EnoteDetailsImpl::EnoteDetailsImpl():
+EnoteDetailsImpl::EnoteDetailsImpl(const WalletImpl &wallet):
+    m_wallet_impl(wallet),
     m_block_height(0),
     m_unlock_time(0),
     m_internal_enote_index(0),
@@ -57,8 +58,12 @@ std::string EnoteDetailsImpl::onetimeAddress() const
 { return m_onetime_address; }
 std::string EnoteDetailsImpl::viewTag() const
 { return m_view_tag; }
-std::string EnoteDetailsImpl::paymentId() const
-{ return m_payment_id; }
+std::string EnoteDetailsImpl::paymentId()
+{
+    if (!m_payment_id)
+        *m_payment_id = m_wallet_impl.getPaymentIdFromExtra(m_tx_extra);
+    return *m_payment_id;
+}
 std::uint64_t EnoteDetailsImpl::blockHeight() const
 { return m_block_height; }
 std::uint64_t EnoteDetailsImpl::unlockTime() const

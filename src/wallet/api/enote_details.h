@@ -29,6 +29,7 @@
 #pragma once
 
 #include "wallet/api/wallet2_api.h"
+#include "wallet/api/wallet.h"
 
 
 namespace Monero {
@@ -36,11 +37,11 @@ namespace Monero {
 class EnoteDetailsImpl : public EnoteDetails
 {
 public:
-    EnoteDetailsImpl();
+    EnoteDetailsImpl(const WalletImpl &wallet);
     ~EnoteDetailsImpl() override;
     std::string onetimeAddress() const override;
     std::string viewTag() const override;
-    std::string paymentId() const override;
+    std::string paymentId() override;
     std::uint64_t blockHeight() const override;
     std::uint64_t unlockTime() const override;
     bool isUnlocked() const override;
@@ -67,9 +68,13 @@ public:
 private:
     friend class WalletImpl;
 
+    const WalletImpl &m_wallet_impl;
+
     std::string m_onetime_address;
     std::string m_view_tag;
-    std::string m_payment_id;
+    // not public, only used internally to compute m_payment_id
+    std::vector<std::uint8_t> m_tx_extra;
+    optional<std::string> m_payment_id;
     std::uint64_t m_block_height;
     std::uint64_t m_unlock_time;
     bool m_is_unlocked;
