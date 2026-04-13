@@ -29,6 +29,7 @@
 #pragma once
 
 #include "wallet/api/wallet2_api.h"
+#include "wallet/api/wallet.h"
 
 
 namespace Monero {
