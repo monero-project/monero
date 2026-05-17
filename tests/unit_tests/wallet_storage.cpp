@@ -1042,6 +1042,14 @@ TEST(wallet_storage, gen_ascii_format)
     ASSERT_TRUE(is_file_exist(target_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(target_wallet_file.string() + ".keys"));
 
+    // The wallet cache stays binary even when exports use ASCII.
+    {
+        std::string contents;
+        ASSERT_TRUE(load_file_to_string(target_wallet_file.string(), contents));
+        tools::wallet2::cache_file_data cache;
+        ASSERT_TRUE(serialization::parse_binary(contents, cache));
+    }
+
     // Assert that we store keys in ascii format
     {
         std::string key_file_contents;
