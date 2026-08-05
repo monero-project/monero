@@ -110,3 +110,4 @@ complete -c monerod -l rpc-max-connections-per-public-ip -r -d "Max RPC connecti
 complete -c monerod -l rpc-max-connections-per-private-ip -r -d "Max RPC connections per private and localhost IP permitted. Default: 25"
 complete -c monerod -l rpc-max-connections -r -d "Max RPC connections permitted. Default: 100"
 complete -c monerod -l rpc-response-soft-limit -r -d "Max response bytes that can be queued, enforced at next response attempt. Default: 26214400"
+complete -c monerod -l rpc-threads -r -d "Number of threads to use for the RPC server"
