@@ -33,6 +33,7 @@
 #include "fcmp_pp/fcmp_pp_types.h"
 #include "ringct/rctTypes.h"
 #include <boost/thread/tss.hpp>
+#include <thread>
 
 #include <lmdb.h>
 
@@ -365,6 +366,7 @@ public:
   void block_rtxn_abort() const override;
 
   bool block_rtxn_start(MDB_txn **mtxn, mdb_txn_cursors **mcur) const;
+  bool txn_active_on_this_thread() const;
 
   void pop_block(block& blk, std::vector<transaction>* txs) override;
 
@@ -556,7 +558,7 @@ private:
   std::string m_folder;
   mdb_txn_safe* m_write_txn; // may point to either a short-lived txn or a batch txn
   mdb_txn_safe* m_write_batch_txn; // persist batch txn outside of BlockchainLMDB
-  boost::thread::id m_writer;
+  std::atomic<std::thread::id> m_writer{std::thread::id()}; // cleared when the write txn ends
 
   bool m_batch_transactions; // support for batch transactions
   bool m_batch_active; // whether batch transaction is in progress
