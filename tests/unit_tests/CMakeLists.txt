@@ -79,6 +79,7 @@ set(unit_tests_sources
   parse_amount.cpp
   pruning.cpp
   random.cpp
+  recursive_shared_mutex.cpp
   request_manager.cpp
   rolling_median.cpp
   scaling_2021.cpp
