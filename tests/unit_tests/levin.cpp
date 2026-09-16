@@ -371,6 +371,34 @@ namespace
     };
 }
 
+TEST(levin, invoke_timer_refresh)
+{
+    const auto check = [](int command, std::size_t expected_cancellations) {
+        SCOPED_TRACE(command);
+        boost::asio::io_context io;
+        cryptonote::levin::connections connections;
+        cryptonote::levin::detail::p2p_context context;
+        test_endpoint endpoint{io};
+        epee::levin::async_protocol_handler<cryptonote::levin::detail::p2p_context> protocol{&endpoint, connections, context};
+        const auto on_result = [](int code, epee::span<const uint8_t>, auto&) {
+            EXPECT_EQ(LEVIN_ERROR_CONNECTION_DESTROYED, code);
+        };
+        constexpr uint64_t timeout_ms = 60 * 60 * 1000;
+        ASSERT_TRUE(protocol.add_invoke_response_handler(on_result, timeout_ms, protocol, command));
+        ASSERT_EQ(1u, protocol.m_invoke_response_handlers.size());
+        protocol.m_invoke_response_handlers.front()->reset_timer();
+
+        // Renewing a timer queues a canceled wait. A fixed deadline leaves the original wait pending.
+        EXPECT_EQ(expected_cancellations, io.poll());
+        protocol.release_protocol();
+        EXPECT_EQ(1u, io.poll());
+    };
+
+    check(nodetool::COMMAND_PING::ID, 0);
+    check(nodetool::COMMAND_HANDSHAKE_T<cryptonote::CORE_SYNC_DATA>::ID, 0);
+    check(nodetool::COMMAND_TIMED_SYNC_T<cryptonote::CORE_SYNC_DATA>::ID, 1);
+}
+
 TEST(make_header, no_expect_return)
 {
     static constexpr const std::size_t max_length = std::numeric_limits<std::size_t>::max();
