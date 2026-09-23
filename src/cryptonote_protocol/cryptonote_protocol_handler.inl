@@ -173,12 +173,23 @@ namespace cryptonote
       if (context.m_state == cryptonote_connection_context::state_synchronizing && context.m_last_request_time != boost::date_time::not_a_date_time)
       {
         const boost::posix_time::ptime now = boost::posix_time::microsec_clock::universal_time();
-        const boost::posix_time::time_duration dt = now - context.m_last_request_time;
+        boost::posix_time::ptime timeout_start = context.m_last_request_time;
+        if (context.m_last_request_timeout != boost::date_time::not_a_date_time)
+          timeout_start = std::max(timeout_start, context.m_last_request_timeout);
+        const boost::posix_time::time_duration dt = now - timeout_start;
         const auto ms = dt.total_microseconds();
         if (ms > IDLE_PEER_KICK_TIME || (context.m_expect_response && ms > NON_RESPONSIVE_PEER_KICK_TIME))
         {
-          if (context.m_score-- >= 0)
+          if (context.m_score >= 0 && context.m_last_request_timeout.is_not_a_date_time())
           {
+            if (context.m_expect_response)
+            {
+              // Sync responses have no request ID, so keep the original request pending.
+              context.m_last_request_timeout = now;
+              MDEBUG(context << " extending wait for response " << context.m_expect_response);
+              return true;
+            }
+            --context.m_score;
             MINFO(context << " kicking idle peer, last update " << (dt.total_microseconds() / 1.e6) << " seconds ago, expecting " << (int)context.m_expect_response);
             context.m_last_request_time = boost::date_time::not_a_date_time;
             context.m_expect_response = 0;
@@ -189,7 +200,7 @@ namespace cryptonote
           }
           else
           {
-            MINFO(context << "dropping idle peer with negative score");
+            MINFO(context << " dropping idle peer after timeout");
             drop_connection_with_score(context, context.m_expect_response == 0 ? 1 : 5, false);
             return false;
           }
@@ -205,19 +216,7 @@ namespace cryptonote
     }
 
     if(context.m_state == cryptonote_connection_context::state_synchronizing && context.m_last_request_time == boost::posix_time::not_a_date_time)
-    {
-      NOTIFY_REQUEST_CHAIN::request r = {};
-      context.m_needed_objects.clear();
-      context.m_last_known_hash = crypto::null_hash;
-      m_core.get_short_chain_history(r.block_ids, context.m_expect_height);
-      handler_request_blocks_history( r.block_ids ); // change the limit(?), sleep(?)
-      r.prune = m_sync_pruned_blocks;
-      context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
-      context.m_expect_response = NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
-      MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size() );
-      post_notify<NOTIFY_REQUEST_CHAIN>(r, context);
-      MLOG_PEER_STATE("requesting chain");
-    }
+      send_initial_chain_request(context);
     else if(context.m_state == cryptonote_connection_context::state_standby)
     {
       context.m_state = cryptonote_connection_context::state_synchronizing;
@@ -721,18 +720,8 @@ namespace cryptonote
     }
     else if( bvc.m_marked_as_orphaned )
     {
-      context.m_needed_objects.clear();
-      context.m_last_known_hash = crypto::null_hash;
       context.m_state = cryptonote_connection_context::state_synchronizing;
-      NOTIFY_REQUEST_CHAIN::request r = {};
-      m_core.get_short_chain_history(r.block_ids, context.m_expect_height);
-      handler_request_blocks_history( r.block_ids ); // change the limit(?), sleep(?)
-      r.prune = m_sync_pruned_blocks;
-      context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
-      context.m_expect_response = NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
-      MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size() );
-      post_notify<NOTIFY_REQUEST_CHAIN>(r, context);
-      MLOG_PEER_STATE("requesting chain");
+      send_initial_chain_request(context);
     }
 
     if (bvc.m_added_to_main_chain || bvc.m_already_exists)
@@ -2027,6 +2016,29 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::send_initial_chain_request(cryptonote_connection_context& context)
+  {
+    context.m_needed_objects.clear();
+    context.m_last_known_hash = crypto::null_hash;
+    NOTIFY_REQUEST_CHAIN::request request = {};
+    m_core.get_short_chain_history(request.block_ids, context.m_expect_height);
+    request.prune = m_sync_pruned_blocks;
+    send_chain_request(context, request);
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::send_chain_request(cryptonote_connection_context& context, NOTIFY_REQUEST_CHAIN::request& request)
+  {
+    handler_request_blocks_history(request.block_ids);
+    context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
+    context.m_last_request_timeout = boost::date_time::not_a_date_time;
+    context.m_expect_response = NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
+    MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << request.block_ids.size());
+    post_notify<NOTIFY_REQUEST_CHAIN>(request, context);
+    MLOG_PEER_STATE("requesting chain");
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
   bool t_cryptonote_protocol_handler<t_core>::request_missing_objects(cryptonote_connection_context& context, bool check_having_blocks, bool force_next_span)
   {
     // flush stale spans
@@ -2072,14 +2084,9 @@ skip:
         r.block_ids.push_front(context.m_last_known_hash);
       }
 
-      handler_request_blocks_history(r.block_ids);
       r.prune = m_sync_pruned_blocks;
       context.m_refresh_for_next_span = refresh;
-      context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
-      context.m_expect_response = NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
-      MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size());
-      post_notify<NOTIFY_REQUEST_CHAIN>(r, context);
-      MLOG_PEER_STATE("requesting chain");
+      send_chain_request(context, r);
       return true;
     };
 
@@ -2450,6 +2457,7 @@ skip:
           }
         }
         context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
+        context.m_last_request_timeout = boost::date_time::not_a_date_time;
         context.m_expect_height = span.first;
         context.m_expect_response = NOTIFY_RESPONSE_GET_OBJECTS::ID;
         MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_GET_OBJECTS: blocks.size()=" << req.blocks.size()
