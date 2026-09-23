@@ -161,6 +161,8 @@ namespace cryptonote
     //bool get_payload_sync_data(HANDSHAKE_DATA::request& hshd, cryptonote_connection_context& context);
     void set_sync_state(cryptonote_connection_context& context, cryptonote_connection_context::state state);
     bool should_drop_connection(cryptonote_connection_context& context, uint32_t next_stripe);
+    void send_initial_chain_request(cryptonote_connection_context& context);
+    void send_chain_request(cryptonote_connection_context& context, NOTIFY_REQUEST_CHAIN::request& request);
     bool request_missing_objects(cryptonote_connection_context& context, bool check_having_blocks, bool force_next_span = false);
     bool on_connection_synchronized();
     bool should_download_next_span(cryptonote_connection_context& context, bool standby);
