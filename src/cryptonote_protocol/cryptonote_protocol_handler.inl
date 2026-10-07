@@ -1023,6 +1023,14 @@ namespace cryptonote
     if(context.m_state != cryptonote_connection_context::state_normal)
       return 1;
 
+    const epee::net_utils::zone zone = context.m_remote_address.get_zone();
+    if ((zone == epee::net_utils::zone::tor || zone == epee::net_utils::zone::i2p) && !context.m_is_income)
+    {
+      // Anonymity peers send transactions only on their outbound connections.
+      LOG_DEBUG_CC(context, "Received tx on outbound anonymity connection, ignored");
+      return 1;
+    }
+
     // while syncing, core will lock for a long time, so we ignore
     // those txes as they aren't really needed anyway, and avoid a
     // long block before replying
@@ -1067,7 +1075,6 @@ namespace cryptonote
        service) will immediately fluff in that scenario (i.e. this assumes that a
        sybil spy will be unable to link an IP to an i2p/tor connection). */
 
-    const epee::net_utils::zone zone = context.m_remote_address.get_zone();
     const bool public_fluff = zone == epee::net_utils::zone::public_ && arg.dandelionpp_fluff;
     relay_method tx_relay = zone == epee::net_utils::zone::public_ ?
       relay_method::stem : relay_method::forward;
@@ -1100,7 +1107,7 @@ namespace cryptonote
       MLOG_P2P_MESSAGE("Including tx " << tx_hash);
 
       tx_verification_context tvc{};
-      const bool accepted = m_core.handle_incoming_tx(tx_blob, tx, tx_hash, tvc, tx_relay, true);
+      const bool accepted = m_core.handle_incoming_tx(tx_blob, tx, tx_hash, tvc, tx_relay, true, zone);
       if (!accepted && !tvc.m_no_drop_offense)
       {
         LOG_PRINT_CCONTEXT_L1("Tx verification failed, dropping connection");
