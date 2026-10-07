@@ -1023,6 +1023,14 @@ namespace cryptonote
     if(context.m_state != cryptonote_connection_context::state_normal)
       return 1;
 
+    const epee::net_utils::zone zone = context.m_remote_address.get_zone();
+    if ((zone == epee::net_utils::zone::tor || zone == epee::net_utils::zone::i2p) && !context.m_is_income)
+    {
+      // Anonymity peers send transactions only on their outbound connections.
+      LOG_DEBUG_CC(context, "Received tx on outbound anonymity connection, ignored");
+      return 1;
+    }
+
     // while syncing, core will lock for a long time, so we ignore
     // those txes as they aren't really needed anyway, and avoid a
     // long block before replying
@@ -1058,30 +1066,22 @@ namespace cryptonote
       }
     }
 
-    /* If the txes were received over i2p/tor, the default is to "forward"
-       with a randomized delay to further enhance the "white noise" behavior,
-       potentially making it harder for ISP-level spies to determine which
-       inbound link sent the tx. If the sender disabled "white noise" over
-       i2p/tor, then the sender is "fluffing" (to only outbound) i2p/tor
-       connections with the `dandelionpp_fluff` flag set. The receiver (hidden
-       service) will immediately fluff in that scenario (i.e. this assumes that a
-       sybil spy will be unable to link an IP to an i2p/tor connection). */
+    /* Always forward txes received over i2p/tor after a randomized delay,
+       then use public Dandelion++ relay. Ignore the sender's fluff flag on
+       these connections so it cannot bypass the forwarding delay or stem
+       processing, including when a locally submitted tx returns over i2p/tor. */
 
-    const epee::net_utils::zone zone = context.m_remote_address.get_zone();
-    const bool public_fluff = zone == epee::net_utils::zone::public_ && arg.dandelionpp_fluff;
-    relay_method tx_relay = zone == epee::net_utils::zone::public_ ?
-      relay_method::stem : relay_method::forward;
+    const auto tx_relay = zone != epee::net_utils::zone::public_
+      ? relay_method::forward
+      : (arg.dandelionpp_fluff ? relay_method::fluff : relay_method::stem);
 
     std::vector<blobdata> stem_txs{};
     std::vector<blobdata> fluff_txs{};
     std::vector<crypto::hash> stem_hashes{};
     std::vector<crypto::hash> fluff_hashes{};
-    if (arg.dandelionpp_fluff)
-    {
-      tx_relay = relay_method::fluff;
+    if (tx_relay == relay_method::fluff)
       fluff_txs.reserve(arg.txs.size());
-    }
-    else
+    else if (tx_relay == relay_method::stem)
       stem_txs.reserve(arg.txs.size());
 
     bool valid = true;
@@ -1110,7 +1110,8 @@ namespace cryptonote
       }
 
       // A private delivery must not cancel requests from peers that announced the hash publicly.
-      if (accepted && (public_fluff || tvc.m_relay == relay_method::fluff) && m_request_manager.remove_request(tx_hash))
+      if (accepted && (tx_relay == relay_method::fluff || tvc.m_relay == relay_method::fluff)
+          && m_request_manager.remove_request(tx_hash))
         req_removed = true;
 
       switch (tvc.m_relay)
@@ -1139,14 +1140,14 @@ namespace cryptonote
       //TODO: add announce usage here
       arg.dandelionpp_fluff = false;
       arg.txs = std::move(stem_txs);
-      relay_transactions(arg, std::move(stem_hashes), context.m_connection_id, context.m_remote_address.get_zone(), relay_method::stem);
+      relay_transactions(arg, std::move(stem_hashes), context.m_connection_id, zone, relay_method::stem);
     }
     if (!fluff_txs.empty())
     {
       //TODO: add announce usage here
       arg.dandelionpp_fluff = true;
       arg.txs = std::move(fluff_txs);
-      relay_transactions(arg, std::move(fluff_hashes), context.m_connection_id, context.m_remote_address.get_zone(), relay_method::fluff);
+      relay_transactions(arg, std::move(fluff_hashes), context.m_connection_id, zone, relay_method::fluff);
     }
 
     if (!valid)

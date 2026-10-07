@@ -1996,10 +1996,11 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       transaction& tx = extra_block_tx.second.first;
       const blobdata &tx_blob = extra_block_tx.second.second;
 
+      if (m_tx_pool.have_tx(txid, relay_category::legacy) || m_db->tx_exists(txid))
+        continue;
+
       tx_verification_context tvc{};
-      if ((!m_tx_pool.have_tx(txid, relay_category::legacy) &&
-          !m_db->tx_exists(txid) &&
-          !m_tx_pool.add_tx(tx, tvc, relay_method::block, /*relayed=*/true, hf_version, hf_version))
+      if (!m_tx_pool.add_tx(tx, tvc, relay_method::block, /*relayed=*/true, hf_version, hf_version)
           || tvc.m_verifivation_failed)
       {
         MERROR_VER("Transaction " << txid <<
@@ -2008,14 +2009,13 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
         return false;
       }
 
-      // If new incoming tx in alt block passed verification and entered the pool, notify ZMQ
-      if (tvc.m_added_to_pool)
-        notify_txpool_event({txpool_event{
-          .tx = tx,
-          .hash = txid,
-          .blob_size = tx_blob.size(),
-          .weight = get_transaction_weight(tx),
-          .res = true}});
+      // The block made a new or previously hidden pool transaction visible.
+      notify_txpool_event({txpool_event{
+        .tx = tx,
+        .hash = txid,
+        .blob_size = tx_blob.size(),
+        .weight = get_transaction_weight(tx),
+        .res = true}});
     }
     extra_block_txs.clear();
 
@@ -4004,7 +4004,7 @@ leave:
   std::vector<std::pair<transaction, blobdata>> txs;
   std::vector<bool> txs_found_in_pool;
 
-  // This will be the data sent to the ZMQ pool listeners for txs which skipped the mempool
+  // Publish transactions first made visible by this block before the block notification.
   std::vector<txpool_event> txpool_events;
 
   key_images_container keys;
@@ -4057,12 +4057,7 @@ leave:
     crypto::hash valid_input_verification_id{};
     bool pruned{};
 
-    /* 
-     * Try pulling transaction data from the mempool proper first. If that fails, then try pulling
-     * from the block supplement. We add txs pulled from the block to the txpool events for future
-     * notifications, since if the tx skipped the mempool, then listeners have not yet received a
-     * notification for this tx.
-     */
+    // Look in the pool first, including hidden transactions, then in the block supplement.
     tx_memory_pool::tx_details txd;
     const bool found_tx_in_pool = m_tx_pool.get_transaction_info(tx_id, txd,
       /*include_sensitive_data=*/true);
@@ -4096,7 +4091,6 @@ leave:
         nic_verified_hf_version = fast_check ? 0 : hf_version; // see above invocation of ver_non_input_consensus()
         pruned = tx.pruned;
         extra_block_txs.erase(extra_txs_it);
-        txpool_events.emplace_back(txpool_event{tx, tx_id, txblob.size(), tx_weight, true});
         find_tx_failure = false;
       }
     }
@@ -4119,6 +4113,8 @@ leave:
       bvc.m_missing_txs = true;
       return false;
     }
+    if (!found_tx_in_pool || !txd.visible)
+      txpool_events.emplace_back(txpool_event{tx, tx_id, txblob.size(), tx_weight, true});
     if (pruned)
       ++n_pruned;
 

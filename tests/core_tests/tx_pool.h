@@ -174,6 +174,28 @@ struct txpool_double_spend_keyimage : txpool_double_spend_base
   bool generate(std::vector<test_event_entry>& events) const;
 };
 
+struct txpool_forward_relay : test_chain_unit_base
+{
+  txpool_forward_relay()
+  {
+    REGISTER_CALLBACK_METHOD(txpool_forward_relay, check_forward_relay);
+  }
+
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_forward_relay(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events);
+};
+
+struct txpool_block_notify : test_chain_unit_base
+{
+  txpool_block_notify()
+  {
+    REGISTER_CALLBACK_METHOD(txpool_block_notify, check_block_notify);
+  }
+
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_block_notify(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events);
+};
+
 struct txpool_stem_loop : txpool_double_spend_base
 {
   txpool_stem_loop()

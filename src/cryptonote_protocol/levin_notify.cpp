@@ -399,11 +399,6 @@ namespace levin
             context.flush_time = std::chrono::steady_clock::time_point::max();
         }
 
-        /* Always send with `fluff` flag, even over i2p/tor. The hidden service
-	   will disable the forwarding delay and immediately fluff. The i2p/tor
-	   network is therefore replacing the sybil protection of Dandelion++.
-	   Dandelion++ stem phase over i2p/tor is also worth investigating
-	   (with/without "noise"?). */
         for (auto& connection : connections_relay_v2)
         {
           sort(connection.first.begin(), connection.first.end(),
@@ -423,12 +418,14 @@ namespace levin
           }
         }
 
+        // Clear the fluff flag over Tor/I2P so older receivers also delay forwarding.
+        const bool fluff = zone_->nzone == epee::net_utils::zone::public_;
         for (auto& connection : connections)
         {
           std::sort(connection.first.begin(), connection.first.end()); // don't leak receive order
           connection.first.erase(std::unique(connection.first.begin(), connection.first.end()),
                                   connection.first.end());
-          make_payload_send_txs(*zone_->p2p, std::move(connection.first), connection.second, zone_->pad_txs, true);
+          make_payload_send_txs(*zone_->p2p, std::move(connection.first), connection.second, zone_->pad_txs, fluff);
         }
 
         if (next_flush != std::chrono::steady_clock::time_point::max())

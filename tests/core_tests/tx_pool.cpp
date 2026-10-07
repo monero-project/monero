@@ -30,9 +30,14 @@
 
 #include <boost/chrono/chrono.hpp>
 #include <boost/thread/thread_only.hpp>
+#include <algorithm>
 #include <ctime>
+#include <memory>
 #include "blockchain_db/locked_txn.h"
 #include "string_tools.h"
+#include "cryptonote_basic/events.h"
+#include "cryptonote_core/tx_verification_utils.h"
+#include "scope_guard.h"
 
 #define INIT_MEMPOOL_TEST()                                   \
   uint64_t send_amount = 1000;                                \
@@ -922,6 +927,206 @@ bool txpool_double_spend_local::generate(std::vector<test_event_entry>& events) 
   events.push_back(tx_0);
   DO_CALLBACK(events, "check_unchanged");
 
+  return true;
+}
+
+bool txpool_forward_relay::generate(std::vector<test_event_entry>& events) const
+{
+  INIT_MEMPOOL_TEST();
+
+  // The callback controls the initial relay method of the following transaction.
+  DO_CALLBACK(events, "check_forward_relay");
+  MAKE_TX(events, tx_0, miner_account, bob_account, send_amount, blk_0r);
+  return true;
+}
+
+bool txpool_forward_relay::check_forward_relay(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  using cryptonote::relay_method;
+
+  const auto& tx = boost::get<cryptonote::transaction>(events.at(ev_index + 1));
+  const crypto::hash hash = cryptonote::get_transaction_hash(tx);
+  const cryptonote::blobdata blob = cryptonote::tx_to_blob(tx);
+  const std::vector<cryptonote::blobdata> blobs{blob};
+  auto& db = c.get_blockchain_storage().get_db();
+
+  size_t public_notifications = 0;
+  c.get_blockchain_storage().set_txpool_notify([&public_notifications](std::vector<cryptonote::txpool_event> txs) {
+    public_notifications += txs.size();
+  });
+  const epee::scope_guard clear_notifier([&c] {
+    c.get_blockchain_storage().set_txpool_notify(cryptonote::TxpoolNotifyCallback{});
+  });
+
+  cryptonote::tx_verification_context tvc{};
+  const auto submit = [&](relay_method method) {
+    cryptonote::transaction parsed{};
+    crypto::hash txid{};
+    const bool relayed = method != relay_method::local && method != relay_method::none;
+    return cryptonote::parse_and_validate_tx_from_blob(blob, parsed, txid, true)
+        && c.handle_incoming_tx(blob, parsed, txid, tvc, method, relayed);
+  };
+
+  cryptonote::txpool_tx_meta_t meta{};
+  for (const auto initial_method : {relay_method::forward, relay_method::local})
+  {
+    CHECK_AND_ASSERT_MES(submit(initial_method) && tvc.m_added_to_pool, false, "Initial hidden transaction was not added");
+    const auto expected = initial_method == relay_method::forward ? relay_method::none : relay_method::local;
+    CHECK_AND_ASSERT_MES(tvc.m_relay == expected, false, "Unexpected initial relay request");
+    CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == initial_method,
+      false, "Unexpected initial relay state");
+    CHECK_AND_ASSERT_MES(!c.pool_has_tx(hash) && public_notifications == 0,
+      false, "Initial hidden submission emitted a public txpool notification");
+
+    // do_not_relay is public for legacy RPC compatibility only when it is the
+    // stored relay method. It must not expose an existing hidden transaction.
+    CHECK_AND_ASSERT_MES(submit(relay_method::none) && !tvc.m_added_to_pool && public_notifications == 0,
+      false, "Hidden do_not_relay duplicate emitted a public txpool notification");
+
+    CHECK_AND_ASSERT_MES(submit(relay_method::forward) && !tvc.m_added_to_pool && tvc.m_relay == relay_method::none,
+      false, "Forward submission requested immediate relay");
+    CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::forward,
+      false, "Transaction did not enter forwarding state");
+    CHECK_AND_ASSERT_MES(!c.pool_has_tx(hash) && public_notifications == 0,
+      false, "Forward submission exposed the transaction");
+
+    // Fix the deadline in the future so the stale-callback regression does not
+    // depend on the random delay being nonzero or on racing real threads.
+    const uint64_t deadline = std::time(nullptr) + 3600;
+    meta.last_relayed_time = deadline;
+    {
+      cryptonote::db_wtxn_guard guard{&db};
+      db.update_txpool_tx(hash, meta);
+    }
+    CHECK_AND_ASSERT_MES(submit(relay_method::forward), false, "Forward duplicate was rejected");
+    CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.last_relayed_time == deadline,
+      false, "Forward duplicate changed the forwarding deadline");
+
+    if (initial_method == relay_method::local)
+    {
+      // A local send selected before local->forward may report completion later.
+      c.on_transactions_relayed(epee::to_span(blobs), relay_method::local);
+      CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::forward
+          && meta.last_relayed_time == deadline,
+        false, "Stale local relay erased the forwarding deadline");
+    }
+    CHECK_AND_ASSERT_MES(!c.pool_has_tx(hash) && public_notifications == 0,
+      false, "Forward duplicate or stale local relay exposed the transaction");
+
+    // Exercise both public relay outcomes, with and without a stem phase.
+    if (initial_method == relay_method::forward)
+    {
+      c.on_transactions_relayed(epee::to_span(blobs), relay_method::stem);
+      CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::stem,
+        false, "Forwarded transaction did not enter stem state");
+      CHECK_AND_ASSERT_MES(!c.pool_has_tx(hash) && public_notifications == 0,
+        false, "Stem relay emitted a public txpool notification");
+    }
+
+    c.on_transactions_relayed(epee::to_span(blobs), relay_method::fluff);
+    CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::fluff,
+      false, "Forwarded transaction did not enter fluff state");
+    CHECK_AND_ASSERT_MES(c.pool_has_tx(hash) && public_notifications == 1,
+      false, "Fluff relay did not emit exactly one public txpool notification");
+    c.on_transactions_relayed(epee::to_span(blobs), relay_method::fluff);
+    CHECK_AND_ASSERT_MES(submit(relay_method::fluff) && public_notifications == 1,
+      false, "Repeated fluff emitted another public txpool notification");
+
+    CHECK_AND_ASSERT_MES(c.get_blockchain_storage().flush_txes_from_pool({hash}), false, "Failed to reset the pool");
+    public_notifications = 0;
+  }
+
+  // A local transaction returning over a public stem is not a stem loop.
+  CHECK_AND_ASSERT_MES(submit(relay_method::local) && tvc.m_added_to_pool, false, "Local transaction was not added");
+  CHECK_AND_ASSERT_MES(submit(relay_method::stem) && !tvc.m_added_to_pool && tvc.m_relay == relay_method::stem,
+    false, "Public stem return incorrectly detected a loop");
+  CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::stem,
+    false, "Public stem return did not promote local transaction");
+  CHECK_AND_ASSERT_MES(!c.pool_has_tx(hash) && public_notifications == 0, false, "Public stem return exposed local transaction");
+  CHECK_AND_ASSERT_MES(submit(relay_method::fluff) && !tvc.m_added_to_pool && tvc.m_relay == relay_method::fluff,
+    false, "Public return did not request fluff relay");
+  CHECK_AND_ASSERT_MES(db.get_txpool_tx_meta(hash, meta) && meta.get_relay_method() == relay_method::fluff,
+    false, "Public return did not promote local transaction");
+  CHECK_AND_ASSERT_MES(c.pool_has_tx(hash) && public_notifications == 1, false, "Public return did not emit a txpool notification");
+  CHECK_AND_ASSERT_MES(submit(relay_method::fluff) && public_notifications == 1, false, "Public duplicate emitted another txpool notification");
+  CHECK_AND_ASSERT_MES(c.get_blockchain_storage().flush_txes_from_pool({hash}), false, "Failed to reset the pool");
+  public_notifications = 0;
+
+  CHECK_AND_ASSERT_MES(submit(relay_method::none) && tvc.m_added_to_pool && c.pool_has_tx(hash) && public_notifications == 1,
+    false, "New do_not_relay transaction lost its legacy txpool notification");
+  CHECK_AND_ASSERT_MES(submit(relay_method::none) && !tvc.m_added_to_pool && public_notifications == 1,
+    false, "do_not_relay duplicate emitted another txpool notification");
+  return true;
+}
+
+bool txpool_block_notify::generate(std::vector<test_event_entry>& events) const
+{
+  INIT_MEMPOOL_TEST();
+
+  SET_EVENT_VISITOR_SETT(events, event_visitor_settings::set_local_relay);
+  MAKE_TX(events, direct_tx, miner_account, bob_account, send_amount, blk_0r);
+  DO_CALLBACK(events, "check_block_notify");
+  MAKE_NEXT_BLOCK_TX1(events, direct, blk_0r, miner_account, direct_tx);
+
+  // Mine on a competing branch, then extend it to trigger a reorg.
+  MAKE_NEXT_BLOCK(events, sibling, direct, miner_account);
+  MAKE_TX(events, alt_tx, miner_account, bob_account, send_amount, direct);
+  DO_CALLBACK(events, "check_block_notify");
+  MAKE_NEXT_BLOCK_TX1(events, alt, direct, miner_account, alt_tx);
+  MAKE_NEXT_BLOCK(events, tip, alt, miner_account);
+  return true;
+}
+
+bool txpool_block_notify::check_block_notify(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  using namespace cryptonote;
+  auto tx = boost::get<transaction>(events.at(ev_index - 1));
+  const auto& blk = boost::get<block>(events.at(ev_index + 1));
+  const auto hash = get_transaction_hash(tx);
+  const auto blob = tx_to_blob(tx);
+  const bool alternative = blk.prev_id != c.get_tail_id();
+
+  struct notification_counts
+  {
+    size_t pool = 0;
+    boost::optional<size_t> pool_at_first_block;
+  };
+  auto& chain = c.get_blockchain_storage();
+  const auto notifications = std::make_shared<notification_counts>();
+  chain.set_txpool_notify([notifications, hash](std::vector<txpool_event> txs) {
+    for (const auto& event : txs)
+      if (event.res && event.hash == hash)
+        ++notifications->pool;
+  });
+  const epee::scope_guard clear_notifier([&chain] { chain.set_txpool_notify(TxpoolNotifyCallback{}); });
+  chain.add_block_notify([notifications, hash](uint64_t, epee::span<const block> blocks) {
+    for (const auto& b : blocks)
+      if (!notifications->pool_at_first_block && std::find(b.tx_hashes.begin(), b.tx_hashes.end(), hash) != b.tx_hashes.end())
+        notifications->pool_at_first_block = notifications->pool;
+  });
+
+  // The local transaction returns over Tor/I2P and is mined before forwarding.
+  tx_verification_context tvc{};
+  CHECK_AND_ASSERT_MES(c.handle_incoming_tx(blob, tx, hash, tvc, relay_method::forward, true)
+      && !c.pool_has_tx(hash) && notifications->pool == 0,
+    false, "Forward submission exposed the transaction");
+
+  pool_supplement supplement{};
+  const auto add_block = [&](const block& b, bool main) {
+    block_verification_context bvc{};
+    return c.handle_single_incoming_block(t_serializable_object_to_blob(b), &b, bvc, supplement, false)
+        && !bvc.m_verifivation_failed && bvc.m_added_to_main_chain == main;
+  };
+  if (alternative)
+  {
+    supplement.add_tx(hash, std::move(tx), blob);
+    CHECK_AND_ASSERT_MES(add_block(blk, false) && notifications->pool == 1 && !notifications->pool_at_first_block,
+      false, "Alternative block did not publish the hidden transaction exactly once");
+  }
+  const auto& next = alternative ? boost::get<block>(events.at(ev_index + 2)) : blk;
+  CHECK_AND_ASSERT_MES(add_block(next, true) && chain.have_tx(hash), false, "Transaction was not mined");
+  CHECK_AND_ASSERT_MES(notifications->pool == 1 && notifications->pool_at_first_block == size_t{1},
+    false, "Expected exactly one txpool notification before the block notification");
   return true;
 }
 

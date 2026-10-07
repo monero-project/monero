@@ -1541,7 +1541,7 @@ TEST_F(levin_notify, private_fluff_without_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_TRUE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1594,7 +1594,7 @@ TEST_F(levin_notify, private_stem_without_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_TRUE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1619,7 +1619,8 @@ TEST_F(levin_notify, private_local_without_padding)
 
     std::vector<cryptonote::blobdata> txs(2);
     txs[0].resize(100, 'e');
-    txs[1].resize(200, 'f');
+    // With noise disabled, even a single tx can exceed the noise fragment limit.
+    txs[1].resize(CRYPTONOTE_MAX_FRAGMENTS * CRYPTONOTE_NOISE_BYTES + 1, 'f');
 
     ASSERT_EQ(10u, contexts_.size());
     {
@@ -1647,7 +1648,7 @@ TEST_F(levin_notify, private_local_without_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_TRUE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1700,7 +1701,7 @@ TEST_F(levin_notify, private_forward_without_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_TRUE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1816,7 +1817,7 @@ TEST_F(levin_notify, private_fluff_with_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_FALSE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1868,9 +1869,21 @@ TEST_F(levin_notify, private_stem_with_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_FALSE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
+}
+
+TEST(levin, tx_padding_with_fluff_false)
+{
+    // Ignoring the serialized fluff field leaves this payload one byte short.
+    cryptonote::NOTIFY_NEW_TRANSACTIONS::request request{};
+    request.txs.emplace_back(1950, 'x');
+    request.dandelionpp_fluff = false;
+    cryptonote::pad_tx_request(request);
+    epee::byte_slice payload;
+    ASSERT_TRUE(epee::serialization::store_t_to_binary(request, payload));
+    EXPECT_EQ(2048u, payload.size());
 }
 
 TEST_F(levin_notify, private_local_with_padding)
@@ -1920,7 +1933,7 @@ TEST_F(levin_notify, private_local_with_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_FALSE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
@@ -1972,7 +1985,7 @@ TEST_F(levin_notify, private_forward_with_padding)
             auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
             EXPECT_EQ(txs, notification.txs);
             EXPECT_FALSE(notification._.empty());
-            EXPECT_TRUE(notification.dandelionpp_fluff);
+            EXPECT_FALSE(notification.dandelionpp_fluff);
         }
     }
 }
