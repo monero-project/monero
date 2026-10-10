@@ -55,6 +55,12 @@ namespace net_utils
 	//---------------------------------------------------------------------------
 	namespace http
 	{
+		//! Brackets an IPv6 literal and drops its zone ID (RFC 9110, 7.2 and RFC 6874)
+		inline std::string host_field(const std::string& host)
+		{
+			if (host.find(':') == std::string::npos) return host;
+			return "[" + host.substr(0, host.find('%')) + "]";
+		}
 
 		template<typename net_client_type>
     class http_simple_client_template : public i_target_handler, public abstract_http_client
@@ -212,7 +218,7 @@ namespace net_utils
 				std::string req_buff{};
 				req_buff.reserve(2048);
 				req_buff.append(method.data(), method.size()).append(" ").append(uri.data(), uri.size()).append(" HTTP/1.1\r\n");
-				add_field(req_buff, "Host", m_host_buff);
+				add_field(req_buff, "Host", host_field(m_host_buff));
 				add_field(req_buff, "Content-Length", std::to_string(body.size()));
 
 				//handle "additional_params"
