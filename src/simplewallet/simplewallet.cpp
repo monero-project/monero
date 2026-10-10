@@ -71,6 +71,7 @@
 #include <stdexcept>
 #include "QrCode.hpp"
 #include "net/parse.h"
+#include "scope_guard.h"
 
 #ifdef _WIN32
 #include <boost/locale.hpp>
