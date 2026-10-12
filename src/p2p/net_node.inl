@@ -1909,16 +1909,17 @@ namespace nodetool
 
       const uint32_t next_needed_pruning_stripe = m_payload_handler.get_next_needed_pruning_stripe().second;
 
-      // Build a list of all distinct IPv4 /24 and IPv6 /32 groups we are connected to right now; to catch
+      // Build a list of all distinct IPv4 /16 and IPv6 /32 netgroups we are connected to right now; to catch
       // any connection changes, re-build the list for every outer try loop pass
-      std::set<peer_group> connected_groups;
+      std::set<netgroup> connected_netgroups;
       const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
       if (is_public_zone)
       {
         zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
         {
-          if (const auto group = get_peer_group(cntxt.m_remote_address))
-            connected_groups.insert(*group);
+          const boost::optional<netgroup> group = get_netgroup(cntxt.m_remote_address);
+          if (group)
+            connected_netgroups.insert(*group);
           return true;
         });
       }
@@ -1946,14 +1947,14 @@ namespace nodetool
           std::iota(shuffled_indexes.begin(), shuffled_indexes.end(), 0);
           std::shuffle(shuffled_indexes.begin(), shuffled_indexes.end(), crypto::random_device{});
 
-          // Step 2: Deduplicate by only taking 1 candidate from each /24 subnet that occurs, the FIRST
-          // candidate seen from each subnet within the now random order. Native IPv6 peers use /32 groups.
-          auto groups = connected_groups;
+          // Step 2: Deduplicate by only taking 1 candidate from each netgroup that occurs, the FIRST
+          // candidate seen from each netgroup within the now random order
+          std::set<netgroup> netgroups = connected_netgroups;
           for (size_t index : shuffled_indexes)
           {
             const peerlist_entry &peer = peers.at(index);
-            const auto group = get_peer_group(peer.adr);
-            if (!group || groups.insert(*group).second)
+            const boost::optional<netgroup> group = get_netgroup(peer.adr);
+            if (!group || netgroups.insert(*group).second)
               subnet_peers.push_back(peer);
           }
 
