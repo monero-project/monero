@@ -32,6 +32,7 @@
 #include <functional>
 #include <fstream>
 #include <iterator>
+#include <unordered_set>
 #include <utility>
 
 #include <boost/archive/binary_iarchive.hpp>
@@ -328,8 +329,17 @@ namespace nodetool
     m_allow_local_ip = allow_local_ip;
     if (peers.bucket_key != crypto::null_hash)
       m_bucket_key = peers.bucket_key;
-    add_peers(m_peers_white.get<by_addr>(), std::move(peers.white));
     add_peers(m_peers_anchor.get<by_addr>(), std::move(peers.anchor));
+    std::sort(peers.white.begin(), peers.white.end(), [](const peerlist_entry& a, const peerlist_entry& b) { return a.last_seen > b.last_seen; });
+    std::unordered_set<std::string> white_hosts;
+    for (const peerlist_entry& pe : peers.white)
+    {
+      // Newest first: restoring an older entry must not evict or challenge a retained one.
+      const uint32_t bucket = get_white_bucket(pe.adr);
+      if (m_white_bucket_sizes[bucket] < P2P_LOCAL_WHITE_BUCKET_SIZE && is_host_allowed(pe.adr) &&
+          white_hosts.insert(pe.adr.host_str()).second)
+        insert_peer(true, pe, bucket);
+    }
     std::map<epee::net_utils::network_address, epee::net_utils::network_address> sources;
     for (const gray_source_entry& s : peers.gray_sources)
       sources.emplace(s.adr, s.source);
