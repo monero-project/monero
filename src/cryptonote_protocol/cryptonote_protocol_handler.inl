@@ -2911,7 +2911,7 @@ page_done:
     m_core.safesyncmode(true);
     m_p2p->clear_used_stripe_peers();
 
-    // ask for txpool complement from any suitable node if we did not yet
+    // Only public peers can supply a txpool complement.
     val_expected = true;
     if (m_ask_for_txpool_complement.compare_exchange_strong(val_expected, false))
     {
@@ -2920,7 +2920,9 @@ page_done:
       {
         if (requested)
           return false;
-        if(context.m_state != cryptonote_connection_context::state_normal)
+        if (context.m_remote_address.get_zone() != epee::net_utils::zone::public_)
+          return true;
+        if (context.m_state != cryptonote_connection_context::state_normal)
         {
           MDEBUG(context << "not ready, ignoring");
           return true;
@@ -3328,30 +3330,33 @@ page_done:
   template<class t_core>
   void t_cryptonote_protocol_handler<t_core>::on_connection_close(cryptonote_connection_context &context)
   {
-    uint64_t target = 0, public_target = 0;
-    m_p2p->for_each_connection([&](const connection_context& cntxt, nodetool::peerid_type peer_id, uint32_t support_flags) {
-      if (cntxt.m_state >= cryptonote_connection_context::state_synchronizing && cntxt.m_connection_id != context.m_connection_id)
+    const auto is_public_peer = [](const connection_context& peer) {
+      return peer.handshake_complete() && peer.m_remote_address.get_zone() == epee::net_utils::zone::public_;
+    };
+    uint64_t target = 0;
+    bool has_public_peers = false;
+    m_p2p->for_each_connection([&](const connection_context& peer, nodetool::peerid_type, uint32_t) {
+      if (peer.m_connection_id != context.m_connection_id && is_public_peer(peer))
       {
-        target = std::max(target, cntxt.m_remote_blockchain_height);
-        if (cntxt.m_remote_address.get_zone() == epee::net_utils::zone::public_)
-          public_target = std::max(public_target, cntxt.m_remote_blockchain_height);
+        has_public_peers = true;
+        target = std::max(target, peer.m_remote_blockchain_height);
       }
       return true;
     });
     const uint64_t previous_target = m_core.get_target_blockchain_height();
-    if (target < previous_target)
+    const bool target_decreased = target < previous_target;
+    if (target_decreased)
     {
       MINFO("Target height decreasing from " << previous_target << " to " << target);
       m_core.set_target_blockchain_height(target);
-      if (target == 0 && context.m_state > cryptonote_connection_context::state_before_handshake && !m_stopping)
-      {
-        MCWARNING("global", "monerod is now disconnected from the network");
-        m_ask_for_txpool_complement = true;
-      }
     }
-    if ((target < previous_target || (context.m_remote_address.get_zone() == epee::net_utils::zone::public_ &&
-        context.m_state >= cryptonote_connection_context::state_synchronizing)) &&
-        public_target < m_core.get_current_blockchain_height() + 5)
+    const bool public_peer_closed = is_public_peer(context);
+    if (public_peer_closed && !has_public_peers && !m_stopping)
+    {
+      MCWARNING("global", "monerod has no public peers available for block sync");
+      m_ask_for_txpool_complement = true;
+    }
+    if ((target_decreased || public_peer_closed) && target < m_core.get_current_blockchain_height() + 5)
       m_core.safesyncmode(true);
 
     m_block_queue.flush_spans(context.m_connection_id, false);
