@@ -381,6 +381,7 @@ class MultisigTest():
         assert res.total == 2
 
         res = wallet2of2[1].make_multisig(info2of2, 2)
+        assert res.address == '', res.address
         post_kex_info.append(res.multisig_info)
         res = wallet2of2[1].is_multisig()
         assert res.multisig
