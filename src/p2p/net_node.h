@@ -171,6 +171,7 @@ namespace nodetool
           m_notifier(),
           m_our_address(),
           m_peerlist(),
+          m_saved_anchors(),
           m_config{},
           m_proxy_address(),
           m_current_number_of_out_peers(0),
@@ -193,6 +194,7 @@ namespace nodetool
           m_notifier(),
           m_our_address(),
           m_peerlist(),
+          m_saved_anchors(),
           m_config{},
           m_proxy_address(),
           m_current_number_of_out_peers(0),
@@ -214,6 +216,7 @@ namespace nodetool
       cryptonote::levin::notify m_notifier;
       epee::net_utils::network_address m_our_address; // in anonymity networks
       peerlist_manager m_peerlist;
+      std::vector<anchor_peerlist_entry> m_saved_anchors;
       config m_config;
       net::socks::endpoint m_proxy_address;
       std::atomic<unsigned int> m_current_number_of_out_peers;
@@ -367,7 +370,7 @@ namespace nodetool
     bool do_peer_timed_sync(const epee::net_utils::connection_context_base& context, peerid_type peer_id);
     bool update_dns_blocklist();
 
-    bool make_new_connection_from_anchor_peerlist(const std::vector<anchor_peerlist_entry>& anchor_peerlist);
+    bool make_new_connection_from_anchor_peerlist(network_zone& zone);
     bool make_new_connection_from_peerlist(network_zone& zone, bool use_white_list);
     bool try_to_connect_and_handshake_with_new_peer(const epee::net_utils::network_address& na, bool just_take_peerlist = false, uint64_t last_seen_stamp = 0, PeerType peer_type = white, uint64_t first_seen_stamp = 0);
     size_t get_random_index_with_fixed_probability(size_t max_index);
