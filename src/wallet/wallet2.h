@@ -1430,6 +1430,7 @@ private:
     uint64_t get_fee_quantization_mask();
     uint64_t get_min_ring_size();
     uint64_t get_max_ring_size();
+    bool locally_requires_ring_size_16() const;
     uint64_t adjust_mixin(uint64_t mixin);
 
     fee_priority adjust_priority(fee_priority priority);
