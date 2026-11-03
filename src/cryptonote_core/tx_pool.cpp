@@ -1059,10 +1059,11 @@ namespace cryptonote
         {
           // txes can be received as "stem" or "fluff" in either order
           const bool already_broadcasted = meta.matches(relay_category::broadcasted);
+          const bool already_stem = meta.dandelionpp_stem;
           meta.upgrade_relay_method(method);
           meta.relayed = true;
 
-          if (meta.dandelionpp_stem)
+          if (meta.dandelionpp_stem && !already_stem)
             meta.last_relayed_time = std::chrono::system_clock::to_time_t(now + embargo_duration());
 
           // A late local send callback must preserve the existing forwarding deadline.
