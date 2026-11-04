@@ -2061,7 +2061,7 @@ namespace nodetool
       peer.adr = seeds[index];
       if (is_peer_used(peer))
         already_connected = true;
-      else if (!is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
+      else if (is_remote_host_allowed(peer.adr) && !is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
         return true;
 
       if (++index == seeds.size())
