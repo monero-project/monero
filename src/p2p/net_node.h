@@ -144,6 +144,7 @@ namespace nodetool
     uint32_t support_flags;
     bool m_in_timedsync;
     bool is_ping;
+    typename base_type::copyable_atomic m_outbound_handshake_complete{0};
     std::set<epee::net_utils::network_address> sent_addresses;
   };
 
@@ -442,7 +443,7 @@ namespace nodetool
     bool is_peer_used(const peerlist_entry& peer);
     bool is_peer_used(const anchor_peerlist_entry& peer);
     bool is_peer_used(const epee::net_utils::network_address& adr, peerid_type id);
-    bool is_addr_connected(const epee::net_utils::network_address& peer);
+    bool is_addr_connected(const epee::net_utils::network_address& peer, bool require_handshake = false);
     template<class t_callback>
     bool try_ping(basic_node_data& node_data, p2p_connection_context& context, t_callback &&cb);
     bool try_get_support_flags(const p2p_connection_context& context, std::function<void(p2p_connection_context&, const uint32_t&)> f);

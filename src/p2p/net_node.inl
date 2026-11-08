@@ -1491,15 +1491,15 @@ namespace nodetool
         context.support_flags = rsp.node_data.support_flags;
         const auto azone = context.m_remote_address.get_zone();
         network_zone& zone = m_network_zones.at(azone);
-        zone.m_peerlist.set_peer_just_seen(rsp.node_data.peer_id, context.m_remote_address, context.m_pruning_seed, context.m_rpc_port, context.m_rpc_credits_per_hash);
 
-        // move
         if(azone == epee::net_utils::zone::public_ && rsp.node_data.peer_id == zone.m_config.m_peer_id)
         {
           LOG_DEBUG_CC(context, "Connection to self detected, dropping connection");
           hsh_result = false;
           return;
         }
+        zone.m_peerlist.set_peer_just_seen(rsp.node_data.peer_id, context.m_remote_address, context.m_pruning_seed, context.m_rpc_port, context.m_rpc_credits_per_hash);
+        context.m_outbound_handshake_complete.store(true);
 
         // connection cannot close until this handler returns
         zone.m_notifier.on_handshake_complete(context.m_connection_id, context.m_is_income, (rsp.node_data.support_flags & P2P_SUPPORT_FLAG_TX_RELAY_V2));
@@ -1613,7 +1613,7 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::is_addr_connected(const epee::net_utils::network_address& peer)
+  bool node_server<t_payload_net_handler>::is_addr_connected(const epee::net_utils::network_address& peer, bool require_handshake)
   {
     const auto zone = m_network_zones.find(peer.get_zone());
     if (zone == m_network_zones.end())
@@ -1622,7 +1622,8 @@ namespace nodetool
     bool connected = false;
     zone->second.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
     {
-      if(!cntxt.m_is_income && peer == cntxt.m_remote_address)
+      if(!cntxt.m_is_income && peer == cntxt.m_remote_address &&
+          (!require_handshake || cntxt.m_outbound_handshake_complete.load()))
       {
         connected = true;
         return false;//stop enumerating
@@ -3153,6 +3154,24 @@ namespace nodetool
       {
         MDEBUG("I2P SAM outbound session unavailable; skipping gray peerlist housekeeping for now");
         continue;
+      }
+
+      if (const auto probe = zone.second.m_peerlist.get_white_collision())
+      {
+        const auto& oldest = probe->oldest;
+        const auto& newcomer = probe->newcomer;
+        // An incumbent we must not connect to, e.g. IPv6 with IPv6 disabled, cannot be tested, so it gives way
+        const bool testable = !should_skip_connect_address(oldest.adr, m_use_ipv6);
+        const bool alive = testable && (is_addr_connected(oldest.adr, true) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen));
+        CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
+        const bool allow_newcomer = is_remote_host_allowed(newcomer.adr);
+        if (zone.second.m_peerlist.finish_white_collision(*probe, alive, allow_newcomer) && !alive)
+        {
+          if (allow_newcomer)
+            LOG_PRINT_L2("PEER REPLACED IN WHITE PEER LIST: address: " << oldest.adr.host_str() << " by " << newcomer.adr.host_str());
+          else
+            LOG_PRINT_L2("PEER EVICTED FROM WHITE PEER LIST: address: " << oldest.adr.host_str() << ", banned newcomer " << newcomer.adr.host_str() << " dropped");
+        }
       }
 
       peerlist_entry pe{};
