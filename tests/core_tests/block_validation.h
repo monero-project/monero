@@ -104,6 +104,11 @@ struct gen_block_ts_in_future : public gen_block_verification_base<1>
   bool generate(std::vector<test_event_entry>& events) const;
 };
 
+struct gen_block_ts_alt_chain : public gen_block_accepted_base<2 * BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW + 3>
+{
+  bool generate(std::vector<test_event_entry>& events) const;
+};
+
 struct gen_block_invalid_prev_id : public gen_block_verification_base<1>
 {
   bool generate(std::vector<test_event_entry>& events) const;
