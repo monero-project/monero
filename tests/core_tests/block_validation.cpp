@@ -142,6 +142,35 @@ bool gen_block_ts_in_future::generate(std::vector<test_event_entry>& events) con
   return true;
 }
 
+bool gen_block_ts_alt_chain::generate(std::vector<test_event_entry>& events) const
+{
+  BLOCK_VALIDATION_INIT_GENERATE();
+  REWIND_BLOCKS_N(events, fork, blk_0, miner_account, BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW);
+  REWIND_BLOCKS_N(events, main_tip, fork, miner_account, BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW + 1);
+
+  // Wide timestamp gaps keep difficulty at one.
+  const uint64_t low = fork.timestamp + 100 * DIFFICULTY_TARGET_V1;
+  const uint64_t high = low + 100 * DIFFICULTY_TARGET_V1;
+  block alt_tip = fork;
+  // The oldest high timestamp raises the full-alt median above the last-60 median.
+  for (size_t i = 0; i <= BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW; ++i)
+  {
+    const uint64_t timestamp = (i == 0 || i > BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW / 2) ? high : low;
+    block next;
+    if (!generator.construct_block_manually(next, alt_tip, miner_account, test_generator::bf_timestamp, 0, 0, timestamp))
+      return false;
+    events.push_back(next);
+    alt_tip = next;
+  }
+
+  block valid;
+  if (!generator.construct_block_manually(valid, alt_tip, miner_account, test_generator::bf_timestamp, 0, 0, (low + high) / 2))
+    return false;
+  events.push_back(valid);
+  DO_CALLBACK(events, "check_block_accepted");
+  return true;
+}
+
 bool gen_block_invalid_prev_id::generate(std::vector<test_event_entry>& events) const
 {
   BLOCK_VALIDATION_INIT_GENERATE();
