@@ -64,6 +64,7 @@
 #include <cassert>
 #include <iterator>
 #include <limits>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <tuple>
@@ -580,7 +581,15 @@ namespace
       template<typename Result>
       bool check(const Result& result) const
       {
-        return boost::equals(request.response, result, ascii_iequal);
+        // `result` is lower-case hex, so fold the client value before comparing. The fold
+        // only touches client input; CRYPTO_memcmp is constant time, so the timing does
+        // not reveal how long a prefix of the expected response matched.
+        if (std::size_t(request.response.size()) != result.size())
+          return false;
+        Result lowered{{}};
+        for (std::size_t i = 0; i < lowered.size(); ++i)
+          lowered[i] = ascii_tolower(request.response[i]);
+        return CRYPTO_memcmp(lowered.data(), result.data(), result.size()) == 0;
       }
 
       template<typename Digest>
