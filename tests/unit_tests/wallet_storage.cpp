@@ -76,6 +76,17 @@ TEST(wallet_restore_date, validates_calendar_date)
 class wallet_accessor_test
 {
 public:
+    static void add_scan_key(tools::wallet2 &wallet, const crypto::public_key &key,
+        const cryptonote::subaddress_index &index)
+    {
+        wallet.m_subaddresses[key] = index;
+    }
+
+    static bool has_scan_key(const tools::wallet2 &wallet, const crypto::public_key &key)
+    {
+        return wallet.m_subaddresses.count(key) != 0;
+    }
+
     static void set_monero_c_passphrase(tools::wallet2 &wallet, const std::string &passphrase)
     {
         auto &keys = const_cast<cryptonote::account_keys&>(wallet.get_account().get_keys());
@@ -814,6 +825,33 @@ TEST(wallet_storage, change_password_same_file)
         tools::wallet2 w;
         EXPECT_THROW(w.load(interm_wallet_file.string(), old_password), tools::error::invalid_password);
     }
+}
+
+TEST(wallet_storage, view_only_scan_state_rejects_foreign_key)
+{
+    const epee::wipeable_string password("wallet password");
+    tools::wallet2 source;
+    source.generate("", password);
+    const auto &keys = source.get_account().get_keys();
+
+    tools::wallet2 view;
+    view.generate("", password, keys.m_account_address, keys.m_view_secret_key);
+    ASSERT_TRUE(view.watch_only());
+
+    const cryptonote::subaddress_index one_off{60, 300};
+    source.create_one_off_subaddress(one_off);
+    ASSERT_NO_THROW(view.copy_subaddress_scan_state(source));
+    const auto one_off_address = source.get_subaddress(one_off);
+    ASSERT_TRUE(view.get_subaddress_index(one_off_address));
+    EXPECT_EQ(one_off, *view.get_subaddress_index(one_off_address));
+
+    tools::wallet2 other;
+    other.generate("", password);
+    const crypto::public_key foreign_key = other.get_address().m_spend_public_key;
+    wallet_accessor_test::add_scan_key(source, foreign_key, one_off);
+    ASSERT_TRUE(wallet_accessor_test::has_scan_key(source, foreign_key));
+    EXPECT_THROW(view.copy_subaddress_scan_state(source), tools::error::wallet_internal_error);
+    EXPECT_FALSE(wallet_accessor_test::has_scan_key(view, foreign_key));
 }
 
 TEST(wallet_storage, watch_only_wallet_with_distinct_password)

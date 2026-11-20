@@ -67,7 +67,7 @@ using namespace cryptonote;
     m_wallet->stop(); \
     m_refreshCV.notify_one(); \
     boost::mutex::scoped_lock lock(m_refreshMutex); \
-    boost::mutex::scoped_lock lock2(m_refreshMutex2); \
+    boost::recursive_mutex::scoped_lock lock2(m_refreshMutex2); \
     const epee::scope_guard scope_exit_handler([&](){ \
         /* m_refreshMutex's still locked here */ \
         if (refresh_enabled) \
@@ -555,6 +555,9 @@ bool WalletImpl::createWatchOnly(const std::string &path, const std::string &pas
         // Generate view only wallet
         view_wallet->generate(path, password, address, viewkey);
 
+        boost::recursive_mutex::scoped_lock lock(m_refreshMutex2);
+        view_wallet->copy_subaddress_scan_state(*m_wallet);
+
         // Preserve complete output metadata
         tools::wallet2::transfer_container transfers;
         m_wallet->get_transfers(transfers);
@@ -581,17 +584,18 @@ bool WalletImpl::createWatchOnly(const std::string &path, const std::string &pas
         // Export/Import key images
         // We already know the spent status from the outputs we exported, thus no need to check them again
         auto key_images = m_wallet->export_key_images(true/*all*/);
+        lock.unlock();
         uint64_t spent = 0;
         uint64_t unspent = 0;
         view_wallet->import_key_images(key_images.second, key_images.first, spent, unspent, false);
+        if (!view_wallet->path().empty())
+            view_wallet->store_to("", password, true);
         clearStatus();
     } catch (const std::exception &e) {
         LOG_ERROR("Error creating view only wallet: " << e.what());
         setStatusError(e.what());
         return false;
     }
-    // Store wallet
-    view_wallet->store();
     return true;
 }
 
@@ -2609,7 +2613,7 @@ void WalletImpl::doRefresh()
 {
     bool rescan = m_refreshShouldRescan.exchange(false);
     // synchronizing async and sync refresh calls
-    boost::lock_guard<boost::mutex> guarg(m_refreshMutex2);
+    boost::lock_guard<boost::recursive_mutex> guarg(m_refreshMutex2);
     do try {
         LOG_PRINT_L3(__FUNCTION__ << ": doRefresh, rescan = "<<rescan);
         // Syncing daemon and refreshing wallet simultaneously is very resource intensive.
