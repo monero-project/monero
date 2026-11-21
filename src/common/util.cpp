@@ -67,6 +67,7 @@ using namespace epee;
   #include <windows.h>
   #include <shlobj.h>
 #else
+  #include <fcntl.h>
   #include <sys/file.h>
   #include <sys/stat.h>
 #endif
@@ -425,6 +426,105 @@ namespace tools
     code = ok ? 0 : errno;
 #endif
     return std::error_code(code, std::system_category());
+  }
+
+#ifdef _WIN32
+  namespace
+  {
+    //! \return Protected DACL granting `access` to the process user only, OR `nullptr` on error.
+    std::unique_ptr<char[]> make_user_only_dacl(const DWORD access)
+    {
+      HANDLE token = nullptr;
+      if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, std::addressof(token)))
+        return nullptr;
+
+      // Not `TokenOwner`, which is `BUILTIN\Administrators` when elevated
+      DWORD size = 0;
+      GetTokenInformation(token, TokenUser, nullptr, 0, std::addressof(size));
+      std::unique_ptr<char[]> user{new char[size ? size : 1]};
+      const bool ok = size && GetTokenInformation(token, TokenUser, user.get(), size, std::addressof(size));
+      CloseHandle(token);
+      if (!ok)
+        return nullptr;
+
+      const PSID sid = reinterpret_cast<const PTOKEN_USER>(user.get())->User.Sid;
+      const DWORD dacl_size = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(sid) - sizeof(DWORD);
+      std::unique_ptr<char[]> dacl{new char[dacl_size]};
+      if (!InitializeAcl(reinterpret_cast<PACL>(dacl.get()), dacl_size, ACL_REVISION) ||
+          !AddAccessAllowedAce(reinterpret_cast<PACL>(dacl.get()), ACL_REVISION, access, sid))
+        return nullptr;
+      return dacl;
+    }
+  }
+#endif
+
+  std::error_code save_private_file(const std::string& filename, const std::string& data)
+  {
+    boost::system::error_code unique_ec;
+    // each `%` becomes a random hex digit
+    const boost::filesystem::path suffix = boost::filesystem::unique_path("%%%%%%%%%%%%%%%%", unique_ec);
+    if (unique_ec)
+      return std::error_code(unique_ec.value(), std::system_category());
+    const std::string temp_name = filename + ".tmp-" + suffix.string();
+
+    std::error_code ec;
+#ifdef _WIN32
+    std::wstring wide_temp_name;
+    try { wide_temp_name = string_tools::utf8_to_utf16(temp_name); }
+    catch (...) { return std::make_error_code(std::errc::invalid_argument); }
+
+    // `SE_DACL_PROTECTED` drops inherited ACEs, e.g. read access for all users under `ProgramData`
+    const std::unique_ptr<char[]> dacl = make_user_only_dacl(READ_CONTROL | FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE);
+    SECURITY_DESCRIPTOR descriptor{};
+    if (!dacl ||
+        !InitializeSecurityDescriptor(std::addressof(descriptor), SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(std::addressof(descriptor), true, reinterpret_cast<PACL>(dacl.get()), false) ||
+        !SetSecurityDescriptorControl(std::addressof(descriptor), SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+      return std::error_code(GetLastError(), std::system_category());
+
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), std::addressof(descriptor), false};
+    const HANDLE file = CreateFileW(wide_temp_name.c_str(), GENERIC_WRITE, 0, std::addressof(attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+      return std::error_code(GetLastError(), std::system_category());
+
+    DWORD written = 0;
+    if (!WriteFile(file, data.data(), DWORD(data.size()), std::addressof(written), nullptr) || written != data.size() || !FlushFileBuffers(file))
+      ec = std::error_code(GetLastError(), std::system_category());
+    CloseHandle(file);
+#else
+    // Created private, rather than made private once the data is in it
+    const int fd = open(temp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0)
+      return std::error_code(errno, std::system_category());
+
+    // the umask may have cleared the owner's bits
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0)
+      ec = std::error_code(errno, std::system_category());
+    for (std::size_t offset = 0; !ec && offset < data.size();)
+    {
+      const ssize_t written = write(fd, data.data() + offset, data.size() - offset);
+      if (written >= 0)
+        offset += written;
+      else if (errno != EINTR)
+        ec = std::error_code(errno, std::system_category());
+    }
+    if (!ec && fsync(fd) != 0)
+      ec = std::error_code(errno, std::system_category());
+    if (close(fd) != 0 && !ec)
+      ec = std::error_code(errno, std::system_category());
+#endif
+
+    if (!ec)
+      ec = replace_file(temp_name, filename);
+    if (ec)
+    {
+#ifdef _WIN32
+      DeleteFileW(wide_temp_name.c_str());
+#else
+      unlink(temp_name.c_str());
+#endif
+    }
+    return ec;
   }
 
   static bool unbound_built_with_threads()
