@@ -1947,6 +1947,8 @@ skip:
         return true;
 
       const epee::net_utils::zone zone = context.m_remote_address.get_zone();
+      if (zone != epee::net_utils::zone::public_) // no chain sync over hidden networks
+        return true;
       if (n_syncing.find(zone) == n_syncing.end())
       {
         n_syncing[zone] = 0;
