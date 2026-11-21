@@ -94,6 +94,24 @@ namespace net
             return success();
         }
 
+        //! Make the hostname lowercase, clear the 4 bits of padding for Base32 (ignored by routers)
+        void canonicalize(std::string& host) noexcept
+        {
+            net::canonicalize_host(host);
+            if (host.size() != b32_length + sizeof(tld_b32) - 1 || !boost::string_ref{host}.ends_with(tld_b32))
+                return;
+
+            char& last = host[b32_length - 1];
+            if ('a' <= last && last <= 'p')
+            {
+                last = 'a';
+            }
+            else if (('q' <= last && last <= 'z') || ('2' <= last && last <= '7'))
+            {
+                last = 'q';
+            }
+        }
+
         //! Use appropriate function for address validation
         expect<void> host_check(boost::string_ref host) noexcept
         {
@@ -147,7 +165,7 @@ namespace net
     {
         boost::string_ref host = address.substr(0, address.rfind(':'));
         std::string normalized_host{host};
-        net::canonicalize_host(normalized_host);
+        canonicalize(normalized_host);
         MONERO_CHECK(host_check(normalized_host));
 
         static_assert(sizeof(i2p_address::host_) >= b32_length + sizeof(tld_b32) &&
@@ -161,7 +179,7 @@ namespace net
         i2p_serialized in{};
         if (in._load(src, hparent) && in.host.size() < sizeof(host_))
         {
-            net::canonicalize_host(in.host);
+            canonicalize(in.host);
             if (in.host == unknown_host || !host_check(in.host).has_error())
             {
                 std::memcpy(host_, in.host.data(), in.host.size());

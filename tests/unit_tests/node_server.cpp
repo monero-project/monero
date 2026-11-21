@@ -557,7 +557,7 @@ namespace
     boost::filesystem::remove_all(path, ec);
   }
 
-  boost::program_options::variables_map make_regtest_options(const path_t& dir)
+  boost::program_options::variables_map make_regtest_options(const path_t& dir, const std::vector<std::string>& extra_args = {})
   {
     boost::program_options::options_description desc;
     cryptonote::core::init_options(desc);
@@ -574,6 +574,7 @@ namespace
       "--disable-dns-checkpoints",
       "--offline",
     };
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
 
     boost::program_options::variables_map vm;
     boost::program_options::store(
@@ -814,6 +815,25 @@ TEST(ban, subnet)
   ASSERT_TRUE(server.is_host_blocked(MAKE_IPV4_ADDRESS(1,2,4,0), &seconds));
   ASSERT_TRUE(server.unblock_subnet(MAKE_IPV4_SUBNET(1,255,0,0,8)));
   ASSERT_TRUE(server.get_blocked_subnets().size() == 0);
+}
+
+TEST(node_server, tx_proxy_default_max_out_peers)
+{
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+  Server server(cprotocol);
+  const auto node_dir = create_temp_dir("tx-proxy-max-out-%%%%%%%%%%%%%%%%");
+  ASSERT_TRUE(!node_dir.empty());
+  const epee::scope_guard auto_remove_node_dir([&node_dir](){
+      remove_tree(node_dir);
+    });
+
+  const auto vm = make_regtest_options(node_dir, {"--tx-proxy=tor,127.0.0.1:9050", "--tx-proxy=i2p,127.0.0.1:4447,7"});
+  ASSERT_TRUE(server.init(vm));
+  cprotocol.set_p2p_endpoint(&server);
+
+  EXPECT_EQ(unsigned(P2P_DEFAULT_CONNECTIONS_COUNT), cprotocol.get_max_out_peers(epee::net_utils::zone::tor));
+  EXPECT_EQ(7u, cprotocol.get_max_out_peers(epee::net_utils::zone::i2p));
 }
 
 TEST(ban, subnet_arithmetic)
@@ -2212,6 +2232,62 @@ TEST(cryptonote_protocol_handler, public_sync_below_hidden_target_keeps_safe_mod
   EXPECT_EQ(public_peer.m_state, cryptonote::cryptonote_connection_context::state_synchronizing);
   EXPECT_EQ(core.target_height, 101u);
   EXPECT_TRUE(core.safe_sync);
+}
+
+namespace
+{
+  struct sync_search_test_p2p : nodetool::p2p_endpoint_stub<cryptonote::cryptonote_connection_context>
+  {
+    std::vector<cryptonote::cryptonote_connection_context> connections;
+    std::vector<epee::net_utils::zone> dropped;
+
+    void for_each_connection(std::function<bool(cryptonote::cryptonote_connection_context&, nodetool::peerid_type, uint32_t)> f) override
+    {
+      for (auto& connection : connections)
+        if (!f(connection, 1, 0))
+          break;
+    }
+    bool for_connection(const boost::uuids::uuid& id, std::function<bool(cryptonote::cryptonote_connection_context&, nodetool::peerid_type, uint32_t)> f) override
+    {
+      for (auto& connection : connections)
+        if (connection.m_connection_id == id)
+          return f(connection, 1, 0);
+      return false;
+    }
+    bool drop_connection(const epee::net_utils::connection_context_base& context) override
+    {
+      dropped.push_back(context.m_remote_address.get_zone());
+      return true;
+    }
+  };
+}
+
+TEST(cryptonote_protocol_handler, sync_search_skips_hidden_zones)
+{
+  test_core core;
+  sync_search_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+
+  const epee::net_utils::network_address tor = MONERO_UNWRAP(net::tor_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion", 18080));
+  const epee::net_utils::network_address i2p = MONERO_UNWRAP(net::i2p_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopn.b32.i2p"));
+  const epee::net_utils::network_address ipv4 = MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 1, 18080);
+  for (const auto& address : {tor, i2p, ipv4})
+  {
+    handler.set_max_out_peers(address.get_zone(), P2P_DEFAULT_CONNECTIONS_COUNT);
+    for (unsigned i = 0; i < P2P_DEFAULT_CONNECTIONS_COUNT; ++i)
+    {
+      p2p.connections.emplace_back();
+      boost::uuids::uuid id{};
+      id.data[0] = p2p.connections.size();
+      set_test_address(p2p.connections.back(), id, address);
+      p2p.connections.back().set_state_normal();
+    }
+  }
+
+  ASSERT_TRUE(handler.on_idle());
+  ASSERT_EQ(1u, p2p.dropped.size());
+  EXPECT_EQ(epee::net_utils::zone::public_, p2p.dropped.front());
 }
 
 namespace nodetool { template class node_server<cryptonote::t_cryptonote_protocol_handler<test_core>>; }
