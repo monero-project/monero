@@ -42,8 +42,10 @@
 #include <boost/multi_index/global_fun.hpp>
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
+#include <array>
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -141,6 +143,7 @@ namespace cryptonote
      * @return true on success, false if any uninitialization steps fail
      */
     bool deinit();
+    void restore_alt_block_weights();
 
     /**
      * @brief get a set of blockchain checkpoint hashes
@@ -740,6 +743,7 @@ namespace cryptonote
      * @return the limit
      */
     uint64_t get_current_cumulative_block_weight_limit() const;
+    block_size_result check_block_weight_for_parent(const crypto::hash &parent, uint64_t weight) const;
 
     /**
      * @brief gets the long term block weight for a new block
@@ -1186,11 +1190,33 @@ namespace cryptonote
 
     // main chain
     size_t m_current_block_cumul_weight_limit;
+    crypto::hash m_current_block_cumul_weight_limit_tip{};
     size_t m_current_block_cumul_weight_median;
+
+    struct alt_weight_history
+    {
+      explicit alt_weight_history(size_t window): long_term(window) {}
+      crypto::hash tip{};
+      epee::misc_utils::rolling_median_t<uint64_t> short_term{CRYPTONOTE_REWARD_BLOCKS_WINDOW};
+      epee::misc_utils::rolling_median_t<uint64_t> long_term;
+    };
+    std::optional<alt_weight_history> m_alt_weight_history;
+    bool load_alt_weight_history(const crypto::hash &parent);
+    bool weigh_alt_block(const block &b, const crypto::hash &id, uint64_t height, const pool_supplement &supplied,
+      block_verification_context &bvc, alt_block_weights &weights, uint64_t known_weight = 0);
 
     // metadata containers
     std::unordered_map<crypto::hash, std::unordered_map<crypto::key_image, std::vector<output_data_t>>> m_scan_table;
     std::unordered_map<crypto::hash, crypto::hash> m_blocks_longhash_table;
+
+    struct alt_block_pow
+    {
+      crypto::hash id;
+      crypto::hash seed;
+      uint64_t height;
+      crypto::hash hash;
+    };
+    std::array<alt_block_pow, 64> m_pending_alt_pow{};
 
     // Keccak hashes for each block and for fast pow checking
     std::vector<std::pair<crypto::hash, crypto::hash>> m_blocks_hash_of_hashes;
@@ -1215,6 +1241,12 @@ namespace cryptonote
     uint64_t m_long_term_effective_median_block_weight;
     mutable crypto::hash m_long_term_block_weights_cache_tip_hash;
     mutable epee::misc_utils::rolling_median_t<uint64_t> m_long_term_block_weights_cache_rolling_median;
+    struct historical_weight_chunk
+    {
+      crypto::hash last_block;
+      std::vector<uint64_t> sorted_weights;
+    };
+    mutable std::unordered_map<uint64_t, historical_weight_chunk> m_historical_weight_chunks;
 
     epee::critical_section m_difficulty_lock;
     crypto::hash m_difficulty_for_next_block_top_hash;
@@ -1430,7 +1462,7 @@ namespace cryptonote
      * @return true if the block was added successfully, otherwise false
      */
     bool handle_alternative_block(const block& b, const crypto::hash& id,
-      block_verification_context& bvc, pool_supplement& extra_block_txs);
+      block_verification_context& bvc, pool_supplement& extra_block_txs, uint64_t known_weight = 0);
 
     /**
      * @brief builds a list of blocks connecting a block to the main chain
@@ -1525,6 +1557,10 @@ namespace cryptonote
      * @return the long term median block weight
      */
     uint64_t get_long_term_block_weight_median(uint64_t start_height, size_t count) const;
+
+    // The caller holds the blockchain lock and a database read transaction.
+    bool check_historical_block_weight(uint64_t parent_height, uint64_t required_weight) const;
+    bool historical_long_term_median_at_least(uint64_t end_height, uint64_t threshold) const;
 
     /**
      * @brief checks if a transaction is unlocked (its outputs spendable)

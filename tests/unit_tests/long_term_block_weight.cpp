@@ -28,11 +28,15 @@
 
 #define IN_UNIT_TESTS
 
+#include <cstring>
+#include <unordered_map>
 #include "gtest/gtest.h"
 #include "cryptonote_core/blockchain.h"
 #include "cryptonote_core/tx_pool.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "blockchain_db/testdb.h"
+#include "file_io_utils.h"
+#include "unit_tests_utils.h"
 
 #define TEST_LONG_TERM_BLOCK_WEIGHT_WINDOW 5000
 
@@ -88,6 +92,25 @@ public:
     *(uint64_t*)&hash = height;
     return hash;
   }
+  bool block_exists(const crypto::hash &id, uint64_t *height) const override {
+    uint64_t index;
+    std::memcpy(&index, id.data, sizeof(index));
+    if (index >= blocks.size() || get_block_hash_from_height(index) != id)
+      return false;
+    if (height)
+      *height = index;
+    return true;
+  }
+  bool get_alt_block_weights(const crypto::hash &id, cryptonote::alt_block_weights &out, cryptonote::block_header *header = nullptr) const override {
+    const auto it = alt_weights.find(id);
+    if (it == alt_weights.end() || header)
+      return false;
+    out = it->second;
+    return true;
+  }
+  void set_alt_block_weights(const crypto::hash &id, const cryptonote::alt_block_weights &weights) override {
+    alt_weights[id] = weights;
+  }
   virtual crypto::hash top_block_hash(uint64_t *block_height = NULL) const override {
     uint64_t h = height();
     crypto::hash top = crypto::null_hash;
@@ -104,6 +127,7 @@ public:
 private:
   std::vector<block_t> blocks;
   std::vector<tree_meta_t> tree_metas;
+  std::unordered_map<crypto::hash, cryptonote::alt_block_weights> alt_weights;
 };
 
 static uint32_t lcg_seed = 0;
@@ -131,6 +155,105 @@ static uint32_t lcg()
   ASSERT_TRUE(r)
 
 #define PREFIX(hf_version) PREFIX_WINDOW(hf_version, TEST_LONG_TERM_BLOCK_WEIGHT_WINDOW)
+
+TEST(long_term_block_weight, alt_branch_admission_uses_parent_limit)
+{
+  PREFIX(9);
+  auto &db = bc->get_db();
+  for (const size_t weight : {400000, 440000, 410000})
+    db.add_block(std::make_pair(cryptonote::block(), ""), weight, weight, db.height(), db.height(), {}, {});
+  ASSERT_TRUE(bc->update_next_cumulative_weight_limit());
+  const auto main_tip = db.top_block_hash();
+  ASSERT_EQ(810000u, bc->get_current_cumulative_block_weight_limit());
+
+  cryptonote::block fork{};
+  fork.major_version = 9;
+  fork.prev_id = db.get_block_hash_from_height(2);
+  fork.miner_tx.vin.emplace_back(cryptonote::txin_gen{3});
+  const crypto::hash fork_tip = get_block_hash(fork);
+  cryptonote::block_verification_context bvc{};
+  cryptonote::alt_block_weights fork_weights{};
+  ASSERT_TRUE(bc->weigh_alt_block(fork, fork_tip, 3, {}, bvc, fork_weights, 430000));
+  ASSERT_EQ(830000u, fork_weights.next_limit);
+  db.set_alt_block_weights(fork_tip, fork_weights);
+
+  EXPECT_EQ(cryptonote::block_size_result::allowed, bc->check_block_weight_for_parent(main_tip, 810000));
+  EXPECT_EQ(cryptonote::block_size_result::rejected, bc->check_block_weight_for_parent(main_tip, 810001));
+  EXPECT_EQ(cryptonote::block_size_result::allowed, bc->check_block_weight_for_parent(fork_tip, 830000));
+  EXPECT_EQ(cryptonote::block_size_result::rejected, bc->check_block_weight_for_parent(fork_tip, 830001));
+  EXPECT_EQ(cryptonote::block_size_result::allowed, bc->check_block_weight_for_parent(fork.prev_id, 800000));
+  EXPECT_EQ(cryptonote::block_size_result::rejected, bc->check_block_weight_for_parent(fork.prev_id, 800001));
+
+  cryptonote::block child{};
+  child.major_version = 9;
+  child.prev_id = fork_tip;
+  child.miner_tx.vin.emplace_back(cryptonote::txin_gen{4});
+  cryptonote::alt_block_weights child_weights{};
+  ASSERT_TRUE(bc->weigh_alt_block(child, get_block_hash(child), 4, {}, bvc, child_weights, 830000));
+  EXPECT_EQ(810000u, bc->get_current_cumulative_block_weight_limit());
+
+  ASSERT_TRUE(bc->m_checkpoints.add_checkpoint(3, epee::string_tools::pod_to_hex(main_tip)));
+  EXPECT_EQ(cryptonote::block_size_result::allowed, bc->check_block_weight_for_parent(fork.prev_id, 410000));
+  EXPECT_EQ(cryptonote::block_size_result::rejected, bc->check_block_weight_for_parent(fork.prev_id, 410001));
+}
+
+TEST(long_term_block_weight, missing_alt_transaction_is_retried)
+{
+  PREFIX(16);
+  cryptonote::block block{};
+  block.major_version = 16;
+  block.prev_id = bc->get_db().top_block_hash();
+  block.miner_tx.vin.emplace_back(cryptonote::txin_gen{1});
+  cryptonote::pool_supplement supplied;
+  uint64_t expected_weight = get_transaction_weight(block.miner_tx);
+  for (const char *filename : {"bpp_tx_e89415.bin", "rct_clsag_tx_200c3215.bin"})
+  {
+    cryptonote::blobdata blob;
+    ASSERT_TRUE(epee::file_io_utils::load_file_to_string((unit_test::data_dir / "txs" / filename).string(), blob));
+    cryptonote::transaction tx;
+    ASSERT_TRUE(parse_and_validate_tx_from_blob(blob, tx));
+    block.tx_hashes.push_back(get_transaction_hash(tx));
+    expected_weight += get_transaction_weight(tx, blob.size());
+    ASSERT_TRUE(supplied.add_tx(block.tx_hashes.back(), std::move(tx), blob));
+  }
+
+  const auto id = get_block_hash(block);
+  auto partial = supplied;
+  partial.erase(partial.find(block.tx_hashes.back()));
+  cryptonote::block_verification_context missing{};
+  cryptonote::alt_block_weights incomplete{};
+  ASSERT_FALSE(bc->weigh_alt_block(block, id, 1, partial, missing, incomplete));
+  EXPECT_TRUE(missing.m_missing_txs);
+  EXPECT_EQ((std::vector<uint64_t>{0, 1}), missing.m_missing_tx_indices);
+  EXPECT_EQ(cryptonote::block_size_result::unknown_parent, bc->check_block_weight_for_parent(id, expected_weight));
+
+  cryptonote::block_verification_context recovered{};
+  cryptonote::alt_block_weights complete{};
+  ASSERT_TRUE(bc->weigh_alt_block(block, id, 1, supplied, recovered, complete));
+  EXPECT_FALSE(recovered.m_missing_txs);
+  EXPECT_TRUE(recovered.m_missing_tx_indices.empty());
+  EXPECT_EQ(expected_weight, complete.weight);
+}
+
+TEST(long_term_block_weight, historical_median_across_weight_chunks)
+{
+  PREFIX_WINDOW(16, 3072);
+  auto &db = bc->get_db();
+  // The window [512, 3584) covers two partial chunks, a constant chunk,
+  // and a mixed chunk. Its two middle weights are 400000 and 450000.
+  for (uint64_t height = db.height(); height <= 3584; ++height)
+  {
+    const bool high = height < 1024 || (height >= 2048 && height < 3072 && height % 2)
+      || (height >= 3072 && height < 3584);
+    const uint64_t weight = high ? 450000 : 400000;
+    db.add_block(std::make_pair(cryptonote::block(), ""), weight, weight, height, height, {}, {});
+  }
+  EXPECT_TRUE(bc->historical_long_term_median_at_least(3584, 425000));
+  EXPECT_FALSE(bc->historical_long_term_median_at_least(3584, 425001));
+  // Sliding the window replaces one high weight with a low weight.
+  EXPECT_TRUE(bc->historical_long_term_median_at_least(3585, 400000));
+  EXPECT_FALSE(bc->historical_long_term_median_at_least(3585, 400001));
+}
 
 TEST(long_term_block_weight, empty_short)
 {
