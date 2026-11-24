@@ -37,6 +37,7 @@
 #include <boost/optional/optional_fwd.hpp>
 #include "net/net_utils_base.h"
 #include "crypto/hash.h"
+#include "span.h"
 
 namespace cryptonote
 {
@@ -98,9 +99,18 @@ namespace cryptonote
 
     boost::optional<crypto::hash> get_expected_hash(uint64_t height) const;
 
+    epee::span<const crypto::hash> needed_objects() const noexcept
+    {
+      auto remaining = epee::to_span(m_expected_heights);
+      remaining.remove_prefix(m_next_needed_offset);
+      return remaining;
+    }
+    uint64_t next_needed_height() const noexcept { return m_expected_heights_start + m_next_needed_offset; }
+    void clear_needed_objects() noexcept { m_next_needed_offset = m_expected_heights.size(); }
+
     state m_state;
-    std::vector<std::pair<crypto::hash, uint64_t>> m_needed_objects;
     std::vector<crypto::hash> m_expected_heights;
+    size_t m_next_needed_offset = 0;
     std::unordered_set<crypto::hash> m_requested_objects;
     uint64_t m_remote_blockchain_height;
     uint64_t m_last_response_height;
