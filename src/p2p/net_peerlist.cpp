@@ -45,6 +45,7 @@
 #include "common/pruning.h"
 #include "common/util.h"
 #include "misc_log_ex.h"
+#include "net/parse.h"
 
 
 namespace nodetool
@@ -53,6 +54,15 @@ namespace nodetool
   {
     constexpr unsigned CURRENT_PEERLIST_STORAGE_ARCHIVE_VER = 6;
  
+    bool is_forbidden_peerlist_entry(const peerlist_entry& peer)
+    {
+      if (peer.adr.get_type_id() != epee::net_utils::address_type::ipv4)
+        return is_forbidden_ipv6_address(peer.adr);
+
+      static const auto shared_address_space = MONERO_UNWRAP(net::get_ipv4_subnet_address("100.64.0.0/10")); // RFC 6598
+      return shared_address_space.matches(peer.adr.as<epee::net_utils::ipv4_network_address>());
+    }
+
     struct by_zone
     {
       using zone = epee::net_utils::zone;
@@ -133,28 +143,21 @@ namespace nodetool
     }
   } // anonymous
 
+  void filter_outgoing_peerlist(std::vector<peerlist_entry>& peers)
+  {
+    peers.erase(std::remove_if(peers.begin(), peers.end(), is_forbidden_peerlist_entry), peers.end());
+  }
+
   void sanitize_peerlist(std::vector<peerlist_entry>& local_peerlist)
   {
     for (size_t i = 0; i < local_peerlist.size(); ++i)
     {
-      bool ignore = false;
       peerlist_entry &be = local_peerlist[i];
-      epee::net_utils::network_address &na = be.adr;
-      if (is_forbidden_ipv6_address(na))
+      bool ignore = is_forbidden_peerlist_entry(be) || be.adr.is_loopback() || be.adr.is_local();
+      if (!ignore && be.adr.get_type_id() == epee::net_utils::address_type::ipv4)
       {
-        ignore = true;
-      }
-      else if (na.is_loopback() || na.is_local())
-      {
-        ignore = true;
-      }
-      else if (na.get_type_id() == epee::net_utils::ipv4_network_address::get_type_id())
-      {
-        const epee::net_utils::ipv4_network_address &ipv4 = na.as<const epee::net_utils::ipv4_network_address>();
-        if (ipv4.ip() == 0)
-          ignore = true;
-        else if (ipv4.port() == be.rpc_port)
-          ignore = true;
+        const auto& ipv4 = be.adr.as<epee::net_utils::ipv4_network_address>();
+        ignore = ipv4.ip() == 0 || ipv4.port() == be.rpc_port;
       }
       if (be.pruning_seed && (be.pruning_seed < tools::make_pruning_seed(1, CRYPTONOTE_PRUNING_LOG_STRIPES) || be.pruning_seed > tools::make_pruning_seed(1ul << CRYPTONOTE_PRUNING_LOG_STRIPES, CRYPTONOTE_PRUNING_LOG_STRIPES)))
         ignore = true;
