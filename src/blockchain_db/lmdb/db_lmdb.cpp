@@ -202,6 +202,7 @@ namespace
  * txpool_blob      txn hash     txn blob
  *
  * alt_blocks       block hash   {block data, block blob}
+ * alt_block_weights block hash  {weight, long-term weight, next weight limit}
  *
  * Note: where the data items are of uniform size, DUPFIXED tables have
  * been used to save space. In most of these cases, a dummy "zerokval"
@@ -240,6 +241,7 @@ const char* const LMDB_TXPOOL_META = "txpool_meta";
 const char* const LMDB_TXPOOL_BLOB = "txpool_blob";
 
 const char* const LMDB_ALT_BLOCKS = "alt_blocks";
+const char* const LMDB_ALT_BLOCK_WEIGHTS = "alt_block_weights";
 
 const char* const LMDB_HF_STARTING_HEIGHTS = "hf_starting_heights";
 const char* const LMDB_HF_VERSIONS = "hf_versions";
@@ -2331,6 +2333,11 @@ void BlockchainLMDB::open(const std::string& filename, const int db_flags)
   lmdb_db_open(txn, LMDB_TXPOOL_BLOB, MDB_CREATE, m_txpool_blob, "Failed to open db handle for m_txpool_blob");
 
   lmdb_db_open(txn, LMDB_ALT_BLOCKS, MDB_CREATE, m_alt_blocks, "Failed to open db handle for m_alt_blocks");
+  result = mdb_dbi_open(txn, LMDB_ALT_BLOCK_WEIGHTS, (mdb_flags & MDB_RDONLY) ? 0 : MDB_CREATE, &m_alt_block_weights);
+  if (result == MDB_NOTFOUND && (mdb_flags & MDB_RDONLY))
+    m_alt_block_weights = 0;
+  else if (result)
+    throw0(DB_OPEN_FAILURE(lmdb_error("Failed to open alt_block_weights: ", result).c_str()));
 
   // this subdb is dropped on sight, so it may not be present when we open the DB.
   // Since we use MDB_CREATE, we'll get an exception if we open read-only and it does not exist.
@@ -2367,6 +2374,8 @@ void BlockchainLMDB::open(const std::string& filename, const int db_flags)
   mdb_set_compare(txn, m_txpool_meta, compare_hash32);
   mdb_set_compare(txn, m_txpool_blob, compare_hash32);
   mdb_set_compare(txn, m_alt_blocks, compare_hash32);
+  if (m_alt_block_weights)
+    mdb_set_compare(txn, m_alt_block_weights, compare_hash32);
   mdb_set_compare(txn, m_properties, compare_string);
 
   if (!(mdb_flags & MDB_RDONLY))
@@ -5472,22 +5481,72 @@ bool BlockchainLMDB::get_alt_block(const crypto::hash &blkid, alt_block_data_t *
   return true;
 }
 
+bool BlockchainLMDB::get_alt_block_weights(const crypto::hash &blkid, alt_block_weights &weights, block_header *header) const
+{
+  check_open();
+  if (!m_alt_block_weights)
+    return false;
+
+  TXN_PREFIX_RDONLY();
+  MDB_val_set(k, blkid);
+  MDB_val v;
+  int result = mdb_get(m_txn, m_alt_block_weights, &k, &v);
+  if (result == MDB_NOTFOUND)
+    return false;
+  if (result)
+    throw0(DB_ERROR(lmdb_error("Failed to get alternative block weights: ", result).c_str()));
+  if (v.mv_size != sizeof(weights))
+  {
+    MWARNING("Ignoring malformed alternative block weights for " << blkid);
+    return false;
+  }
+
+  // Older daemons can remove an alternative block without removing its weights.
+  MDB_val block;
+  result = mdb_get(m_txn, m_alt_blocks, &k, &block);
+  if (result == MDB_NOTFOUND)
+    return false;
+  if (result)
+    throw0(DB_ERROR(lmdb_error("Failed to look up alternative block: ", result).c_str()));
+  if (block.mv_size < sizeof(alt_block_data_t))
+    throw0(DB_ERROR("Alternative block record is too small"));
+  if (header)
+  {
+    const blobdata_ref blob{static_cast<const char*>(block.mv_data) + sizeof(alt_block_data_t), block.mv_size - sizeof(alt_block_data_t)};
+    binary_archive<false> ar{epee::strspan<std::uint8_t>(blob)};
+    if (!::serialization::serialize_noeof(ar, *header))
+      throw0(DB_ERROR("Failed to parse alternative block header"));
+  }
+  memcpy(&weights, v.mv_data, sizeof(weights));
+  TXN_POSTFIX_RDONLY();
+  return true;
+}
+
+void BlockchainLMDB::set_alt_block_weights(const crypto::hash &blkid, const alt_block_weights &weights)
+{
+  check_open();
+  CHECK_AND_ASSERT_THROW_MES(m_write_txn && m_writer == boost::this_thread::get_id(), "Alternative block weights require a write transaction");
+  MDB_val_set(k, blkid);
+  MDB_val block;
+  int result = mdb_get(*m_write_txn, m_alt_blocks, &k, &block);
+  if (result)
+    throw0(DB_ERROR(lmdb_error("Failed to find alternative block for weights: ", result).c_str()));
+  MDB_val_copy<alt_block_weights> v(weights);
+  if ((result = mdb_put(*m_write_txn, m_alt_block_weights, &k, &v, 0)))
+    throw0(DB_ERROR(lmdb_error("Failed to set alternative block weights: ", result).c_str()));
+}
+
 void BlockchainLMDB::remove_alt_block(const crypto::hash &blkid)
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
-  mdb_txn_cursors *m_cursors = &m_wcursors;
-
-  CURSOR(alt_blocks)
-
-  MDB_val k = {sizeof(blkid), (void *)&blkid};
-  MDB_val v;
-  int result = mdb_cursor_get(m_cur_alt_blocks, &k, &v, MDB_SET);
-  if (result)
-    throw0(DB_ERROR(lmdb_error("Error locating alternate block " + epee::string_tools::pod_to_hex(blkid) + " in the db: ", result).c_str()));
-  result = mdb_cursor_del(m_cur_alt_blocks, 0);
+  MDB_val_set(k, blkid);
+  int result = mdb_del(*m_write_txn, m_alt_blocks, &k, nullptr);
   if (result)
     throw0(DB_ERROR(lmdb_error("Error deleting alternate block " + epee::string_tools::pod_to_hex(blkid) + " from the db: ", result).c_str()));
+  result = mdb_del(*m_write_txn, m_alt_block_weights, &k, nullptr);
+  if (result && result != MDB_NOTFOUND)
+    throw0(DB_ERROR(lmdb_error("Error removing alternative block weights: ", result).c_str()));
 }
 
 uint64_t BlockchainLMDB::get_alt_block_count()
@@ -5521,6 +5580,8 @@ void BlockchainLMDB::drop_alt_blocks()
   auto result = mdb_drop(*txn_ptr, m_alt_blocks, 0);
   if (result)
     throw1(DB_ERROR(lmdb_error("Error dropping alternative blocks: ", result).c_str()));
+  if ((result = mdb_drop(*txn_ptr, m_alt_block_weights, 0)))
+    throw1(DB_ERROR(lmdb_error("Error dropping alternative block weights: ", result).c_str()));
 
   TXN_POSTFIX_SUCCESS();
 }

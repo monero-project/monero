@@ -38,6 +38,7 @@
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "tx_pool.h"
 #include "blockchain.h"
+#include "block_weight_limits.h"
 #include "blockchain_db/blockchain_db.h"
 #include "cryptonote_basic/events.h"
 #include "cryptonote_config.h"
@@ -277,6 +278,7 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
 
   CRITICAL_REGION_LOCAL(m_tx_pool);
   CRITICAL_REGION_LOCAL1(m_blockchain_lock);
+  m_alt_weight_history.reset();
 
   if (db == nullptr)
   {
@@ -709,6 +711,7 @@ bool Blockchain::reset_and_set_genesis_block(const block& b)
   m_reset_timestamps_and_difficulties_height = true;
   invalidate_block_template_cache();
   m_db->reset();
+  m_alt_weight_history.reset();
   m_db->drop_alt_blocks();
   m_hardfork->init();
 
@@ -1138,8 +1141,11 @@ bool Blockchain::switch_to_alternative_blockchain(std::list<block_extended_info>
   // pop blocks from the blockchain until the top block is the parent
   // of the front block of the alt chain.
   std::list<block> disconnected_chain;
+  std::vector<uint64_t> disconnected_weights;
   while (m_db->top_block_hash() != alt_chain.front().bl.prev_id)
   {
+    if (!discard_disconnected_chain)
+      disconnected_weights.push_back(m_db->get_block_weight(m_db->height() - 1));
     block b = pop_block_from_blockchain(/*keep_txs=*/true);
     disconnected_chain.push_front(b);
   }
@@ -1190,7 +1196,8 @@ bool Blockchain::switch_to_alternative_blockchain(std::list<block_extended_info>
     {
       block_verification_context bvc = {};
       pool_supplement ps{};
-      bool r = handle_alternative_block(old_ch_ent, get_block_hash(old_ch_ent), bvc, ps);
+      bool r = handle_alternative_block(old_ch_ent, get_block_hash(old_ch_ent), bvc, ps, disconnected_weights.back());
+      disconnected_weights.pop_back();
       if(!r)
       {
         MERROR("Failed to push ex-main chain blocks to alternative chain ");
@@ -1481,10 +1488,128 @@ uint64_t Blockchain::get_long_term_block_weight_median(uint64_t start_height, si
   return m_long_term_block_weights_cache_rolling_median.median();
 }
 //------------------------------------------------------------------
+bool Blockchain::historical_long_term_median_at_least(uint64_t end_height, uint64_t threshold) const
+{
+  // Count weights on either side of the threshold. For an even window split
+  // exactly in half, the nearest weights on each side determine the median.
+  const uint64_t count = std::min(end_height, m_long_term_block_weights_window);
+  uint64_t below = 0, largest_below = 0, smallest_above = std::numeric_limits<uint64_t>::max();
+  const auto count_weights = [&](const std::vector<uint64_t>& sorted, uint64_t length) {
+    auto split = std::lower_bound(sorted.begin(), sorted.end(), threshold);
+    below += split == sorted.end() ? length : uint64_t(split - sorted.begin());
+    if (split != sorted.begin())
+      largest_below = std::max(largest_below, split[-1]);
+    if (split != sorted.end())
+      smallest_above = std::min(smallest_above, *split);
+  };
+
+  constexpr uint64_t chunk_size = 1024;
+  const uint64_t first_height = end_height - count;
+  for (uint64_t start = first_height; start < end_height; )
+  {
+    const uint64_t length = std::min(chunk_size - start % chunk_size, end_height - start);
+    if (length == chunk_size)
+    {
+      auto& chunk = m_historical_weight_chunks[start];
+      const crypto::hash last_block = m_db->get_block_hash_from_height(start + chunk_size - 1);
+      if (chunk.sorted_weights.empty() || chunk.last_block != last_block)
+      {
+        auto weights = m_db->get_long_term_block_weights(start, length);
+        CHECK_AND_ASSERT_THROW_MES(weights.size() == length, "Incomplete historical weight chunk");
+        std::sort(weights.begin(), weights.end());
+        if (weights.front() == weights.back())
+          weights = std::vector<uint64_t>{weights.front()};
+        chunk.sorted_weights = std::move(weights);
+        chunk.last_block = last_block;
+      }
+      count_weights(chunk.sorted_weights, length);
+    }
+    else
+    {
+      auto weights = m_db->get_long_term_block_weights(start, length);
+      CHECK_AND_ASSERT_THROW_MES(weights.size() == length, "Incomplete historical weights");
+      std::sort(weights.begin(), weights.end());
+      count_weights(weights, length);
+    }
+    start += length;
+    if (below > count / 2)
+      return false;
+    if (start - first_height - below > count / 2)
+      return true;
+  }
+  return epee::misc_utils::get_mid(largest_below, smallest_above) >= threshold;
+}
+//------------------------------------------------------------------
+bool Blockchain::check_historical_block_weight(uint64_t parent_height, uint64_t required_weight) const
+{
+  const uint64_t height = parent_height + 1;
+  const uint64_t chain_height = m_db->height();
+  const bool has_successor = height < chain_height;
+  // At or below the last checkpoint, allow for a duplicate of the main-chain block.
+  if (has_successor && !m_checkpoints.is_alternative_block_allowed(chain_height, height))
+    return required_weight <= m_db->get_block_weight(height);
+
+  const uint8_t version = has_successor ? get_hard_fork_version(height) : m_hardfork->get_ideal_version(height);
+  const uint64_t required_median = required_weight / 2 + required_weight % 2;
+  if (required_median <= get_min_block_weight(version))
+    return true;
+
+  const uint64_t count = std::min<uint64_t>(height, CRYPTONOTE_REWARD_BLOCKS_WINDOW);
+  auto weights = m_db->get_block_weights(height - count, count);
+  CHECK_AND_ASSERT_THROW_MES(weights.size() == count, "Incomplete historical block weights");
+  const uint64_t short_term_median = epee::misc_utils::median(weights);
+  if (version < HF_VERSION_LONG_TERM_BLOCK_WEIGHT)
+    return short_term_median >= required_median;
+
+  uint64_t threshold = required_median;
+  if (short_term_median >= required_median)
+  {
+    // Only the surge cap can put the effective median below the required value.
+    constexpr uint64_t surge = CRYPTONOTE_SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR;
+    threshold = required_median / surge + (required_median % surge != 0);
+  }
+  else if (version < HF_VERSION_2021_SCALING)
+    return false;
+
+  if (threshold <= CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5)
+    return true;
+  if (has_successor && threshold <= std::numeric_limits<uint64_t>::max() / 17)
+  {
+    // The stored weight is monotone in the parent's effective long-term median.
+    // If the successor was clamped, its stored weight often resolves the comparison.
+    const uint64_t raw = m_db->get_block_weight(height);
+    const uint64_t stored = m_db->get_block_long_term_weight(height);
+    if (stored < block_weight::long_term_weight(version, raw, threshold))
+      return false;
+    if (stored > block_weight::long_term_weight(version, raw, threshold - 1))
+      return true;
+  }
+  return historical_long_term_median_at_least(height, threshold);
+}
+//------------------------------------------------------------------
 uint64_t Blockchain::get_current_cumulative_block_weight_limit() const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
   return m_current_block_cumul_weight_limit;
+}
+//------------------------------------------------------------------
+block_size_result Blockchain::check_block_weight_for_parent(const crypto::hash &parent, uint64_t weight) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  db_rtxn_guard txn(m_db);
+  uint64_t height;
+  if (m_db->block_exists(parent, &height))
+  {
+    const bool fits = parent == m_current_block_cumul_weight_limit_tip ? weight <= m_current_block_cumul_weight_limit
+      : check_historical_block_weight(height, weight);
+    return fits ? block_size_result::allowed : block_size_result::rejected;
+  }
+  alt_block_weights weights;
+  if (m_db->get_alt_block_weights(parent, weights))
+    return weight <= weights.next_limit ? block_size_result::allowed : block_size_result::rejected;
+  CRITICAL_REGION_LOCAL1(m_invalid_blocks_lock);
+  return m_invalid_blocks.count(parent) ? block_size_result::rejected : block_size_result::unknown_parent;
 }
 //------------------------------------------------------------------
 uint64_t Blockchain::get_current_cumulative_block_weight_median() const
@@ -1541,10 +1666,9 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     //build alternative subchain, front -> mainchain, back -> alternative head
     //block is not related with head of main chain
     //first of all - look in alternative chains container
-    alt_block_data_t prev_data;
-    bool parent_in_alt = m_db->get_alt_block(*from_block, &prev_data, NULL);
-    bool parent_in_main = m_db->block_exists(*from_block);
-    if (!parent_in_alt && !parent_in_main)
+    alt_block_weights parent_weights;
+    const bool parent_in_main = m_db->block_exists(*from_block);
+    if (!parent_in_main && !m_db->get_alt_block_weights(*from_block, parent_weights))
     {
       MERROR("Unknown from block");
       return false;
@@ -1607,14 +1731,14 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     }
     else
     {
-      median_weight = prev_data.cumulative_weight - prev_data.cumulative_weight / 20;
+      median_weight = parent_weights.weight - parent_weights.weight / 20;
       already_generated_coins = alt_chain.back().already_generated_coins;
     }
 
     // FIXME: consider moving away from block_extended_info at some point
     block_extended_info bei = {};
     bei.bl = b;
-    bei.height = alt_chain.size() ? prev_data.height + 1 : m_db->get_block_height(*from_block) + 1;
+    bei.height = height;
 
     diffic = get_next_difficulty_for_alternative_chain(alt_chain, bei);
   }
@@ -1783,12 +1907,136 @@ bool Blockchain::complete_timestamps_vector(uint64_t start_top_height, std::vect
   return true;
 }
 //------------------------------------------------------------------
+bool Blockchain::load_alt_weight_history(const crypto::hash &parent)
+{
+  if (m_alt_weight_history && m_alt_weight_history->tip == parent)
+    return true;
+
+  alt_weight_history history(m_long_term_block_weights_window);
+  const size_t window = std::max<size_t>(CRYPTONOTE_REWARD_BLOCKS_WINDOW, m_long_term_block_weights_window);
+  std::vector<alt_block_weights> tail;
+  crypto::hash hash = parent;
+  while (tail.size() < window)
+  {
+    uint64_t height;
+    if (m_db->block_exists(hash, &height))
+    {
+      const auto load = [&](size_t size, bool long_term, auto &median) {
+        if (tail.size() >= size)
+          return;
+        const size_t count = std::min<uint64_t>(height + 1, size - tail.size());
+        const uint64_t start = height + 1 - count;
+        const auto weights = long_term ? m_db->get_long_term_block_weights(start, count) : m_db->get_block_weights(start, count);
+        for (uint64_t weight : weights)
+          median.insert(weight);
+      };
+      load(CRYPTONOTE_REWARD_BLOCKS_WINDOW, false, history.short_term);
+      load(m_long_term_block_weights_window, true, history.long_term);
+      break;
+    }
+    alt_block_weights weights;
+    block_header header;
+    if (!m_db->get_alt_block_weights(hash, weights, &header))
+      return false;
+    tail.push_back(weights);
+    hash = header.prev_id;
+  }
+  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
+  {
+    history.short_term.insert(it->weight);
+    history.long_term.insert(it->long_term_weight);
+  }
+  history.tip = parent;
+  m_alt_weight_history.emplace(std::move(history));
+  return true;
+}
+//------------------------------------------------------------------
+bool Blockchain::weigh_alt_block(const block &b, const crypto::hash &id, uint64_t height, const pool_supplement &supplied,
+  block_verification_context &bvc, alt_block_weights &weights, uint64_t known_weight)
+{
+  weights.weight = known_weight;
+  if (height < m_blocks_hash_check.size() && m_blocks_hash_check[height].first == id && m_blocks_hash_check[height].second)
+    weights.weight = m_blocks_hash_check[height].second;
+  else if (!weights.weight)
+  {
+    weights.weight = get_transaction_weight(b.miner_tx);
+    bool missing = false;
+    for (size_t i = 0; i < b.tx_hashes.size(); ++i)
+    {
+      const crypto::hash &hash = b.tx_hashes[i];
+      uint64_t weight;
+      txpool_tx_meta_t meta;
+      blobdata blob;
+      if (m_db->get_txpool_tx_meta(hash, meta) && !meta.pruned && meta.weight && meta.matches(relay_category::legacy))
+        weight = meta.weight;
+      else if (m_db->get_tx_blob(hash, blob))
+      {
+        transaction tx;
+        if (!parse_and_validate_tx_from_blob(blob, tx))
+        {
+          MERROR("Failed to parse stored transaction " << hash << " for alternative block " << id);
+          bvc.m_verifivation_failed = true;
+          return false;
+        }
+        weight = get_transaction_weight(tx, blob.size());
+      }
+      else
+      {
+        // The next fluffy response must also include supplied transactions that we cannot recover locally.
+        bvc.m_missing_tx_indices.push_back(i);
+        const auto it = supplied.find(hash);
+        if (it == supplied.end() || it->second.first.pruned)
+        {
+          missing = true;
+          continue;
+        }
+        weight = get_transaction_weight(it->second.first, it->second.second.size());
+      }
+      if (weight > std::numeric_limits<uint64_t>::max() - weights.weight)
+      {
+        bvc.m_verifivation_failed = true;
+        return false;
+      }
+      weights.weight += weight;
+    }
+    if (missing)
+    {
+      bvc.m_missing_txs = bvc.m_verifivation_failed = true;
+      return false;
+    }
+    bvc.m_missing_tx_indices.clear();
+  }
+  if (!load_alt_weight_history(b.prev_id))
+  {
+    bvc.m_marked_as_orphaned = true;
+    return false;
+  }
+  auto &history = *m_alt_weight_history;
+  const uint8_t version = b.major_version;
+  const uint64_t long_median = history.long_term.median();
+  const uint64_t short_median = history.short_term.median();
+  const uint64_t reward_median = version < HF_VERSION_EFFECTIVE_SHORT_TERM_MEDIAN_IN_PENALTY
+    ? std::max<uint64_t>(get_min_block_weight(version), short_median)
+    : block_weight::next_median(version, short_median, long_median);
+  if (weights.weight > 2 * reward_median)
+  {
+    bvc.m_verifivation_failed = true;
+    return false;
+  }
+  weights.long_term_weight = block_weight::long_term_weight(version, weights.weight, long_median);
+  history.short_term.insert(weights.weight);
+  history.long_term.insert(weights.long_term_weight);
+  history.tip = id;
+  weights.next_limit = 2 * block_weight::next_median(m_hardfork->get_ideal_version(height + 1), history.short_term.median(), history.long_term.median());
+  return true;
+}
+//------------------------------------------------------------------
 bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_extended_info>& alt_chain, std::vector<uint64_t> &timestamps, block_verification_context& bvc) const
 {
     //build alternative subchain, front -> mainchain, back -> alternative head
     cryptonote::alt_block_data_t data;
     cryptonote::blobdata blob;
-    bool found = m_db->get_alt_block(prev_id, &data, &blob);
+    bool found = !m_db->block_exists(prev_id) && m_db->get_alt_block(prev_id, &data, &blob);
     timestamps.clear();
     while(found)
     {
@@ -1803,7 +2051,8 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_ex
       if (timestamps.size() < BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW)
         timestamps.push_back(bei.bl.timestamp);
       alt_chain.push_front(std::move(bei));
-      found = m_db->get_alt_block(bei.bl.prev_id, &data, &blob);
+      const crypto::hash &parent = alt_chain.front().bl.prev_id;
+      found = !m_db->block_exists(parent) && m_db->get_alt_block(parent, &data, &blob);
     }
 
     // if block to be added connects to known blocks that aren't part of the
@@ -1840,6 +2089,42 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_ex
     return true;
 }
 //------------------------------------------------------------------
+void Blockchain::restore_alt_block_weights()
+{
+  CRITICAL_REGION_LOCAL(m_tx_pool);
+  CRITICAL_REGION_LOCAL1(m_blockchain_lock);
+  std::vector<std::pair<uint64_t, crypto::hash>> missing;
+  m_db->for_all_alt_blocks([&](const crypto::hash &id, const alt_block_data_t &data, const blobdata_ref *) {
+    alt_block_weights weights;
+    if (!m_db->get_alt_block_weights(id, weights))
+      missing.emplace_back(data.height, id);
+    return true;
+  });
+  std::sort(missing.begin(), missing.end());
+  for (const auto &[height, id] : missing)
+  {
+    blobdata blob;
+    block b;
+    alt_block_weights weights{};
+    block_verification_context bvc{};
+    if (m_db->get_alt_block(id, nullptr, &blob) && parse_and_validate_block_from_blob(blob, b) &&
+        weigh_alt_block(b, id, height, {}, bvc, weights))
+    {
+      db_wtxn_guard txn(m_db);
+      try
+      {
+        m_db->set_alt_block_weights(id, weights);
+        txn.stop();
+      }
+      catch (...)
+      {
+        txn.abort();
+        throw;
+      }
+    }
+  }
+}
+//------------------------------------------------------------------
 // If a block is to be added and its parent block is not the current
 // main chain top block, then we need to see if we know about its parent block.
 // If its parent block is part of a known forked chain, then we need to see
@@ -1847,7 +2132,7 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_ex
 // if so.  If not, we need to hang on to the block in case it becomes part of
 // a long forked chain eventually.
 bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id,
-  block_verification_context& bvc, pool_supplement& extra_block_txs)
+  block_verification_context& bvc, pool_supplement& extra_block_txs, uint64_t known_weight)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
@@ -1880,12 +2165,10 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     return false;
   }
 
-  //block is not related with head of main chain
-  //first of all - look in alternative chains container
-  alt_block_data_t prev_data;
-  bool parent_in_alt = m_db->get_alt_block(b.prev_id, &prev_data, NULL);
-  bool parent_in_main = m_db->block_exists(b.prev_id);
-  if (parent_in_alt || parent_in_main)
+  alt_block_weights parent_weights;
+  uint64_t prev_height;
+  const bool parent_in_main = m_db->block_exists(b.prev_id, &prev_height);
+  if (parent_in_main || m_db->get_alt_block_weights(b.prev_id, parent_weights))
   {
     //we have new block in alternative chain
     std::list<block_extended_info> alt_chain;
@@ -1896,10 +2179,11 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     // FIXME: consider moving away from block_extended_info at some point
     block_extended_info bei = {};
     bei.bl = b;
-    const uint64_t prev_height = alt_chain.size() ? prev_data.height : m_db->get_block_height(b.prev_id);
+    if (!alt_chain.empty())
+      prev_height = alt_chain.back().height;
     bei.height = prev_height + 1;
     uint64_t block_reward = get_outs_money_amount(b.miner_tx);
-    const uint64_t prev_generated_coins = alt_chain.size() ? prev_data.already_generated_coins : m_db->get_block_already_generated_coins(prev_height);
+    const uint64_t prev_generated_coins = alt_chain.empty() ? m_db->get_block_already_generated_coins(prev_height) : alt_chain.back().already_generated_coins;
     bei.already_generated_coins = (block_reward < (MONEY_SUPPLY - prev_generated_coins)) ? prev_generated_coins + block_reward : MONEY_SUPPLY;
 
     // verify that the block's timestamp is within the acceptable range
@@ -1924,9 +2208,9 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     CHECK_AND_ASSERT_MES(current_diff, false, "!!!!!!! DIFFICULTY OVERHEAD !!!!!!!");
     crypto::hash proof_of_work;
     memset(proof_of_work.data, 0xff, sizeof(proof_of_work.data));
+    crypto::hash seedhash = null_hash;
     if (b.major_version >= RX_BLOCK_VERSION)
     {
-      crypto::hash seedhash = null_hash;
       uint64_t seedheight = rx_seedheight(bei.height);
       // seedblock is on the alt chain somewhere
       if (alt_chain.size() && alt_chain.front().height <= seedheight)
@@ -1943,11 +2227,15 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       {
         seedhash = get_block_id_by_height(seedheight);
       }
-      get_altblock_longhash(bei.bl, proof_of_work, seedhash);
-    } else
-    {
-      get_block_longhash(this, bei.bl, proof_of_work, bei.height, 0);
     }
+
+    auto &cached = m_pending_alt_pow[crypto::hash_value(id) % m_pending_alt_pow.size()];
+    if (id != null_hash && cached.id == id && cached.height == bei.height && cached.seed == seedhash)
+      proof_of_work = cached.hash;
+    else if (b.major_version >= RX_BLOCK_VERSION)
+      get_altblock_longhash(bei.bl, proof_of_work, seedhash);
+    else
+      get_block_longhash(this, bei.bl, proof_of_work, bei.height, 0);
     if(!check_hash(proof_of_work, current_diff))
     {
       MERROR_VER("Block with id: " << id << std::endl << " for alternative chain, does not have enough proof of work: " << proof_of_work << std::endl << " expected difficulty: " << current_diff);
@@ -1963,20 +2251,8 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       return false;
     }
 
-    // FIXME:
-    // this brings up an interesting point: consider allowing to get block
-    // difficulty both by height OR by hash, not just height.
     difficulty_type main_chain_cumulative_difficulty = m_db->get_block_cumulative_difficulty(m_db->height() - 1);
-    if (alt_chain.size())
-    {
-      bei.cumulative_difficulty = prev_data.cumulative_difficulty_high;
-      bei.cumulative_difficulty = (bei.cumulative_difficulty << 64) + prev_data.cumulative_difficulty_low;
-    }
-    else
-    {
-      // passed-in block's previous block's cumulative difficulty, found on the main chain
-      bei.cumulative_difficulty = m_db->get_block_cumulative_difficulty(m_db->get_block_height(b.prev_id));
-    }
+    bei.cumulative_difficulty = alt_chain.empty() ? m_db->get_block_cumulative_difficulty(prev_height) : alt_chain.back().cumulative_difficulty;
     bei.cumulative_difficulty += current_diff;
 
     // Now that we have the PoW verification out of the way, verify all pool supplement txs
@@ -2017,55 +2293,25 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
           .weight = get_transaction_weight(tx),
           .res = true}});
     }
-    extra_block_txs.clear();
-
-    bei.block_cumulative_weight = cryptonote::get_transaction_weight(b.miner_tx);
-    for (const crypto::hash &txid: b.tx_hashes)
+    alt_block_weights weights;
+    if (!weigh_alt_block(b, id, bei.height, extra_block_txs, bvc, weights, known_weight))
     {
-      cryptonote::blobdata blob;
-      if (m_tx_pool.have_tx(txid, relay_category::legacy))
-      {
-        cryptonote::txpool_tx_meta_t tx_meta;
-        if (this->get_txpool_tx_meta(txid, tx_meta))
-        {
-          bei.block_cumulative_weight += tx_meta.weight;
-        }
-        else
-        {
-          MERROR_VER("Transaction is in the txpool, but metadata not found");
-          bvc.m_verifivation_failed = true;
-          return false;
-        }
-      }
-      else if (m_db->get_pruned_tx_blob(txid, blob))
-      {
-        cryptonote::transaction tx;
-        if (!cryptonote::parse_and_validate_tx_base_from_blob(blob, tx))
-        {
-          MERROR_VER("Block with id: " << epee::string_tools::pod_to_hex(id) << " (as alternative) refers to unparsable transaction hash " << txid << ".");
-          bvc.m_verifivation_failed = true;
-          return false;
-        }
-        bei.block_cumulative_weight += cryptonote::get_pruned_transaction_weight(tx);
-      }
-      else
-      {
-        // we can't determine the block weight, set it to 0 and break out of the loop
-        bei.block_cumulative_weight = 0;
-        break;
-      }
+      if (bvc.m_missing_txs)
+        cached = {id, seedhash, bei.height, proof_of_work};
+      return bvc.m_marked_as_orphaned;
     }
+    extra_block_txs.clear();
+    bei.block_cumulative_weight = weights.weight;
 
-    // add block to alternate blocks storage,
-    // as well as the current "alt chain" container
-    CHECK_AND_ASSERT_MES(!m_db->get_alt_block(id, NULL, NULL), false, "insertion of new alternative block returned as it already exists");
     cryptonote::alt_block_data_t data;
     data.height = bei.height;
     data.cumulative_weight = bei.block_cumulative_weight;
     data.cumulative_difficulty_low = (bei.cumulative_difficulty & 0xffffffffffffffff).convert_to<uint64_t>();
     data.cumulative_difficulty_high = ((bei.cumulative_difficulty >> 64) & 0xffffffffffffffff).convert_to<uint64_t>();
     data.already_generated_coins = bei.already_generated_coins;
-    m_db->add_alt_block(id, data, cryptonote::block_to_blob(bei.bl));
+    if (!m_db->get_alt_block(id, nullptr, nullptr))
+      m_db->add_alt_block(id, data, cryptonote::block_to_blob(bei.bl));
+    m_db->set_alt_block_weights(id, weights);
     alt_chain.push_back(bei);
 
     // FIXME: is it even possible for a checkpoint to show up not on the main chain?
@@ -2104,7 +2350,6 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     //block orphaned
     bvc.m_marked_as_orphaned = true;
     MERROR_VER("Block recognized as orphaned and rejected, id = " << id << ", height " << block_height
-        << ", parent in alt " << parent_in_alt << ", parent in main " << parent_in_main
         << " (parent " << b.prev_id << ", current top " << get_tail_id() << ", chain height " << get_current_blockchain_height() << ")");
   }
 
@@ -2790,7 +3035,8 @@ bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where) const
     return true;
   }
 
-  if(m_db->get_alt_block(id, NULL, NULL))
+  alt_block_weights weights;
+  if(m_db->get_alt_block_weights(id, weights))
   {
     LOG_PRINT_L2("block " << id << " found in alternative chains");
     if (where) *where = HAVE_BLOCK_ALT_CHAIN;
@@ -4348,7 +4594,6 @@ bool Blockchain::check_blockchain_pruning()
   return m_db->check_pruning();
 }
 //------------------------------------------------------------------
-// returns min(Mb, 1.7*Ml) as per https://github.com/ArticMine/Monero-Documents/blob/master/MoneroScaling2021-02.pdf from HF_VERSION_LONG_TERM_BLOCK_WEIGHT
 uint64_t Blockchain::get_next_long_term_block_weight(uint64_t block_weight) const
 {
   PERF_TIMER(get_next_long_term_block_weight);
@@ -4360,24 +4605,8 @@ uint64_t Blockchain::get_next_long_term_block_weight(uint64_t block_weight) cons
   if (hf_version < HF_VERSION_LONG_TERM_BLOCK_WEIGHT)
     return block_weight;
 
-  uint64_t long_term_median = get_long_term_block_weight_median(db_height - nblocks, nblocks);
-  uint64_t long_term_effective_median_block_weight = std::max<uint64_t>(CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5, long_term_median);
-
-  uint64_t short_term_constraint;
-  if (hf_version >= HF_VERSION_2021_SCALING)
-  {
-    // long_term_block_weight = block_weight bounded to range [long-term-median/1.7, long-term-median*1.7]
-    block_weight = std::max<uint64_t>(block_weight, long_term_effective_median_block_weight * 10 / 17);
-    short_term_constraint = long_term_effective_median_block_weight + long_term_effective_median_block_weight * 7 / 10;
-  }
-  else
-  {
-    // long_term_block_weight = block_weight bounded to range [0, long-term-median*1.4]
-    short_term_constraint = long_term_effective_median_block_weight + long_term_effective_median_block_weight * 2 / 5;
-  }
-  uint64_t long_term_block_weight = std::min<uint64_t>(block_weight, short_term_constraint);
-
-  return long_term_block_weight;
+  const uint64_t long_term_median = get_long_term_block_weight_median(db_height - nblocks, nblocks);
+  return cryptonote::block_weight::long_term_weight(hf_version, block_weight, long_term_median);
 }
 //------------------------------------------------------------------
 bool Blockchain::update_next_cumulative_weight_limit(uint64_t *long_term_effective_median_block_weight)
@@ -4389,45 +4618,18 @@ bool Blockchain::update_next_cumulative_weight_limit(uint64_t *long_term_effecti
   // when we reach this, the last hf version is not yet written to the db
   const uint64_t db_height = m_db->height();
   const uint8_t hf_version = get_current_hard_fork_version();
-  uint64_t full_reward_zone = get_min_block_weight(hf_version);
-
-  if (hf_version < HF_VERSION_LONG_TERM_BLOCK_WEIGHT)
-  {
-    std::vector<uint64_t> weights;
-    get_last_n_blocks_weights(weights, CRYPTONOTE_REWARD_BLOCKS_WINDOW);
-    m_current_block_cumul_weight_median = epee::misc_utils::median(weights);
-  }
-  else
+  if (hf_version >= HF_VERSION_LONG_TERM_BLOCK_WEIGHT)
   {
     const uint64_t nblocks = std::min<uint64_t>(m_long_term_block_weights_window, db_height);
     const uint64_t long_term_median = get_long_term_block_weight_median(db_height - nblocks, nblocks);
-
     m_long_term_effective_median_block_weight = std::max<uint64_t>(CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5, long_term_median);
-
-    std::vector<uint64_t> weights;
-    get_last_n_blocks_weights(weights, CRYPTONOTE_REWARD_BLOCKS_WINDOW);
-
-    uint64_t short_term_median = epee::misc_utils::median(weights);
-    uint64_t effective_median_block_weight;
-    if (hf_version >= HF_VERSION_2021_SCALING)
-    {
-      // effective median = short_term_median bounded to range [long_term_median, 50*long_term_median], but it can't be smaller than the
-      // minimum penalty free zone (a.k.a. 'full reward zone')
-      effective_median_block_weight = std::min<uint64_t>(std::max<uint64_t>(m_long_term_effective_median_block_weight, short_term_median), CRYPTONOTE_SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR * m_long_term_effective_median_block_weight);
-    }
-    else
-    {
-      // effective median = short_term_median bounded to range [0, 50*long_term_median], but it can't be smaller than the
-      // minimum penalty free zone (a.k.a. 'full reward zone')
-      effective_median_block_weight = std::min<uint64_t>(std::max<uint64_t>(CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5, short_term_median), CRYPTONOTE_SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR * m_long_term_effective_median_block_weight);
-    }
-
-    m_current_block_cumul_weight_median = effective_median_block_weight;
   }
 
-  if (m_current_block_cumul_weight_median <= full_reward_zone)
-    m_current_block_cumul_weight_median = full_reward_zone;
+  std::vector<uint64_t> weights;
+  get_last_n_blocks_weights(weights, CRYPTONOTE_REWARD_BLOCKS_WINDOW);
+  m_current_block_cumul_weight_median = block_weight::next_median(hf_version, epee::misc_utils::median(weights), m_long_term_effective_median_block_weight);
 
+  m_current_block_cumul_weight_limit_tip = db_height ? m_db->get_block_hash_from_height(db_height - 1) : crypto::null_hash;
   m_current_block_cumul_weight_limit = m_current_block_cumul_weight_median * 2;
 
   if (long_term_effective_median_block_weight)
