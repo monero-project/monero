@@ -213,9 +213,7 @@ namespace nodetool
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -235,9 +233,7 @@ namespace nodetool
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -256,9 +252,7 @@ namespace nodetool
       net::socks::endpoint m_proxy_address;
       std::atomic<unsigned int> m_current_number_of_out_peers;
       std::atomic<unsigned int> m_current_number_of_in_peers;
-      boost::shared_mutex m_seed_nodes_lock;
       bool m_can_pingback;
-      bool m_seed_nodes_initialized;
 
     private:
       void set_config_defaults() noexcept
@@ -288,7 +282,6 @@ namespace nodetool
         m_offline(false),
         is_closing(false),
         m_network_id(),
-        m_enable_dns_seed_nodes(true),
         max_connections(1)
     {}
     virtual ~node_server();
@@ -332,13 +325,6 @@ namespace nodetool
     virtual void clear_used_stripe_peers();
 
   private:
-    const std::vector<std::string> m_seed_nodes_list =
-    { "seeds.moneroseeds.se"
-    , "seeds.moneroseeds.ae.org"
-    , "seeds.moneroseeds.ch"
-    , "seeds.moneroseeds.li"
-    };
-
     bool islimitup=false;
     bool islimitdown=false;
 
@@ -420,9 +406,8 @@ namespace nodetool
     bool is_addr_recently_failed(const epee::net_utils::network_address& addr);
     bool is_priority_node(const epee::net_utils::network_address& na);
     std::set<std::string> get_ip_seed_nodes() const;
-    std::set<std::string> get_dns_seed_nodes();
-    std::set<std::string> get_seed_nodes(epee::net_utils::zone);
-    bool connect_to_seed(epee::net_utils::zone);
+    std::set<std::string> get_seed_nodes(epee::net_utils::zone) const;
+    bool connect_to_seed(const network_zone& zone);
 
     template <class Container>
     bool connect_to_peerlist(const Container& peers);
@@ -505,7 +490,6 @@ namespace nodetool
 
     std::list<epee::net_utils::network_address>   m_priority_peers;
     std::vector<epee::net_utils::network_address> m_exclusive_peers;
-    std::atomic_flag m_fallback_seed_nodes_added;
     std::vector<nodetool::peerlist_entry> m_command_line_peers;
     uint64_t m_peer_livetime;
     //keep connections to initiate some interactions
@@ -542,7 +526,6 @@ namespace nodetool
 
     epee::net_utils::ssl_support_t m_ssl_support;
 
-    bool m_enable_dns_seed_nodes;
     bool m_enable_dns_blocklist;
 
     uint32_t max_connections;
