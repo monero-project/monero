@@ -1,0 +1,1 @@
+{"id":"0","jsonrpc":"2.0","result":{"fee":12345,"fees":[1,2,4,8,16,32,64],"quantization_mask":10000,"earliest_height":0}}

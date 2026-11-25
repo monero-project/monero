@@ -140,6 +140,7 @@ set_property(TARGET fcmp-pp-curve-trees_fuzz_tests
   PROPERTY
     FOLDER "tests")
 
+<<<<<<< HEAD
 monero_add_minimal_executable(wallet-refresh_fuzz_tests wallet-refresh.cpp fuzzer.cpp)
 target_link_libraries(wallet-refresh_fuzz_tests
   PRIVATE
@@ -166,6 +167,26 @@ target_link_libraries(p2p-peerlist_fuzz_tests
     ${EXTRA_LIBRARIES}
     $ENV{LIB_FUZZING_ENGINE})
 set_property(TARGET p2p-peerlist_fuzz_tests
+  PROPERTY
+    FOLDER "tests")
+
+monero_add_minimal_executable(node-rpc-proxy_fuzz_tests node-rpc-proxy.cpp fuzzer.cpp)
+target_link_libraries(node-rpc-proxy_fuzz_tests
+  PRIVATE
+    wallet
+    multisig
+    cryptonote_core
+    p2p
+    epee
+    device
+    ${Boost_THREAD_LIBRARY}
+    ${Boost_REGEX_LIBRARY}
+    ${Boost_PROGRAM_OPTIONS_LIBRARY}
+    ${Boost_SYSTEM_LIBRARY}
+    ${CMAKE_THREAD_LIBS_INIT}
+    ${EXTRA_LIBRARIES}
+    $ENV{LIB_FUZZING_ENGINE})
+set_property(TARGET node-rpc-proxy_fuzz_tests
   PROPERTY
     FOLDER "tests")
 endif()
