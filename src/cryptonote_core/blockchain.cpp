@@ -1510,9 +1510,9 @@ bool Blockchain::historical_long_term_median_at_least(uint64_t end_height, uint6
     const uint64_t length = std::min(chunk_size - start % chunk_size, end_height - start);
     if (length == chunk_size)
     {
-      auto& chunk = m_historical_weight_chunks[start];
+      auto& chunk = m_historical_weight_chunks[(start / chunk_size) % m_historical_weight_chunks.size()];
       const crypto::hash last_block = m_db->get_block_hash_from_height(start + chunk_size - 1);
-      if (chunk.sorted_weights.empty() || chunk.last_block != last_block)
+      if (chunk.sorted_weights.empty() || chunk.start_height != start || chunk.last_block != last_block)
       {
         auto weights = m_db->get_long_term_block_weights(start, length);
         CHECK_AND_ASSERT_THROW_MES(weights.size() == length, "Incomplete historical weight chunk");
@@ -1520,6 +1520,7 @@ bool Blockchain::historical_long_term_median_at_least(uint64_t end_height, uint6
         if (weights.front() == weights.back())
           weights = std::vector<uint64_t>{weights.front()};
         chunk.sorted_weights = std::move(weights);
+        chunk.start_height = start;
         chunk.last_block = last_block;
       }
       count_weights(chunk.sorted_weights, length);
@@ -1912,26 +1913,16 @@ bool Blockchain::load_alt_weight_history(const crypto::hash &parent)
   if (m_alt_weight_history && m_alt_weight_history->tip == parent)
     return true;
 
-  alt_weight_history history(m_long_term_block_weights_window);
   const size_t window = std::max<size_t>(CRYPTONOTE_REWARD_BLOCKS_WINDOW, m_long_term_block_weights_window);
   std::vector<alt_block_weights> tail;
   crypto::hash hash = parent;
+  uint64_t main_count = 0;
   while (tail.size() < window)
   {
     uint64_t height;
     if (m_db->block_exists(hash, &height))
     {
-      const auto load = [&](size_t size, bool long_term, auto &median) {
-        if (tail.size() >= size)
-          return;
-        const size_t count = std::min<uint64_t>(height + 1, size - tail.size());
-        const uint64_t start = height + 1 - count;
-        const auto weights = long_term ? m_db->get_long_term_block_weights(start, count) : m_db->get_block_weights(start, count);
-        for (uint64_t weight : weights)
-          median.insert(weight);
-      };
-      load(CRYPTONOTE_REWARD_BLOCKS_WINDOW, false, history.short_term);
-      load(m_long_term_block_weights_window, true, history.long_term);
+      main_count = height + 1;
       break;
     }
     alt_block_weights weights;
@@ -1940,6 +1931,41 @@ bool Blockchain::load_alt_weight_history(const crypto::hash &parent)
       return false;
     tail.push_back(weights);
     hash = header.prev_id;
+  }
+
+  const auto main_weights_needed = [&](size_t size) -> size_t {
+    return tail.size() >= size ? 0 : std::min<uint64_t>(main_count, size - tail.size());
+  };
+  const size_t long_count = main_weights_needed(m_long_term_block_weights_window);
+  const uint64_t depth = m_db->height() - main_count;
+  const auto &tip_median = m_long_term_block_weights_cache_rolling_median;
+  const bool rewind = main_count >= m_long_term_block_weights_window && depth < long_count &&
+    static_cast<uint64_t>(tip_median.size()) == m_long_term_block_weights_window &&
+    m_long_term_block_weights_cache_tip_hash == m_db->top_block_hash();
+  using rolling_median = epee::misc_utils::rolling_median_t<uint64_t>;
+  alt_weight_history history{rewind ? rolling_median(tip_median) : rolling_median(m_long_term_block_weights_window)};
+
+  // A shallow fork shares most of the tip's window. Refill the older end of a copy.
+  const size_t count = rewind ? depth : long_count;
+  if (count)
+  {
+    const uint64_t start = main_count - (rewind ? m_long_term_block_weights_window : count);
+    const auto weights = m_db->get_long_term_block_weights(start, count);
+    CHECK_AND_ASSERT_MES(weights.size() == count, false, "Incomplete long-term weights for fork");
+    if (rewind)
+      for (auto it = weights.rbegin(); it != weights.rend(); ++it)
+        history.long_term.replace_newest_with_oldest(*it);
+    else
+      for (uint64_t weight : weights)
+        history.long_term.insert(weight);
+  }
+  const size_t short_count = main_weights_needed(CRYPTONOTE_REWARD_BLOCKS_WINDOW);
+  if (short_count)
+  {
+    const auto weights = m_db->get_block_weights(main_count - short_count, short_count);
+    CHECK_AND_ASSERT_MES(weights.size() == short_count, false, "Incomplete short-term weights for fork");
+    for (uint64_t weight : weights)
+      history.short_term.insert(weight);
   }
   for (auto it = tail.rbegin(); it != tail.rend(); ++it)
   {
