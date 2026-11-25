@@ -48,6 +48,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "span.h"
 #include "syncobj.h"
@@ -1195,7 +1196,7 @@ namespace cryptonote
 
     struct alt_weight_history
     {
-      explicit alt_weight_history(size_t window): long_term(window) {}
+      explicit alt_weight_history(epee::misc_utils::rolling_median_t<uint64_t> median): long_term(std::move(median)) {}
       crypto::hash tip{};
       epee::misc_utils::rolling_median_t<uint64_t> short_term{CRYPTONOTE_REWARD_BLOCKS_WINDOW};
       epee::misc_utils::rolling_median_t<uint64_t> long_term;
@@ -1243,10 +1244,11 @@ namespace cryptonote
     mutable epee::misc_utils::rolling_median_t<uint64_t> m_long_term_block_weights_cache_rolling_median;
     struct historical_weight_chunk
     {
+      uint64_t start_height;
       crypto::hash last_block;
       std::vector<uint64_t> sorted_weights;
     };
-    mutable std::unordered_map<uint64_t, historical_weight_chunk> m_historical_weight_chunks;
+    mutable std::array<historical_weight_chunk, 128> m_historical_weight_chunks{};
 
     epee::critical_section m_difficulty_lock;
     crypto::hash m_difficulty_for_next_block_top_hash;
