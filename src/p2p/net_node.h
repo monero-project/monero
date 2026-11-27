@@ -40,6 +40,7 @@
 #include <boost/uuid/uuid.hpp>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -175,6 +176,20 @@ namespace nodetool
     // Callbacks own the slots and can outlive the node during shutdown.
     std::array<std::weak_ptr<slot>, 64> m_slots;
     bool m_stopped = false;
+  };
+
+  template<typename Subnet>
+  class subnet_bans
+  {
+    std::map<Subnet, time_t> m_entries;
+    std::set<uint8_t> m_masks;
+    time_t m_next_expiry = std::numeric_limits<time_t>::max();
+
+  public:
+    const std::map<Subnet, time_t>& entries() const noexcept { return m_entries; }
+    bool add(const Subnet &subnet, time_t expiry, bool add_only);
+    template<typename Address>
+    bool is_address_allowed(const Address &address, time_t now, time_t *seconds);
   };
 
   template<class t_payload_net_handler>
@@ -358,8 +373,8 @@ namespace nodetool
     virtual bool clear_bans();
     virtual bool is_host_blocked(const epee::net_utils::network_address &address, time_t *seconds) { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return !is_remote_host_allowed(address, seconds); }
     virtual std::map<std::string, time_t> get_blocked_hosts() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_hosts; }
-    virtual std::map<epee::net_utils::ipv4_network_subnet, time_t> get_blocked_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_subnets; }
-    virtual std::map<epee::net_utils::ipv6_network_subnet, time_t> get_blocked_ipv6_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_ipv6_subnets; }
+    virtual std::map<epee::net_utils::ipv4_network_subnet, time_t> get_blocked_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_subnets.entries(); }
+    virtual std::map<epee::net_utils::ipv6_network_subnet, time_t> get_blocked_ipv6_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_ipv6_subnets.entries(); }
 
     virtual void add_used_stripe_peer(const typename t_payload_net_handler::connection_context &context);
     virtual void remove_used_stripe_peer(const typename t_payload_net_handler::connection_context &context);
@@ -367,9 +382,9 @@ namespace nodetool
 
   private:
     template<typename Subnet>
-    bool block_subnet_impl(std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet, time_t seconds, bool add_only);
+    bool block_subnet_impl(subnet_bans<Subnet> &blocked_subnets, const Subnet &subnet, time_t seconds, bool add_only);
     template<typename Subnet>
-    bool unblock_subnet_impl(std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet);
+    bool unblock_subnet_impl(subnet_bans<Subnet> &blocked_subnets, const Subnet &subnet);
 
     bool islimitup=false;
     bool islimitdown=false;
@@ -546,8 +561,8 @@ namespace nodetool
 
     epee::critical_section m_blocked_hosts_lock; // for both hosts and subnets
     std::map<std::string, time_t> m_blocked_hosts;
-    std::map<epee::net_utils::ipv4_network_subnet, time_t> m_blocked_subnets;
-    std::map<epee::net_utils::ipv6_network_subnet, time_t> m_blocked_ipv6_subnets;
+    subnet_bans<epee::net_utils::ipv4_network_subnet> m_blocked_subnets;
+    subnet_bans<epee::net_utils::ipv6_network_subnet> m_blocked_ipv6_subnets;
 
     epee::critical_section m_host_fails_score_lock;
     std::map<std::string, uint64_t> m_host_fails_score;
