@@ -50,6 +50,7 @@ set(crypto_sources
   skein.c
   slow-hash.c
   rx-slow-hash.c
+  rx-slow-hash-guard.cpp
   CryptonightR_JIT.c
   tree-hash.c
   x25519.cpp)
