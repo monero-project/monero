@@ -127,19 +127,23 @@ namespace nodetool
     }
   }
 
-  using ipv6_peer_group = std::array<unsigned char, 4>;
-
-  inline boost::optional<ipv6_peer_group> get_ipv6_peer_group(const epee::net_utils::network_address& address)
+  inline boost::optional<peer_group> get_peer_group(const epee::net_utils::network_address& address)
   {
-    if (address.get_type_id() != epee::net_utils::ipv6_network_address::get_type_id())
+    using namespace epee::net_utils;
+    const auto ipv4_group = [](const ipv4_network_address& ip) -> peer_group {
+      return ip.ip() & ntohl(0xffffff00);
+    };
+    if (address.get_type_id() == ipv4_network_address::get_type_id())
+      return ipv4_group(address.as<const ipv4_network_address>());
+    if (address.get_type_id() != ipv6_network_address::get_type_id())
       return boost::none;
 
-    const boost::asio::ip::address_v6 ip = address.as<const epee::net_utils::ipv6_network_address>().ip();
-    if (ip.is_v4_mapped())
-      return boost::none;
+    const auto& ipv6 = address.as<const ipv6_network_address>();
+    if (const auto mapped = get_ipv4_mapped_address(ipv6))
+      return ipv4_group(*mapped);
 
-    const boost::asio::ip::address_v6::bytes_type bytes = ip.to_bytes();
-    return ipv6_peer_group{{bytes[0], bytes[1], bytes[2], bytes[3]}};
+    const auto bytes = ipv6.ip().to_bytes();
+    return peer_group{std::array<unsigned char, 4>{{bytes[0], bytes[1], bytes[2], bytes[3]}}};
   }
   //-----------------------------------------------------------------------------------
 
@@ -182,6 +186,8 @@ namespace nodetool
     if (m_stopped)
       return nullptr;
 
+    const auto group = get_peer_group(host);
+    std::size_t group_count = 0;
     auto available = m_slots.end();
     for (auto it = m_slots.begin(); it != m_slots.end(); ++it)
     {
@@ -190,11 +196,13 @@ namespace nodetool
         available = it;
       else if (is_same_p2p_connection_limit_host(pending->m_host, host))
         return nullptr;
+      else if (group && group == pending->m_group)
+        ++group_count;
     }
-    if (available == m_slots.end())
+    if (available == m_slots.end() || group_count >= max_per_group)
       return nullptr;
 
-    auto pending = std::make_shared<slot>(host);
+    auto pending = std::make_shared<slot>(host, group);
     *available = pending;
     return pending;
   }
@@ -1940,33 +1948,14 @@ namespace nodetool
 
       // Build a list of all distinct IPv4 /24 and IPv6 /32 groups we are connected to right now; to catch
       // any connection changes, re-build the list for every outer try loop pass
-      std::set<uint32_t> connected_subnets;
-      std::set<ipv6_peer_group> connected_ipv6_groups;
-      const uint32_t subnet_mask = ntohl(0xffffff00);
+      std::set<peer_group> connected_groups;
       const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
       if (is_public_zone)
       {
         zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
         {
-          if (cntxt.m_remote_address.get_type_id() == epee::net_utils::ipv4_network_address::get_type_id())
-          {
-            const epee::net_utils::network_address na = cntxt.m_remote_address;
-            const uint32_t actual_ip = na.as<const epee::net_utils::ipv4_network_address>().ip();
-            connected_subnets.insert(actual_ip & subnet_mask);
-          }
-          else if (cntxt.m_remote_address.get_type_id() == epee::net_utils::ipv6_network_address::get_type_id())
-          {
-            const epee::net_utils::network_address na = cntxt.m_remote_address;
-            const boost::optional<epee::net_utils::ipv4_network_address> mapped = epee::net_utils::get_ipv4_mapped_address(na);
-            if (mapped)
-              connected_subnets.insert(mapped->ip() & subnet_mask);
-            else
-            {
-              const boost::optional<ipv6_peer_group> group = get_ipv6_peer_group(na);
-              if (group)
-                connected_ipv6_groups.insert(*group);
-            }
-          }
+          if (const auto group = get_peer_group(cntxt.m_remote_address))
+            connected_groups.insert(*group);
           return true;
         });
       }
@@ -1996,41 +1985,12 @@ namespace nodetool
 
           // Step 2: Deduplicate by only taking 1 candidate from each /24 subnet that occurs, the FIRST
           // candidate seen from each subnet within the now random order. Native IPv6 peers use /32 groups.
-          std::set<uint32_t> subnets = connected_subnets;
-          std::set<ipv6_peer_group> ipv6_groups = connected_ipv6_groups;
+          auto groups = connected_groups;
           for (size_t index : shuffled_indexes)
           {
             const peerlist_entry &peer = peers.at(index);
-            bool take = true;
-            if (peer.adr.get_type_id() == epee::net_utils::ipv4_network_address::get_type_id())
-            {
-              const epee::net_utils::network_address na = peer.adr;
-              const uint32_t actual_ip = na.as<const epee::net_utils::ipv4_network_address>().ip();
-              const uint32_t subnet = actual_ip & subnet_mask;
-              take = subnets.find(subnet) == subnets.end();
-              if (take)
-                // This subnet is now "occupied", don't take any more candidates from this one
-                subnets.insert(subnet);
-            }
-            else if (peer.adr.get_type_id() == epee::net_utils::ipv6_network_address::get_type_id())
-            {
-              const epee::net_utils::network_address na = peer.adr;
-              const boost::optional<epee::net_utils::ipv4_network_address> mapped = epee::net_utils::get_ipv4_mapped_address(na);
-              if (mapped)
-              {
-                uint32_t subnet = mapped->ip() & subnet_mask;
-                take = subnets.find(subnet) == subnets.end();
-                if (take)
-                  subnets.insert(subnet);
-              }
-              else
-              {
-                const boost::optional<ipv6_peer_group> group = get_ipv6_peer_group(na);
-                if (group)
-                  take = ipv6_groups.insert(*group).second;
-              }
-            }
-            if (take)
+            const auto group = get_peer_group(peer.adr);
+            if (!group || groups.insert(*group).second)
               subnet_peers.push_back(peer);
           }
 
