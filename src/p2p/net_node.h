@@ -34,10 +34,11 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/thread.hpp>
-#include <boost/optional/optional_fwd.hpp>
+#include <boost/optional/optional.hpp>
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/variables_map.hpp>
 #include <boost/uuid/uuid.hpp>
+#include <boost/variant/variant.hpp>
 #include <chrono>
 #include <functional>
 #include <list>
@@ -130,6 +131,9 @@ namespace nodetool
     std::set<epee::net_utils::network_address> sent_addresses;
   };
 
+  // IPv4 /24 or native IPv6 /32 used to group pending pingbacks.
+  using peer_group = boost::variant<uint32_t, std::array<unsigned char, 4>>;
+
   class pending_pingbacks
   {
   public:
@@ -137,10 +141,12 @@ namespace nodetool
     {
       friend class pending_pingbacks;
       const epee::net_utils::network_address m_host;
+      const boost::optional<peer_group> m_group;
       std::atomic<bool> m_active{true};
 
     public:
-      explicit slot(const epee::net_utils::network_address& host) : m_host(host) {}
+      slot(const epee::net_utils::network_address& host, const boost::optional<peer_group>& group)
+        : m_host(host), m_group(group) {}
       void release() noexcept { m_active = false; }
     };
 
@@ -148,9 +154,10 @@ namespace nodetool
     void stop();
 
   private:
+    static constexpr std::size_t max_per_group = 4;
     epee::critical_section m_lock;
     // Callbacks own the slots and can outlive the node during shutdown.
-    std::array<std::weak_ptr<slot>, 32> m_slots;
+    std::array<std::weak_ptr<slot>, 64> m_slots;
     bool m_stopped = false;
   };
 

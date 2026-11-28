@@ -81,6 +81,26 @@ static inline boost::asio::ip::address_v4 make_address_v4_from_v6(const boost::a
 
 namespace nodetool
 {
+  inline boost::optional<peer_group> get_peer_group(const epee::net_utils::network_address& address)
+  {
+    using namespace epee::net_utils;
+    const auto ipv4_group = [](uint32_t ip) -> peer_group {
+      return ip & ntohl(0xffffff00);
+    };
+    if (address.get_type_id() == ipv4_network_address::get_type_id())
+      return ipv4_group(address.as<const ipv4_network_address>().ip());
+    if (address.get_type_id() != ipv6_network_address::get_type_id())
+      return boost::none;
+
+    const auto ip = address.as<const ipv6_network_address>().ip();
+    if (ip.is_v4_mapped())
+      return ipv4_group(htonl(make_address_v4_from_v6(ip).to_uint()));
+
+    const auto bytes = ip.to_bytes();
+    return peer_group{std::array<unsigned char, 4>{{bytes[0], bytes[1], bytes[2], bytes[3]}}};
+  }
+  //-----------------------------------------------------------------------------------
+
   inline bool is_same_p2p_connection_limit_host(const epee::net_utils::network_address& left, const epee::net_utils::network_address& right)
   {
     if (left.get_type_id() == epee::net_utils::ipv6_network_address::get_type_id() &&
@@ -103,6 +123,8 @@ namespace nodetool
     if (m_stopped)
       return nullptr;
 
+    const auto group = get_peer_group(host);
+    std::size_t group_count = 0;
     auto available = m_slots.end();
     for (auto it = m_slots.begin(); it != m_slots.end(); ++it)
     {
@@ -111,11 +133,13 @@ namespace nodetool
         available = it;
       else if (is_same_p2p_connection_limit_host(pending->m_host, host))
         return nullptr;
+      else if (group && group == pending->m_group)
+        ++group_count;
     }
-    if (available == m_slots.end())
+    if (available == m_slots.end() || group_count >= max_per_group)
       return nullptr;
 
-    auto pending = std::make_shared<slot>(host);
+    auto pending = std::make_shared<slot>(host, group);
     *available = pending;
     return pending;
   }
