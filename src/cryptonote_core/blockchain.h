@@ -1158,8 +1158,8 @@ namespace cryptonote
      *
      * Computes the median timestamp of the previous 60 blocks, projects it
      * onto the current block to get an 'adjusted median time' which approximates
-     * what the current block's timestamp should be. Also projects the previous
-     * block's timestamp to estimate the current block's timestamp.
+     * what the current block's timestamp should be. Also projects the largest
+     * timestamp of those 60 blocks to estimate the current block's timestamp.
      * 
      * Returns the minimum of the two projections, or the current local time on
      * the machine if less than 60 blocks are available.
