@@ -34,13 +34,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/thread.hpp>
-#include <boost/optional/optional_fwd.hpp>
+#include <boost/optional/optional.hpp>
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/variables_map.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <chrono>
 #include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cryptonote_config.h"
@@ -126,6 +131,8 @@ namespace nodetool
   template<class base_type>
   struct p2p_connection_context_t: base_type //t_payload_net_handler::connection_context //public net_utils::connection_context_base
   {
+    static constexpr bool is_ping_command(int command) noexcept { return command == COMMAND_PING::ID; }
+
     explicit p2p_connection_context_t(bool is_ping = false)
       : peer_id(0),
         support_flags(0),
@@ -138,6 +145,36 @@ namespace nodetool
     bool m_in_timedsync;
     bool is_ping;
     std::set<epee::net_utils::network_address> sent_addresses;
+  };
+
+  // IPv4 /24 or native IPv6 /32 used for peer diversity.
+  using peer_group = std::variant<uint32_t, std::array<unsigned char, 4>>;
+
+  class pending_pingbacks
+  {
+  public:
+    class slot
+    {
+      friend class pending_pingbacks;
+      const epee::net_utils::network_address m_host;
+      const boost::optional<peer_group> m_group;
+      std::atomic<bool> m_active{true};
+
+    public:
+      slot(const epee::net_utils::network_address& host, const boost::optional<peer_group>& group)
+        : m_host(host), m_group(group) {}
+      void release() noexcept { m_active = false; }
+    };
+
+    std::shared_ptr<slot> reserve(const epee::net_utils::network_address& host);
+    void stop();
+
+  private:
+    static constexpr std::size_t max_per_group = 4;
+    epee::critical_section m_lock;
+    // Callbacks own the slots and can outlive the node during shutdown.
+    std::array<std::weak_ptr<slot>, 64> m_slots;
+    bool m_stopped = false;
   };
 
   template<class t_payload_net_handler>
@@ -502,6 +539,7 @@ namespace nodetool
     added. `std::map::operator[]` WILL insert! */
     std::map<epee::net_utils::zone, network_zone> m_network_zones;
 
+    pending_pingbacks m_pending_pingbacks;
 
     std::map<std::string, time_t> m_conn_fails_cache;
     epee::critical_section m_conn_fails_cache_lock;
