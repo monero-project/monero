@@ -156,7 +156,8 @@ namespace cryptonote
     bool should_drop_connection(cryptonote_connection_context& context, uint32_t next_stripe);
     void send_initial_chain_request(cryptonote_connection_context& context);
     void send_chain_request(cryptonote_connection_context& context, NOTIFY_REQUEST_CHAIN::request& request);
-    bool request_missing_objects(cryptonote_connection_context& context, bool force_next_span);
+    enum class peer_rotation { none, outgoing, flush_spans };
+    bool request_missing_objects(cryptonote_connection_context& context, bool force_next_span, peer_rotation rotation = peer_rotation::none);
     bool on_connection_synchronized();
     bool can_serve_block(cryptonote_connection_context& context, uint64_t height) const;
     struct span_request
