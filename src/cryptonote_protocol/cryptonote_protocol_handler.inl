@@ -1330,6 +1330,7 @@ namespace cryptonote
   int t_cryptonote_protocol_handler<t_core>::try_add_next_blocks(cryptonote_connection_context& context)
   {
     bool force_next_span = false;
+    peer_rotation rotation = peer_rotation::none;
 
     {
       // We try to lock the sync lock. If we can, it means no other thread is
@@ -1377,15 +1378,7 @@ namespace cryptonote
           {
             if (unrequested_parent)
             {
-              if (should_drop_connection(context, get_next_needed_pruning_stripe().first))
-              {
-                MDEBUG(context << "Got block with unknown parent which was not requested, but peer does not have that block - dropping connection");
-                if (!context.m_is_income)
-                  m_p2p->add_used_stripe_peer(context);
-                drop_connection(context, false, true);
-                return 1;
-              }
-              MDEBUG(context << "Got block with unknown parent which was not requested, but peer does not have that block - back to download");
+              rotation = peer_rotation::flush_spans;
               goto skip;
             }
             MDEBUG(context << " no next span found, going back to download");
@@ -1653,22 +1646,13 @@ namespace cryptonote
       MLOG_PEER_STATE("stopping adding blocks");
 
       if (should_download_next_span(context, false))
-      {
         force_next_span = true;
-      }
-      else if (should_drop_connection(context, get_next_needed_pruning_stripe().first))
-      {
-        if (!context.m_is_income)
-        {
-          m_p2p->add_used_stripe_peer(context);
-          drop_connection(context, false, false);
-        }
-        return 1;
-      }
+      else
+        rotation = peer_rotation::outgoing;
     }
 
 skip:
-    if (!request_missing_objects(context, force_next_span))
+    if (!request_missing_objects(context, force_next_span, rotation))
     {
       LOG_ERROR_CCONTEXT("Failed to request missing objects, dropping connection");
       drop_connection(context, false, false);
@@ -2105,7 +2089,7 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
-  bool t_cryptonote_protocol_handler<t_core>::request_missing_objects(cryptonote_connection_context& context, bool force_next_span)
+  bool t_cryptonote_protocol_handler<t_core>::request_missing_objects(cryptonote_connection_context& context, bool force_next_span, peer_rotation rotation)
   {
     // flush stale spans
     std::set<boost::uuids::uuid> live_connections;
@@ -2141,7 +2125,8 @@ skip:
         r.block_ids.push_front(context.m_last_known_hash);
       }
 
-      r.prune = m_sync_pruned_blocks;
+      // Recovery needs the hashes even when the peer has pruned the common block.
+      r.prune = refresh || m_sync_pruned_blocks;
       context.m_refresh_for_next_span = refresh;
       send_chain_request(context, r);
       return true;
@@ -2232,7 +2217,7 @@ skip:
           return m_core.have_block_unlocked(hash, &where) && where != HAVE_BLOCK_INVALID;
         };
         uint64_t missing_height = bc_height;
-        const uint64_t gap_end = !queue_proceed_init && next_needed_height == bc_height ? m_block_queue.get_front_height_if_any_filled() : 0;
+        const uint64_t gap_end = next_needed_height == bc_height ? m_block_queue.get_front_height_if_any_filled() : 0;
         const uint64_t page_start = context.m_expected_heights_start;
         const uint64_t start = std::max(bc_height, page_start);
         const auto &page = context.m_expected_heights;
@@ -2252,8 +2237,10 @@ skip:
         }
         const bool can_serve_missing_tip = next_needed_height == bc_height && can_serve_block(context, missing_height);
         const bool wait_for_fork_stripe = missing_height != bc_height && !can_serve_missing_tip;
-        // Refresh from our tip if the peer skipped a reservation that is now gone.
-        if (can_serve_missing_tip)
+        // A continuation anchored in the queue can omit the fork's missing stripe.
+        const bool page_after_gap = gap_end > bc_height && page_start >= gap_end && !page.empty() &&
+            context.m_expect_height != bc_height && m_block_queue.have_height(page.front()) == page_start;
+        if (can_serve_missing_tip || page_after_gap)
         {
           const uint64_t last = context.m_last_response_height;
           bool refresh = false;
@@ -2271,10 +2258,21 @@ skip:
           }
           if (refresh)
           {
-            MDEBUG(context << "Refreshing chain to recover skipped blocks at height " << missing_height);
+            MDEBUG(context << "Refreshing chain to recover skipped blocks from height " << missing_height);
             check_span_lock.unlock();
             return request_chain(true);
           }
+        }
+        const uint32_t stripe = missing_height == bc_height ? next_needed_pruning_stripe.first :
+            tools::get_pruning_stripe(missing_height, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES);
+        if (rotation != peer_rotation::none && should_drop_connection(context, stripe))
+        {
+          check_span_lock.unlock();
+          if (!context.m_is_income)
+            m_p2p->add_used_stripe_peer(context);
+          if (rotation == peer_rotation::flush_spans || !context.m_is_income)
+            drop_connection(context, false, rotation == peer_rotation::flush_spans);
+          return true;
         }
         if (!queue_proceed_init)
           limit = block_queue::download_limit{bc_height, false};
