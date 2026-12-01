@@ -1575,9 +1575,7 @@ namespace cryptonote
     return ret;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::is_transaction_ready_to_go(txpool_tx_meta_t& txd,
-    const crypto::hash &txid,
-    const uint8_t hf_version) const
+  bool tx_memory_pool::is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid) const
   {
     // NOTE: needs blockchain lock to be held
 
@@ -1595,8 +1593,10 @@ namespace cryptonote
       return tx;
     };
 
+    // This function is always expected to validate the tx against the current tip
     const std::uint64_t top_block_height{m_blockchain.get_current_blockchain_height() - 1};
     const crypto::hash top_block_hash{m_blockchain.get_block_id_by_height(top_block_height)};
+    const uint8_t hf_version{m_blockchain.get_current_hard_fork_version()};
 
     if (txd.last_failed_id == top_block_hash)
       return false; // we are already sure that this tx isn't passing for this exact chain
@@ -1614,10 +1614,6 @@ namespace cryptonote
     const bool unverified = txd.nic_verified_hf_version != hf_version;
     if (unverified)
     {
-      const bool should_skip = m_blockchain.get_current_hard_fork_version() != hf_version;
-      if (should_skip)
-        return false;
-
       if (!ver_non_input_consensus(lazy_tx(), tvc, hf_version))
       {
         txd.nic_failed_hf_version = hf_version;
@@ -1740,9 +1736,9 @@ namespace cryptonote
   }
   //---------------------------------------------------------------------------------
   //TODO: investigate whether boolean return is appropriate
-  bool tx_memory_pool::get_block_template_backlog(const size_t median_weight,
+  bool tx_memory_pool::get_block_template_backlog(const crypto::hash &expected_tip,
+    const size_t median_weight,
     const uint64_t already_generated_coins,
-    const uint8_t version/*AKA hf_version*/,
     const float overpick,
     const bool include_sensitive,
     std::vector<tx_block_template_backlog_entry> &selected_backlog)
@@ -1754,6 +1750,18 @@ namespace cryptonote
 
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
+
+    if (expected_tip != m_blockchain.get_tail_id())
+    {
+      // Much of the validation done on txs in is_transaction_ready_to_go is done as of the latest
+      // chain state (e.g. ring members exist in the chain, outputs are unlocked). We don't know if we're returning
+      // valid txs for the provided chain without much deeper changes to validation. So we return an empty block
+      // template backlog if the caller is requesting a backlog for a block that is not built on top of the expected
+      // main chain tip.
+      MDEBUG("Returning empty block template backlog for a block not next in the main chain");
+      return true;
+    }
+    const uint8_t version = m_blockchain.get_current_hard_fork_version();
 
     uint64_t best_coinbase = 0;
     uint64_t total_weight = 0;
@@ -1866,15 +1874,14 @@ namespace cryptonote
       bool ready = false;
       try
       {
-        ready = is_transaction_ready_to_go(meta, txid, version);
+        ready = is_transaction_ready_to_go(meta, txid);
       }
       catch (const std::exception &e)
       {
         MERROR("Failed to check transaction readiness: " << e.what());
         // continue, not fatal
       }
-      const uint8_t blockchain_hf_version = m_blockchain.get_current_hard_fork_version();
-      if (version == blockchain_hf_version && memcmp(&original_meta, &meta, sizeof(meta)))
+      if (memcmp(&original_meta, &meta, sizeof(meta)))
       {
         try
         {

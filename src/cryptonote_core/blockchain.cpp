@@ -1645,8 +1645,8 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
   CHECK_AND_ASSERT_MES(diffic, false, "difficulty overhead.");
 
   std::vector<tx_block_template_backlog_entry> selected_backlog;
-  if (!m_tx_pool.get_block_template_backlog(median_weight, already_generated_coins,
-    b.major_version, /*overpick=*/0, include_sensitive, selected_backlog))
+  if (!m_tx_pool.get_block_template_backlog(b.prev_id, median_weight, already_generated_coins,
+    /*overpick=*/0, include_sensitive, selected_backlog))
   {
     return false;
   }
@@ -1758,7 +1758,7 @@ bool Blockchain::get_miner_data(uint8_t& major_version, uint64_t& height, crypto
   median_weight = m_current_block_cumul_weight_median;
   already_generated_coins = m_db->get_block_already_generated_coins(height - 1);
 
-  return m_tx_pool.get_block_template_backlog(median_weight, already_generated_coins, major_version,
+  return m_tx_pool.get_block_template_backlog(prev_id, median_weight, already_generated_coins,
     DEFAULT_RPC_TX_BACKLOG_OVERPICK, /*include_sensitive=*/false, tx_backlog);
 }
 //------------------------------------------------------------------
@@ -5574,7 +5574,7 @@ void Blockchain::send_miner_notifications(uint64_t height, const crypto::hash &s
   const float overpick = DEFAULT_RPC_TX_BACKLOG_OVERPICK;
 
   std::vector<tx_block_template_backlog_entry> tx_backlog;
-  if (!m_tx_pool.get_block_template_backlog(median_weight, already_generated_coins, major_version,
+  if (!m_tx_pool.get_block_template_backlog(prev_id, median_weight, already_generated_coins,
     overpick, /*include_sensitive=*/false, tx_backlog))
   {
     MERROR("Could not retrieve mempool's block template backlog for block " << height
