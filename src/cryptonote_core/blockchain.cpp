@@ -4829,6 +4829,7 @@ uint64_t Blockchain::prevalidate_block_hashes(uint64_t height, const std::vector
 
 bool Blockchain::has_block_weights(uint64_t height, uint64_t nblocks) const
 {
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
   CHECK_AND_ASSERT_MES(nblocks > 0, false, "nblocks is 0");
   uint64_t last_block_height = height + nblocks - 1;
   if (last_block_height >= m_blocks_hash_check.size())
