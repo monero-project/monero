@@ -57,6 +57,13 @@ public:
             std::vector<uint64_t>(tx.vout.size()), 1, 1, 1, false, false, false, {});
     }
 
+    static bool fetches_full_transaction(tools::wallet2 &wallet, const crypto::hash &txid)
+    {
+        const auto entries = wallet.get_tx_entries({txid});
+        return entries.tx_entries.size() == 1 && !entries.tx_entries.front().tx.pruned &&
+            entries.tx_entries.front().tx_hash == txid;
+    }
+
     static void detach_incoming(tools::wallet2 &wallet)
     {
         wallet.detach_blockchain(1);
@@ -430,6 +437,50 @@ namespace
         info.tx_blob = cryptonote::tx_to_blob(tx);
         response.added_pool_txs.push_back(info);
     }
+}
+
+TEST(wallet_pool, accepts_split_v1_coinbase_from_legacy_daemon)
+{
+    cryptonote::transaction coinbase;
+    crypto::hash txid;
+    bool change_blob = false;
+    size_t requests = 0;
+    const auto pool_reply = [](const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request &,
+        cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &) {};
+    const auto tx_reply = [&](const cryptonote::COMMAND_RPC_GET_TRANSACTIONS::request &request,
+        cryptonote::COMMAND_RPC_GET_TRANSACTIONS::response &response)
+    {
+        ++requests;
+        EXPECT_EQ(1, request.txs_hashes.size());
+        EXPECT_EQ(epee::string_tools::pod_to_hex(txid), request.txs_hashes.front());
+        response.txs.emplace_back();
+        auto &entry = response.txs.back();
+        entry.tx_hash = epee::string_tools::pod_to_hex(txid);
+        entry.prunable_hash = epee::string_tools::pod_to_hex(crypto::null_hash);
+        entry.block_height = 2;
+        entry.output_indices.resize(coinbase.vout.size());
+        cryptonote::transaction reply_tx = coinbase;
+        if (change_blob)
+            ++reply_tx.unlock_time;
+        // v0.18 daemons send a v1 coinbase this way even for prune=false.
+        entry.pruned_as_hex = epee::string_tools::buff_to_hex_nodelimer(cryptonote::tx_to_blob(reply_tx));
+        return true;
+    };
+
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true,
+        std::unique_ptr<epee::net_utils::http::http_client_factory>(new pool_http_client_factory(pool_reply, tx_reply)));
+    wallet.set_offline(true);
+    wallet.generate("", "");
+    wallet.set_offline(false);
+    ASSERT_TRUE(cryptonote::construct_miner_tx(2, 0, 0, 0, 0, wallet.get_account().get_keys().m_account_address, coinbase));
+    ASSERT_EQ(1, coinbase.version);
+    txid = cryptonote::get_transaction_hash(coinbase);
+
+    EXPECT_TRUE(wallet_pool_test::fetches_full_transaction(wallet, txid));
+    EXPECT_EQ(1, requests);
+
+    change_blob = true;
+    EXPECT_ANY_THROW(wallet_pool_test::fetches_full_transaction(wallet, txid));
 }
 
 TEST(wallet_pool, fetches_full_v1_transaction_for_tx_proof)

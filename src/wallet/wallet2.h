@@ -859,8 +859,12 @@ private:
     i_wallet2_callback* callback() const { return m_callback; }
     void callback(i_wallet2_callback* callback) { m_callback = callback; }
 
-    bool is_trusted_daemon() const { return m_trusted_daemon; }
-    void set_trusted_daemon(bool trusted) { m_trusted_daemon = trusted; }
+    bool is_trusted_daemon() const { return m_trusted_daemon.load(); }
+    void set_trusted_daemon(bool trusted)
+    {
+      boost::lock_guard<boost::recursive_mutex> lock(m_daemon_rpc_mutex);
+      m_trusted_daemon = trusted;
+    }
 
     /*!
      * \brief Checks if deterministic wallet
@@ -1753,7 +1757,7 @@ private:
 
     mutable boost::recursive_mutex m_daemon_rpc_mutex;
 
-    bool m_trusted_daemon;
+    std::atomic<bool> m_trusted_daemon;
     i_wallet2_callback* m_callback;
     hw::device::device_type m_key_device_type;
     cryptonote::network_type m_nettype;
