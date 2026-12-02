@@ -339,8 +339,18 @@ TEST(node_server, anonymous_inbound_bind_port)
   EXPECT_EQ("127.0.0.2", explicit_address->front().local_ip);
   EXPECT_EQ("18084", explicit_address->front().local_port);
 
+  const auto ipv6_loopback = parse("[::1]:18085");
+  ASSERT_TRUE(ipv6_loopback);
+  ASSERT_EQ(1, ipv6_loopback->size());
+  EXPECT_EQ("::1", ipv6_loopback->front().local_ip);
+  EXPECT_EQ("18085", ipv6_loopback->front().local_port);
+
   EXPECT_FALSE(parse("invalid"));
   EXPECT_FALSE(parse("65536"));
+  EXPECT_FALSE(parse("[::1]"));
+  EXPECT_FALSE(parse("[::1]:65536"));
+  EXPECT_FALSE(parse("[::1]:invalid"));
+  EXPECT_FALSE(parse("[::]:18085"));
 }
 
 TEST(node_server, peer_group)
