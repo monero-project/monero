@@ -76,8 +76,9 @@ namespace
   void verify_zmq_rpc_bind(const boost::program_options::variables_map& vm)
   {
     std::string bind_ip = command_line::get_arg(vm, daemon_args::arg_zmq_rpc_bind_ip);
+    // init_rpc binds an empty address to every interface.
     if (bind_ip.empty())
-      return;
+      bind_ip = "0.0.0.0";
 
     // ZMQ bind input already accepts bracketed IPv6 literals, but
     // boost::asio::ip::make_address does not.
