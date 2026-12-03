@@ -307,8 +307,6 @@ bool test_generator::construct_block(cryptonote::block& blk, uint64_t height, co
     }
   }
 
-  //blk.tree_root_hash = get_tx_tree_hash(blk);
-
   fill_nonce(blk, get_test_difficulty(hf_ver), height);
   const uint64_t block_reward = get_outs_money_amount(blk.miner_tx) - total_fee;
   add_block(blk, txs_weight, block_weights, already_generated_coins, block_reward, hf_ver ? hf_ver.get() : 1);
@@ -351,7 +349,8 @@ bool test_generator::construct_block_manually(block& blk, const block& prev_bloc
                                               const transaction& miner_tx/* = transaction()*/,
                                               const std::vector<crypto::hash>& tx_hashes/* = std::vector<crypto::hash>()*/,
                                               size_t txs_weight/* = 0*/, size_t max_outs/* = 0*/, uint8_t hf_version/* = 1*/,
-                                              uint64_t fees/* = 0*/)
+                                              uint64_t fees/* = 0*/, const uint8_t fcmp_pp_n_tree_layers/* = 0*/,
+                                              const crypto::ec_point& fcmp_pp_tree_root/* = crypto::ec_point{}*/)
 {
   blk.major_version = actual_params & bf_major_ver ? major_ver : CURRENT_BLOCK_MAJOR_VERSION;
   blk.minor_version = actual_params & bf_minor_ver ? minor_ver : CURRENT_BLOCK_MINOR_VERSION;
@@ -376,6 +375,12 @@ bool test_generator::construct_block_manually(block& blk, const block& prev_bloc
     // TODO: This will work, until size of constructed block is less then CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE
     if (!construct_miner_tx(height, misc_utils::median(block_weights), already_generated_coins, current_block_weight, fees, miner_acc.get_keys().m_account_address, blk.miner_tx, blobdata(), max_outs, hf_version))
       return false;
+  }
+
+  if (blk.major_version >= HF_VERSION_FCMP_PLUS_PLUS)
+  {
+    blk.fcmp_pp_n_tree_layers = fcmp_pp_n_tree_layers;
+    blk.fcmp_pp_tree_root = fcmp_pp_tree_root;
   }
 
   difficulty_type a_diffic = actual_params & bf_diffic ? diffic : get_test_difficulty(hf_version);
