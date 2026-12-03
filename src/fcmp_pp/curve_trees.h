@@ -84,7 +84,7 @@ struct GrowLayerInstructions final
 template<typename C>
 typename C::Point get_new_parent(const std::unique_ptr<C> &curve, const typename C::Chunk &new_children);
 //----------------------------------------------------------------------------------------------------------------------
-OutputTuple output_to_tuple(const OutputPair &output_pair);
+bool output_to_tuple(const OutputPair &output_pair, OutputTuple &output_tuple_out);
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // This class is useful to help update the curve trees merkle tree without needing to keep the entire tree in memory
@@ -151,7 +151,7 @@ public:
 //member functions
 public:
     // Convert an output pair into leaf tuple, from {output pubkey,commitment} -> {O,C} -> {O.x,O.y,I.x,I.y,C.x,C.y}
-    LeafTuple leaf_tuple(const OutputPair &output_pair) const;
+    bool leaf_tuple(const OutputPair &output_pair, LeafTuple &leaf_tuple_out) const;
 
     // Flatten leaves
     // From: [{O.x,O.y,I.x,I.y,C.x,C.y},{O.x,O.y,I.x,I.y,C.x,C.y},...]

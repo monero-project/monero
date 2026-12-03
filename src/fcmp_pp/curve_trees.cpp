@@ -73,8 +73,10 @@ template Selene::Point get_new_parent<Selene>(const std::unique_ptr<Selene> &cur
 template Helios::Point get_new_parent<Helios>(const std::unique_ptr<Helios> &curve,
     const typename Helios::Chunk &new_children);
 //----------------------------------------------------------------------------------------------------------------------
-OutputTuple output_to_tuple(const OutputPair &output_pair)
+bool output_to_tuple(const OutputPair &output_pair, OutputTuple &output_tuple_out)
 {
+    output_tuple_out = {};
+
     const crypto::public_key &output_pubkey = output_pubkey_cref(output_pair);
     const crypto::ec_point &commitment      = commitment_cref(output_pair);
 
@@ -101,10 +103,10 @@ OutputTuple output_to_tuple(const OutputPair &output_pair)
     {
         TIME_MEASURE_NS_START(clear_torsion_ns);
 
-        if (!crypto::get_valid_torsion_cleared_point_vartime(output_pubkey, O))
-            throw std::runtime_error("O is invalid for insertion to tree");
-        if (!crypto::get_valid_torsion_cleared_point_vartime(commitment, C))
-            throw std::runtime_error("C is invalid for insertion to tree");
+        CHECK_AND_NO_ASSERT_MES_L1(crypto::get_valid_torsion_cleared_point_vartime(output_pubkey, O), false,
+            "O is invalid for insertion to tree");
+        CHECK_AND_NO_ASSERT_MES_L1(crypto::get_valid_torsion_cleared_point_vartime(commitment, C), false,
+            "C is invalid for insertion to tree");
 
         if (O != output_pubkey)
             LOG_PRINT_L2("Output pubkey has torsion: " << output_pubkey);
@@ -129,12 +131,12 @@ OutputTuple output_to_tuple(const OutputPair &output_pair)
 #endif
 
     // Redundant check for safety
-    if (O == crypto::EC_I)
-        throw std::runtime_error("O cannot equal identity");
-    if (C == crypto::EC_I)
-        throw std::runtime_error("C cannot equal identity");
+    CHECK_AND_ASSERT_MES(O != crypto::EC_I, false, "O cannot equal identity");
+    CHECK_AND_ASSERT_MES(I != crypto::EC_I, false, "I cannot equal identity");
+    CHECK_AND_ASSERT_MES(C != crypto::EC_I, false, "C cannot equal identity");
 
-    return output_tuple_from_bytes(O, I, C);
+    output_tuple_out = output_tuple_from_bytes(O, I, C);
+    return true;
 }
 //----------------------------------------------------------------------------------------------------------------------
 std::shared_ptr<CurveTreesV1> curve_trees_v1(const std::size_t selene_chunk_width, const std::size_t helios_chunk_width)
@@ -577,8 +579,10 @@ static LayerExtension<C_PARENT> get_next_layer_extension(const std::unique_ptr<C
     return layer_extension;
 }
 //----------------------------------------------------------------------------------------------------------------------
-static PreLeafTuple output_tuple_to_pre_leaf_tuple(const OutputTuple &o)
+static bool output_tuple_to_pre_leaf_tuple(const OutputTuple &o, PreLeafTuple &pre_leaf_tuple_out)
 {
+    pre_leaf_tuple_out = {};
+
     TIME_MEASURE_NS_START(point_to_ed_derivatives_ns);
 
     const crypto::ec_point &O = (crypto::ec_point&) o.O;
@@ -590,38 +594,42 @@ static PreLeafTuple output_tuple_to_pre_leaf_tuple(const OutputTuple &o)
         - Decompressing O and C when checking points for torsion and again here.
         - Compressing I in derive_key_image_generator and decompressing again here.
     */
-    PreLeafTuple plt;
-    if (!fcmp_pp::point_to_ed_derivatives(O, plt.O_derivatives))
-        throw std::runtime_error("failed to get ed derivatives from O");
-    if (!fcmp_pp::point_to_ed_derivatives(I, plt.I_derivatives))
-        throw std::runtime_error("failed to get ed derivatives from I");
-    if (!fcmp_pp::point_to_ed_derivatives(C, plt.C_derivatives))
-        throw std::runtime_error("failed to get ed derivatives from C");
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::point_to_ed_derivatives(O, pre_leaf_tuple_out.O_derivatives), false,
+        "failed to get ed derivatives from O");
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::point_to_ed_derivatives(I, pre_leaf_tuple_out.I_derivatives), false,
+        "failed to get ed derivatives from I");
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::point_to_ed_derivatives(C, pre_leaf_tuple_out.C_derivatives), false,
+        "failed to get ed derivatives from C");
 
     TIME_MEASURE_NS_FINISH(point_to_ed_derivatives_ns);
 
     LOG_PRINT_L3("point_to_ed_derivatives_ns: " << point_to_ed_derivatives_ns);
 
-    return plt;
+    return true;
 }
 //----------------------------------------------------------------------------------------------------------------------
-static PreLeafTuple output_to_pre_leaf_tuple(const OutputPair &output_pair)
+static bool output_to_pre_leaf_tuple(const OutputPair &output_pair, PreLeafTuple &pre_leaf_tuple_out)
 {
-    const auto o = output_to_tuple(output_pair);
-    return output_tuple_to_pre_leaf_tuple(o);
-}
-//----------------------------------------------------------------------------------------------------------------------
-static CurveTrees<Selene, Helios>::LeafTuple pre_leaf_tuple_to_leaf_tuple(const PreLeafTuple &plt)
-{
-    crypto::ec_coord O_x, O_y, I_x, I_y, C_x, C_y;
-    if (!fcmp_pp::ed_derivatives_to_wei_x_y(plt.O_derivatives, O_x, O_y))
-        throw std::runtime_error("failed to get wei x y from O derivatives");
-    if (!fcmp_pp::ed_derivatives_to_wei_x_y(plt.I_derivatives, I_x, I_y))
-        throw std::runtime_error("failed to get wei x y from I derivatives");
-    if (!fcmp_pp::ed_derivatives_to_wei_x_y(plt.C_derivatives, C_x, C_y))
-        throw std::runtime_error("failed to get wei x y from C derivatives");
+    pre_leaf_tuple_out = {};
 
-    return CurveTrees<Selene, Helios>::LeafTuple{
+    OutputTuple output_tuple{};
+    CHECK_AND_NO_ASSERT_MES_L1(output_to_tuple(output_pair, output_tuple), false, "Failed to convert output to tuple");
+    return output_tuple_to_pre_leaf_tuple(output_tuple, pre_leaf_tuple_out);
+}
+//----------------------------------------------------------------------------------------------------------------------
+static bool pre_leaf_tuple_to_leaf_tuple(const PreLeafTuple &plt, CurveTrees<Selene, Helios>::LeafTuple &leaf_tuple_out)
+{
+    leaf_tuple_out = {};
+
+    crypto::ec_coord O_x, O_y, I_x, I_y, C_x, C_y;
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::ed_derivatives_to_wei_x_y(plt.O_derivatives, O_x, O_y), false,
+        "failed to get wei x y from O derivatives");
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::ed_derivatives_to_wei_x_y(plt.I_derivatives, I_x, I_y), false,
+        "failed to get wei x y from I derivatives");
+    CHECK_AND_NO_ASSERT_MES_L1(fcmp_pp::ed_derivatives_to_wei_x_y(plt.C_derivatives, C_x, C_y), false,
+        "failed to get wei x y from C derivatives");
+
+    leaf_tuple_out = CurveTrees<Selene, Helios>::LeafTuple{
         .O_x = tower_cycle::selene_scalar_from_bytes(O_x),
         .O_y = tower_cycle::selene_scalar_from_bytes(O_y),
 
@@ -631,22 +639,31 @@ static CurveTrees<Selene, Helios>::LeafTuple pre_leaf_tuple_to_leaf_tuple(const 
         .C_x = tower_cycle::selene_scalar_from_bytes(C_x),
         .C_y = tower_cycle::selene_scalar_from_bytes(C_y)
     };
+    return true;
 }
 //----------------------------------------------------------------------------------------------------------------------
-static CurveTrees<Selene, Helios>::LeafTuple output_tuple_to_leaf_tuple(const OutputTuple &output_tuple)
+static bool output_tuple_to_leaf_tuple(const OutputTuple &output_tuple,
+    CurveTrees<Selene, Helios>::LeafTuple &leaf_tuple_out)
 {
-    const auto plt = output_tuple_to_pre_leaf_tuple(output_tuple);
-    return pre_leaf_tuple_to_leaf_tuple(plt);
+    leaf_tuple_out = {};
+    PreLeafTuple plt{};
+    CHECK_AND_NO_ASSERT_MES_L1(output_tuple_to_pre_leaf_tuple(output_tuple, plt), false,
+        "Failed to convert output tuple to pre leaf tuple");
+    return pre_leaf_tuple_to_leaf_tuple(plt, leaf_tuple_out);
 }
 //----------------------------------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------------------------------
 // CurveTrees public member functions
 //----------------------------------------------------------------------------------------------------------------------
 template<>
-CurveTrees<Selene, Helios>::LeafTuple CurveTrees<Selene, Helios>::leaf_tuple(const OutputPair &output_pair) const
+bool CurveTrees<Selene, Helios>::leaf_tuple(const OutputPair &output_pair,
+    CurveTrees<Selene, Helios>::LeafTuple &leaf_tuple_out) const
 {
-    const auto plt = output_to_pre_leaf_tuple(output_pair);
-    return pre_leaf_tuple_to_leaf_tuple(plt);
+    leaf_tuple_out = {};
+    PreLeafTuple plt{};
+    CHECK_AND_NO_ASSERT_MES_L1(output_to_pre_leaf_tuple(output_pair, plt), false,
+        "Failed to convert output to pre leaf tuple");
+    return pre_leaf_tuple_to_leaf_tuple(plt, leaf_tuple_out);
 };
 //----------------------------------------------------------------------------------------------------------------------
 template<typename C1, typename C2>
@@ -844,11 +861,8 @@ void CurveTrees<C1, C2>::outputs_to_leaves(std::vector<UnifiedOutput> &&new_outp
                         CHECK_AND_ASSERT_THROW_MES(!valid_outputs.at(j), "unexpected already valid output");
 
                         const auto &output_pair = new_outputs.at(j).output_pair;
-                        try
-                        {
-                            pre_leaves.at(j) = output_to_pre_leaf_tuple(output_pair);
-                        }
-                        catch(...)
+
+                        if (!output_to_pre_leaf_tuple(output_pair, pre_leaves.at(j)))
                         {
                             /* Invalid outputs can't be added to the tree */
                             LOG_PRINT_L2("Output " << new_outputs.at(j).unified_id << " is invalid (out pubkey "
