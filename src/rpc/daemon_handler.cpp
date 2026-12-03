@@ -927,12 +927,17 @@ namespace rpc
   {
     res.hard_fork_version = m_core.get_blockchain_storage().get_current_hard_fork_version();
 
-    m_core.get_blockchain_storage().get_dynamic_base_fee_estimate_2021_scaling(req.num_grace_blocks, res.fees);
-    res.estimated_base_fee = res.fees.at(0);
+    if (!m_core.get_blockchain_storage().get_dynamic_base_fee_estimate(req.num_grace_blocks, res.fees))
+    {
+      res.status = Message::STATUS_FAILED;
+      res.error_details = "Failed to get dynamic base fee estimate";
+      return;
+    }
 
     {
+      res.estimated_base_fee = res.fees.at(0);
       res.size_scale = 1; // per byte fee
-      res.fee_mask = Blockchain::get_fee_quantization_mask();
+      res.fee_mask = cryptonote::FEE_QUANTIZATION_MASK;
     }
     res.status = Message::STATUS_OK;
   }

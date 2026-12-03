@@ -226,8 +226,9 @@ boost::optional<std::string> NodeRPCProxy::get_earliest_height(uint8_t version, 
   return boost::optional<std::string>();
 }
 
-boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate_2021_scaling(uint64_t grace_blocks, std::vector<uint64_t> &fees)
+boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate(uint64_t grace_blocks, std::vector<uint64_t> &fees)
 {
+  fees.clear();
   uint64_t height;
 
   boost::optional<std::string> result = get_height(height);
@@ -256,20 +257,10 @@ boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate_2021_sc
   }
 
   fees = m_dynamic_base_fee_estimate_vector;
-  return boost::optional<std::string>();
-}
-
-boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate(uint64_t grace_blocks, uint64_t &fee)
-{
-  std::vector<uint64_t> fees;
-  auto res = get_dynamic_base_fee_estimate_2021_scaling(grace_blocks, fees);
-  if (res)
-    return res;
-  fee = fees[0];
   return boost::none;
 }
 
-boost::optional<std::string> NodeRPCProxy::get_fee_quantization_mask(uint64_t &fee_quantization_mask)
+boost::optional<std::string> NodeRPCProxy::get_fee_quantization_mask(uint64_t grace_blocks, uint64_t &fee_quantization_mask)
 {
   uint64_t height;
 
@@ -279,11 +270,11 @@ boost::optional<std::string> NodeRPCProxy::get_fee_quantization_mask(uint64_t &f
 
   if (m_offline)
     return boost::optional<std::string>("offline");
-  if (m_dynamic_base_fee_estimate_cached_height != height)
+  if (m_dynamic_base_fee_estimate_cached_height != height || m_dynamic_base_fee_estimate_grace_blocks != grace_blocks)
   {
     cryptonote::COMMAND_RPC_GET_BASE_FEE_ESTIMATE::request req_t = AUTO_VAL_INIT(req_t);
     cryptonote::COMMAND_RPC_GET_BASE_FEE_ESTIMATE::response resp_t = AUTO_VAL_INIT(resp_t);
-    req_t.grace_blocks = m_dynamic_base_fee_estimate_grace_blocks;
+    req_t.grace_blocks = grace_blocks;
 
     {
       const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
@@ -293,6 +284,7 @@ boost::optional<std::string> NodeRPCProxy::get_fee_quantization_mask(uint64_t &f
 
     m_dynamic_base_fee_estimate = resp_t.fee;
     m_dynamic_base_fee_estimate_cached_height = height;
+    m_dynamic_base_fee_estimate_grace_blocks = grace_blocks;
     m_dynamic_base_fee_estimate_vector = !resp_t.fees.empty() ? std::move(resp_t.fees) : std::vector<uint64_t>{m_dynamic_base_fee_estimate};
     m_fee_quantization_mask = resp_t.quantization_mask;
   }

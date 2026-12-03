@@ -2616,11 +2616,13 @@ namespace cryptonote
   {
     RPC_TRACKER(get_base_fee_estimate);
 
+    if (!m_core.get_blockchain_storage().get_dynamic_base_fee_estimate(req.grace_blocks, res.fees))
     {
-      m_core.get_blockchain_storage().get_dynamic_base_fee_estimate_2021_scaling(req.grace_blocks, res.fees);
-      res.fee = res.fees[0];
+      res.status = "Failed to get dynamic base fee estimate";
+      return true;
     }
-    res.quantization_mask = Blockchain::get_fee_quantization_mask();
+    res.fee = res.fees.at(0);
+    res.quantization_mask = cryptonote::FEE_QUANTIZATION_MASK;
     res.status = CORE_RPC_STATUS_OK;
     return true;
   }
