@@ -35,7 +35,10 @@
 #include "cryptonote_core/i_core_events.h"
 #include "cryptonote_protocol/cryptonote_protocol_handler.h"
 #include "cryptonote_protocol/cryptonote_protocol_handler.inl"
+#include "net/i2p_address.h"
+#include "net/tor_address.h"
 #include "unit_tests_utils.h"
+#include <array>
 #include <condition_variable>
 
 #define MAKE_IPV4_ADDRESS(a,b,c,d) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),0}
@@ -44,6 +47,11 @@
 
 namespace
 {
+  epee::net_utils::network_address make_ipv6(const char* ip)
+  {
+    return epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6(ip), 18080};
+  }
+
   boost::filesystem::path create_temp_dir()
   {
     boost::system::error_code ec;
@@ -237,6 +245,120 @@ TEST(node_server, p2p_connection_limit_ipv6_by_64)
     epee::net_utils::ipv6_network_address{boost::asio::ip::address_v6{bytes_b}, 18080}
   };
   EXPECT_FALSE(nodetool::is_same_p2p_connection_limit_host(mapped_a, mapped_b));
+}
+
+TEST(node_server, peer_group)
+{
+  using nodetool::get_peer_group;
+  const auto ipv4 = get_peer_group(MAKE_IPV4_ADDRESS(192, 0, 2, 1));
+  const auto next_ipv4 = get_peer_group(MAKE_IPV4_ADDRESS(192, 0, 3, 1));
+  ASSERT_TRUE(ipv4);
+  ASSERT_TRUE(next_ipv4);
+  EXPECT_TRUE(ipv4 == get_peer_group(MAKE_IPV4_ADDRESS(192, 0, 2, 254)));
+  EXPECT_TRUE(ipv4 == get_peer_group(make_ipv6("::ffff:192.0.2.254")));
+  EXPECT_FALSE(ipv4 == next_ipv4);
+
+  const auto ipv6 = get_peer_group(make_ipv6("2001:db8:1::1"));
+  const auto next_ipv6 = get_peer_group(make_ipv6("2001:db9::1"));
+  ASSERT_TRUE(ipv6);
+  ASSERT_TRUE(next_ipv6);
+  EXPECT_TRUE(ipv6 == get_peer_group(make_ipv6("2001:db8:ffff::1")));
+  EXPECT_FALSE(ipv6 == next_ipv6);
+
+  // Unique-local IPv6 addresses also share a /32 pingback limit.
+  const auto local = get_peer_group(make_ipv6("fd00:1:2::1"));
+  ASSERT_TRUE(local);
+  EXPECT_TRUE(local == get_peer_group(make_ipv6("fd00:1:3::2")));
+
+  // The IPv4 subnet and IPv6 prefix both begin with c0 00 02 00.
+  const auto ipv6_same_bytes = get_peer_group(make_ipv6("c000:200::1"));
+  ASSERT_TRUE(ipv6_same_bytes);
+  EXPECT_FALSE(ipv4 == ipv6_same_bytes);
+  EXPECT_FALSE(get_peer_group(net::tor_address::unknown()));
+  EXPECT_FALSE(get_peer_group(net::i2p_address::unknown()));
+}
+
+TEST(node_server, pending_pingbacks_per_host)
+{
+  nodetool::pending_pingbacks tracker;
+  const epee::net_utils::network_address host{MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 1, 18080)};
+  const epee::net_utils::network_address other_port{MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 1, 28080)};
+  auto slot = tracker.reserve(host);
+  ASSERT_TRUE(slot);
+  EXPECT_FALSE(tracker.reserve(other_port));
+  EXPECT_FALSE(tracker.reserve(make_ipv6("::ffff:203.0.113.1")));
+
+  auto retained = slot;
+  slot.reset();
+  EXPECT_FALSE(tracker.reserve(host));
+  retained->release();
+  slot = tracker.reserve(other_port);
+  ASSERT_TRUE(slot);
+  retained->release();
+  retained.reset();
+  EXPECT_FALSE(tracker.reserve(host));
+  slot.reset();
+  EXPECT_TRUE(tracker.reserve(host));
+
+  slot = tracker.reserve(make_ipv6("2001:db8:1:2::1"));
+  ASSERT_TRUE(slot);
+  EXPECT_FALSE(tracker.reserve(make_ipv6("2001:db8:1:2::2")));
+  EXPECT_TRUE(tracker.reserve(make_ipv6("2001:db8:1:3::1")));
+}
+
+TEST(node_server, pending_pingbacks_per_group)
+{
+  using epee::net_utils::network_address;
+  const auto check_limit = [](const std::array<network_address, 5>& group, const network_address& other_group) {
+    SCOPED_TRACE(other_group.host_str());
+    nodetool::pending_pingbacks tracker;
+    std::array<decltype(tracker.reserve(other_group)), 4> slots;
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+      slots[i] = tracker.reserve(group[i]);
+      ASSERT_TRUE(slots[i]);
+    }
+    EXPECT_FALSE(tracker.reserve(group.back()));
+    EXPECT_TRUE(tracker.reserve(other_group));
+    slots.front()->release();
+    EXPECT_TRUE(tracker.reserve(group.back()));
+  };
+
+  check_limit({MAKE_IPV4_ADDRESS(192, 0, 2, 1), MAKE_IPV4_ADDRESS(192, 0, 2, 2),
+    MAKE_IPV4_ADDRESS(192, 0, 2, 3), make_ipv6("::ffff:192.0.2.4"), MAKE_IPV4_ADDRESS(192, 0, 2, 5)},
+    MAKE_IPV4_ADDRESS(192, 0, 3, 1));
+  check_limit({make_ipv6("2001:db8:1::1"), make_ipv6("2001:db8:2::1"), make_ipv6("2001:db8:3::1"),
+    make_ipv6("2001:db8:4::1"), make_ipv6("2001:db8:5::1")}, make_ipv6("2001:db9::1"));
+}
+
+TEST(node_server, pending_pingbacks_total_limit)
+{
+  nodetool::pending_pingbacks tracker;
+  const epee::net_utils::network_address extra_host{MAKE_IPV4_ADDRESS(192, 0, 2, 1)};
+  std::array<decltype(tracker.reserve(extra_host)), 64> slots;
+  for (unsigned i = 0; i < slots.size(); ++i)
+  {
+    slots[i] = tracker.reserve(MAKE_IPV4_ADDRESS(203, 0, i, 1));
+    ASSERT_TRUE(slots[i]);
+  }
+  EXPECT_FALSE(tracker.reserve(extra_host));
+  slots.back().reset();
+  EXPECT_TRUE(tracker.reserve(extra_host));
+}
+
+TEST(node_server, pending_pingbacks_shutdown)
+{
+  const auto reserve_and_stop = [] {
+    nodetool::pending_pingbacks tracker;
+    auto slot = tracker.reserve(MAKE_IPV4_ADDRESS(203, 0, 113, 1));
+    tracker.stop();
+    EXPECT_FALSE(tracker.reserve(MAKE_IPV4_ADDRESS(203, 0, 113, 2)));
+    return slot;
+  };
+
+  auto slot = reserve_and_stop();
+  ASSERT_TRUE(slot);
+  slot->release();
 }
 
 namespace

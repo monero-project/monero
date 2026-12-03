@@ -41,7 +41,6 @@
 #include <atomic>
 #include <functional>
 #include <limits>
-#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -66,8 +65,6 @@
 
 #define NET_MAKE_IP(b1,b2,b3,b4)  ((LPARAM)(((DWORD)(b1)<<24)+((DWORD)(b2)<<16)+((DWORD)(b3)<<8)+((DWORD)(b4))))
 
-#define MIN_WANTED_SEED_NODES 12
-
 static inline boost::asio::ip::address_v4 make_address_v4_from_v6(const boost::asio::ip::address_v6& a)
 {
   const auto &bytes = a.to_bytes();
@@ -81,6 +78,26 @@ static inline boost::asio::ip::address_v4 make_address_v4_from_v6(const boost::a
 
 namespace nodetool
 {
+  inline boost::optional<peer_group> get_peer_group(const epee::net_utils::network_address& address)
+  {
+    using namespace epee::net_utils;
+    const auto ipv4_group = [](uint32_t ip) -> peer_group {
+      return ip & ntohl(0xffffff00);
+    };
+    if (address.get_type_id() == ipv4_network_address::get_type_id())
+      return ipv4_group(address.as<const ipv4_network_address>().ip());
+    if (address.get_type_id() != ipv6_network_address::get_type_id())
+      return boost::none;
+
+    const auto ip = address.as<const ipv6_network_address>().ip();
+    if (ip.is_v4_mapped())
+      return ipv4_group(htonl(make_address_v4_from_v6(ip).to_uint()));
+
+    const auto bytes = ip.to_bytes();
+    return peer_group{std::array<unsigned char, 4>{{bytes[0], bytes[1], bytes[2], bytes[3]}}};
+  }
+  //-----------------------------------------------------------------------------------
+
   inline bool is_same_p2p_connection_limit_host(const epee::net_utils::network_address& left, const epee::net_utils::network_address& right)
   {
     if (left.get_type_id() == epee::net_utils::ipv6_network_address::get_type_id() &&
@@ -96,10 +113,45 @@ namespace nodetool
 
     return left.is_same_host(right);
   }
+
+  inline std::shared_ptr<pending_pingbacks::slot> pending_pingbacks::reserve(const epee::net_utils::network_address& host)
+  {
+    CRITICAL_REGION_LOCAL(m_lock);
+    if (m_stopped)
+      return nullptr;
+
+    const auto group = get_peer_group(host);
+    std::size_t group_count = 0;
+    auto available = m_slots.end();
+    for (auto it = m_slots.begin(); it != m_slots.end(); ++it)
+    {
+      const auto pending = it->lock();
+      if (!pending || !pending->m_active)
+        available = it;
+      else if (is_same_p2p_connection_limit_host(pending->m_host, host))
+        return nullptr;
+      else if (group && group == pending->m_group)
+        ++group_count;
+    }
+    if (available == m_slots.end() || group_count >= max_per_group)
+      return nullptr;
+
+    auto pending = std::make_shared<slot>(host, group);
+    *available = pending;
+    return pending;
+  }
+
+  inline void pending_pingbacks::stop()
+  {
+    CRITICAL_REGION_LOCAL(m_lock);
+    m_stopped = true;
+  }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
   node_server<t_payload_net_handler>::~node_server()
   {
+    m_pending_pingbacks.stop();
+
     // tcp server uses io_context in destructor, and every zone uses
     // io_service from public zone.
     for (auto current = m_network_zones.begin(); current != m_network_zones.end(); /* below */)
@@ -513,8 +565,6 @@ namespace nodetool
 
     if (command_line::has_arg(vm, arg_p2p_seed_node))
     {
-      boost::unique_lock<boost::shared_mutex> lock(public_zone.m_seed_nodes_lock);
-
       if (!parse_peers_and_add_to_container(vm, arg_p2p_seed_node, public_zone.m_seed_nodes))
         return false;
     }
@@ -751,128 +801,12 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  std::set<std::string> node_server<t_payload_net_handler>::get_dns_seed_nodes()
-  {
-    if (!m_exclusive_peers.empty() || m_offline)
-    {
-      return {};
-    }
-    if (m_nettype == cryptonote::TESTNET)
-    {
-      return get_ip_seed_nodes();
-    }
-    if (m_nettype == cryptonote::STAGENET)
-    {
-      return get_ip_seed_nodes();
-    }
-    if (m_nettype == cryptonote::FAKECHAIN)
-    {
-      return {};
-    }
-    if (!m_enable_dns_seed_nodes)
-    {
-      // TODO: a domain can be set through socks, so that the remote side does the lookup for the DNS seed nodes.
-      m_fallback_seed_nodes_added.test_and_set();
-      return get_ip_seed_nodes();
-    }
-
-    std::set<std::string> full_addrs;
-
-    // for each hostname in the seed nodes list, attempt to DNS resolve and
-    // add the result addresses as seed nodes
-    // TODO: at some point add IPv6 support, but that won't be relevant
-    // for some time yet.
-
-    struct frame_t
-    {
-      std::vector<std::vector<std::string>> dns_results;
-      boost::mutex sync;
-    };
-
-    const auto frame = std::make_shared<frame_t>();
-    frame->dns_results.resize(m_seed_nodes_list.size());
-
-    // some libc implementation provide only a very small stack
-    // for threads, e.g. musl only gives +- 80kb, which is not
-    // enough to do a resolve with unbound. we request a stack
-    // of 1 mb, which should be plenty
-    boost::thread::attributes thread_attributes;
-    thread_attributes.set_stack_size(1024*1024);
-
-    std::list<boost::thread> dns_threads;
-    uint64_t result_index = 0;
-    const std::weak_ptr<frame_t> frame_weak{frame};
-    for (const std::string& addr_str : m_seed_nodes_list)
-    {
-      boost::thread th = boost::thread(thread_attributes, [frame_weak, addr_str, result_index]
-      {
-        MDEBUG("dns_threads[" << result_index << "] created for: " << addr_str);
-        // TODO: care about dnssec avail/valid
-        bool avail, valid;
-        std::vector<std::string> addr_list = tools::DNSResolver::instance().get_ipv4(addr_str, avail, valid);
-        MINFO("dns_threads[" << result_index << "] addr_str: " << addr_str << "  number of results: " << addr_list.size());
-        const auto frame = frame_weak.lock();
-        if (frame)
-        {
-          const boost::lock_guard<boost::mutex> lock{frame->sync};
-          frame->dns_results.at(result_index) = std::move(addr_list);
-        }
-      });
-
-      dns_threads.push_back(std::move(th));
-      ++result_index;
-    }
-
-    MDEBUG("dns_threads created, now waiting for completion or timeout of " << CRYPTONOTE_DNS_TIMEOUT_MS << "ms");
-    boost::chrono::system_clock::time_point deadline = boost::chrono::system_clock::now() + boost::chrono::milliseconds(CRYPTONOTE_DNS_TIMEOUT_MS);
-    uint64_t i = 0;
-    for (boost::thread& th : dns_threads)
-    {
-      if (! th.try_join_until(deadline))
-      {
-        MWARNING("dns_threads[" << i << "] timed out");
-        th.detach();
-      }
-      ++i;
-    }
-
-    i = 0;
-    const boost::lock_guard<boost::mutex> lock{frame->sync};
-    for (const auto& result : frame->dns_results)
-    {
-      MDEBUG("DNS lookup for " << m_seed_nodes_list[i] << ": " << result.size() << " results");
-      // if no results for node, thread's lookup likely timed out
-      if (result.size())
-      {
-        for (const auto& addr_string : result)
-          full_addrs.insert(addr_string + ":" + std::to_string(cryptonote::get_config(m_nettype).P2P_DEFAULT_PORT));
-      }
-      ++i;
-    }
-
-    // append the fallback nodes if we have too few seed nodes to start with
-    if (full_addrs.size() < MIN_WANTED_SEED_NODES)
-    {
-      if (full_addrs.empty())
-        MINFO("DNS seed node lookup either timed out or failed, falling back to defaults");
-      else
-        MINFO("Not enough DNS seed nodes found, using fallback defaults too");
-
-      for (const auto &peer: get_ip_seed_nodes())
-        full_addrs.insert(peer);
-      m_fallback_seed_nodes_added.test_and_set();
-    }
-
-    return full_addrs;
-  }
-  //-----------------------------------------------------------------------------------
-  template<class t_payload_net_handler>
-  std::set<std::string> node_server<t_payload_net_handler>::get_seed_nodes(epee::net_utils::zone zone)
+  std::set<std::string> node_server<t_payload_net_handler>::get_seed_nodes(epee::net_utils::zone zone) const
   {
     switch (zone)
     {
     case epee::net_utils::zone::public_:
-      return get_dns_seed_nodes();
+      return get_ip_seed_nodes();
     case epee::net_utils::zone::tor:
       if (m_nettype == cryptonote::MAINNET)
       {
@@ -926,7 +860,6 @@ namespace nodetool
       public_zone.m_connect = &socks_connect;
       public_zone.m_proxy_address = *endpoint;
       public_zone.m_can_pingback = false;
-      m_enable_dns_seed_nodes &= proxy_dns_leaks_allowed;
       m_enable_dns_blocklist &= proxy_dns_leaks_allowed;
     }
 
@@ -979,6 +912,16 @@ namespace nodetool
     m_ssl_support = epee::net_utils::ssl_support_t::e_ssl_support_disabled;
     for (auto& zone : m_network_zones)
     {
+      if (m_exclusive_peers.empty())
+      {
+        const uint16_t default_port = cryptonote::get_config(m_nettype).P2P_DEFAULT_PORT;
+        for (const auto& addr : get_seed_nodes(zone.first))
+        {
+          MDEBUG("Seed node: " << addr);
+          zone.second.m_seed_nodes.push_back(MONERO_UNWRAP(net::get_network_address(addr, default_port)));
+        }
+      }
+
       zone.second.m_net_server.get_config_object().set_handler(this);
       zone.second.m_net_server.get_config_object().m_invoke_timeout = P2P_DEFAULT_INVOKE_TIMEOUT;
 
@@ -1085,6 +1028,7 @@ namespace nodetool
   template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::deinit()
   {
+    m_pending_pingbacks.stop();
     kill();
 
     if (!m_offline)
@@ -1128,6 +1072,7 @@ namespace nodetool
       MDEBUG("[node] Stop signal already sent");
       return true;
     }
+    m_pending_pingbacks.stop();
     MDEBUG("[node] stopping server payload handler");
     m_payload_handler.stop();
 
@@ -1178,18 +1123,15 @@ namespace nodetool
 
     epee::simple_event ev;
     std::atomic<bool> hsh_result(false);
-    bool timeout = false;
 
     bool r = epee::net_utils::async_invoke_remote_command2<typename COMMAND_HANDSHAKE::response>(context_, COMMAND_HANDSHAKE::ID, arg, zone.m_net_server.get_config_object(),
-      [this, &pi, &ev, &hsh_result, &just_take_peerlist, &context_, &timeout](int code, const typename COMMAND_HANDSHAKE::response& rsp, p2p_connection_context& context)
+      [this, &pi, &ev, &hsh_result, &just_take_peerlist, &context_](int code, const typename COMMAND_HANDSHAKE::response& rsp, p2p_connection_context& context)
     {
       epee::misc_utils::auto_scope_leave_caller scope_exit_handler = epee::misc_utils::create_scope_leave_handler([&](){ev.raise();});
 
       if(code < 0)
       {
         LOG_WARNING_CC(context, "COMMAND_HANDSHAKE invoke failed. (" << code <<  ", " << epee::levin::get_err_descr(code) << ")");
-        if (code == LEVIN_ERROR_CONNECTION_TIMEDOUT || code == LEVIN_ERROR_CONNECTION_DESTROYED)
-          timeout = true;
         return;
       }
 
@@ -1247,8 +1189,7 @@ namespace nodetool
     if(!hsh_result)
     {
       LOG_WARNING_CC(context_, "COMMAND_HANDSHAKE Failed");
-      if (!timeout)
-        zone.m_net_server.get_config_object().close(context_.m_connection_id, false);
+      zone.m_net_server.get_config_object().close(context_.m_connection_id, false);
     }
     else if (!just_take_peerlist)
     {
@@ -1620,7 +1561,7 @@ namespace nodetool
     MDEBUG("Looking at " << peers_size << " port-deduplicated peers out of " << total_peers_size
       << ", i.e. dropping " << (total_peers_size - peers_size));
 
-    std::set<uint64_t> tried_peers;  // all peers ever tried
+    std::set<epee::net_utils::network_address> tried_addresses;
 
     // Outer try loop, with up to 3 attempts to actually connect to a suitable randomly choosen candidate
     size_t outer_loop_count = 0;
@@ -1738,7 +1679,7 @@ namespace nodetool
         for (const peerlist_entry &peer : candidate_peers) {
           if (filtered.size() >= limit)
             break;
-          if (tried_peers.count(peer.id))
+          if (tried_addresses.count(peer.adr))
             // Already tried, not a possible candidate
             continue;
 
@@ -1789,11 +1730,7 @@ namespace nodetool
 
       // We have our final candidate for this pass of the outer try loop
       const peerlist_entry &candidate = filtered.at(random_index);
-
-      if (tried_peers.count(candidate.id))
-        // Already tried, don't try that one again
-        continue;
-      tried_peers.insert(candidate.id);
+      tried_addresses.insert(candidate.adr);
 
       _note("Considering connecting (out) to " << (use_white_list ? "white" : "gray") << " list peer: " <<
           peerid_to_string(candidate.id) << " " << candidate.adr.str() << ", pruning seed " << epee::string_tools::to_string_hex(candidate.pruning_seed) <<
@@ -1837,76 +1774,33 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::connect_to_seed(epee::net_utils::zone zone)
+  bool node_server<t_payload_net_handler>::connect_to_seed(const network_zone& zone)
   {
-      network_zone& server = m_network_zones.at(zone);
-      boost::upgrade_lock<boost::shared_mutex> seed_nodes_upgrade_lock(server.m_seed_nodes_lock);
+    const auto& seeds = zone.m_seed_nodes;
+    if (seeds.empty())
+      return true;
 
-      if (!server.m_seed_nodes_initialized)
-      {
-        const std::uint16_t default_port = cryptonote::get_config(m_nettype).P2P_DEFAULT_PORT;
-        boost::upgrade_to_unique_lock<boost::shared_mutex> seed_nodes_lock(seed_nodes_upgrade_lock);
-        server.m_seed_nodes_initialized = true;
-        for (const auto& full_addr : get_seed_nodes(zone))
-        {
-          // seeds should have hostname converted to IP already
-          MDEBUG("Seed node: " << full_addr);
-          server.m_seed_nodes.push_back(MONERO_UNWRAP(net::get_network_address(full_addr, default_port)));
-        }
-        MDEBUG("Number of seed nodes: " << server.m_seed_nodes.size());
-      }
+    bool already_connected = false;
+    size_t index = crypto::rand_idx(seeds.size());
+    for (size_t tried = 0; tried < seeds.size(); ++tried)
+    {
+      if (zone.m_net_server.is_stop_signal_sent())
+        return false;
 
-      if (server.m_seed_nodes.empty() || m_offline || !m_exclusive_peers.empty())
+      peerlist_entry peer{};
+      peer.adr = seeds[index];
+      if (is_peer_used(peer))
+        already_connected = true;
+      else if (try_to_connect_and_handshake_with_new_peer(peer.adr, true))
         return true;
 
-      size_t try_count = 0;
-      bool is_connected_to_at_least_one_seed_node = false;
-      size_t current_index = crypto::rand_idx(server.m_seed_nodes.size());
-      while(true)
-      {
-        if(server.m_net_server.is_stop_signal_sent())
-          return false;
+      if (++index == seeds.size())
+        index = 0;
+    }
 
-        peerlist_entry pe_seed{};
-        pe_seed.adr = server.m_seed_nodes[current_index];
-        if (is_peer_used(pe_seed))
-          is_connected_to_at_least_one_seed_node = true;
-        else if (try_to_connect_and_handshake_with_new_peer(server.m_seed_nodes[current_index], true))
-          break;
-        if(++try_count > server.m_seed_nodes.size())
-        {
-          // only IP zone has fallback (to direct IP) seeds
-          if (zone == epee::net_utils::zone::public_ && !m_fallback_seed_nodes_added.test_and_set())
-          {
-            MWARNING("Failed to connect to any of seed peers, trying fallback seeds");
-            current_index = server.m_seed_nodes.size() - 1;
-            {
-              boost::upgrade_to_unique_lock<boost::shared_mutex> seed_nodes_lock(seed_nodes_upgrade_lock);
-
-              for (const auto &peer: get_ip_seed_nodes())
-              {
-                MDEBUG("Fallback seed node: " << peer);
-                append_net_address(server.m_seed_nodes, peer, cryptonote::get_config(m_nettype).P2P_DEFAULT_PORT);
-              }
-            }
-            if (current_index == server.m_seed_nodes.size() - 1)
-            {
-              MWARNING("No fallback seeds, continuing without seeds");
-              break;
-            }
-            // continue for another few cycles
-          }
-          else
-          {
-            if (!is_connected_to_at_least_one_seed_node)
-              MWARNING("Failed to connect to any of seed peers, continuing without seeds");
-            break;
-          }
-        }
-        if(++current_index >= server.m_seed_nodes.size())
-          current_index = 0;
-      }
-      return true;
+    if (!already_connected)
+      MWARNING("Failed to connect to any of seed peers, continuing without seeds");
+    return true;
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
@@ -1923,7 +1817,7 @@ namespace nodetool
     for(auto& zone : m_network_zones)
     {
       size_t start_conn_count = get_outgoing_connections_count(zone.second);
-      if(!zone.second.m_peerlist.get_white_peers_count() && !connect_to_seed(zone.first))
+      if(!zone.second.m_peerlist.get_white_peers_count() && !connect_to_seed(zone.second))
       {
         continue;
       }
@@ -1974,7 +1868,7 @@ namespace nodetool
       if (start_conn_count == get_outgoing_connections_count(zone.second) && start_conn_count < zone.second.m_config.m_net_config.max_out_connection_count)
       {
         MINFO("Failed to connect to any, trying seeds");
-        if (!connect_to_seed(zone.first))
+        if (!connect_to_seed(zone.second))
           continue;
       }
       one_succeeded = true;
@@ -2478,58 +2372,61 @@ namespace nodetool
       address = epee::net_utils::network_address{epee::net_utils::ipv6_network_address(ipv6_addr, node_data.my_port)};
     }
     peerid_type pr = node_data.peer_id;
-    bool r = zone.m_net_server.connect_async(ip, port, zone.m_config.m_net_config.ping_connection_timeout, [cb, /*context,*/ address, pr, this](
+    // A pingback can outlive its inbound connection and is excluded from the outbound peer count.
+    const auto slot = m_pending_pingbacks.reserve(na);
+    if (!slot)
+    {
+      LOG_DEBUG_CC(context, "Skipping back ping: outstanding pingback limit reached or node stopping");
+      return false;
+    }
+    // Cancellation callbacks can run during destruction of the node's io_context.
+    const auto config = zone.m_net_server.get_config_shared();
+    bool r = zone.m_net_server.connect_async(ip, port, zone.m_config.m_net_config.ping_connection_timeout, [cb, slot, config, address, pr] (
       const typename net_server::t_connection_context& ping_context,
       const boost::system::error_code& ec)->bool
     {
       if(ec)
       {
+        slot->release();
         LOG_WARNING_CC(ping_context, "back ping connect failed to " << address.str());
         return false;
       }
       COMMAND_PING::request req;
       COMMAND_PING::response rsp;
-      //vc2010 workaround
-      /*std::string ip_ = ip;
-      std::string port_=port;
-      peerid_type pr_ = pr;
-      auto cb_ = cb;*/
 
-      // GCC 5.1.0 gives error with second use of uint64_t (peerid_type) variable.
-      peerid_type pr_ = pr;
-
-      network_zone& zone = m_network_zones.at(address.get_zone());
-
-      bool inv_call_res = epee::net_utils::async_invoke_remote_command2<COMMAND_PING::response>(ping_context, COMMAND_PING::ID, req, zone.m_net_server.get_config_object(),
-        [=](int code, const COMMAND_PING::response& rsp, p2p_connection_context& context)
+      bool inv_call_res = epee::net_utils::async_invoke_remote_command2<COMMAND_PING::response>(ping_context, COMMAND_PING::ID, req, *config,
+        [pr, cb, ping_context, address, slot, config](int code, const COMMAND_PING::response& rsp, p2p_connection_context& context)
       {
+        // Levin can retain this callback after completion until its canceled timer runs.
+        const auto release_slot = epee::misc_utils::create_scope_leave_handler([&] { slot->release(); });
+        config->close(ping_context.m_connection_id, false);
+
         if(code <= 0)
         {
           LOG_WARNING_CC(ping_context, "Failed to invoke COMMAND_PING to " << address.str() << "(" << code <<  ", " << epee::levin::get_err_descr(code) << ")");
           return;
         }
 
-        network_zone& zone = m_network_zones.at(address.get_zone());
         if(rsp.status != PING_OK_RESPONSE_STATUS_TEXT || pr != rsp.peer_id)
         {
-          LOG_WARNING_CC(ping_context, "back ping invoke wrong response \"" << rsp.status << "\" from" << address.str() << ", hsh_peer_id=" << pr_ << ", rsp.peer_id=" << peerid_to_string(rsp.peer_id));
-          zone.m_net_server.get_config_object().close(ping_context.m_connection_id, false);
+          LOG_WARNING_CC(ping_context, "back ping invoke wrong response \"" << rsp.status << "\" from" << address.str() << ", hsh_peer_id=" << pr << ", rsp.peer_id=" << peerid_to_string(rsp.peer_id));
           return;
         }
-        zone.m_net_server.get_config_object().close(ping_context.m_connection_id, false);
         cb();
-      });
+      }, P2P_DEFAULT_HANDSHAKE_INVOKE_TIMEOUT);
 
       if(!inv_call_res)
       {
         LOG_WARNING_CC(ping_context, "back ping invoke failed to " << address.str());
-        zone.m_net_server.get_config_object().close(ping_context.m_connection_id, false);
+        config->close(ping_context.m_connection_id, false);
+        slot->release();
         return false;
       }
       return true;
     }, "0.0.0.0", m_ssl_support, p2p_connection_context{true /* is_ping */});
     if(!r)
     {
+      slot->release();
       LOG_WARNING_CC(context, "Failed to call connect_async, network error.");
     }
     return r;

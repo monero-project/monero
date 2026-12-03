@@ -731,6 +731,7 @@ private:
     {
       std::vector<pending_tx> ptx;
       // All key images in `m_transfers` from the signing wallet. Does not include key images in `ptx`.
+      // May be empty if the receiving wallet already knows the complete key images of all selected transfers.
       std::vector<crypto::key_image> key_images;
       serializable_unordered_map<crypto::public_key, crypto::key_image> tx_key_images;
 

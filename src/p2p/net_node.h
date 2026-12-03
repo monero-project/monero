@@ -34,12 +34,17 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/thread.hpp>
-#include <boost/optional/optional_fwd.hpp>
+#include <boost/optional/optional.hpp>
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/variables_map.hpp>
 #include <boost/uuid/uuid.hpp>
+#include <boost/variant/variant.hpp>
 #include <chrono>
 #include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -110,6 +115,8 @@ namespace nodetool
   template<class base_type>
   struct p2p_connection_context_t: base_type //t_payload_net_handler::connection_context //public net_utils::connection_context_base
   {
+    static constexpr bool is_ping_command(int command) noexcept { return command == COMMAND_PING::ID; }
+
     explicit p2p_connection_context_t(bool is_ping = false)
       : peer_id(0),
         support_flags(0),
@@ -122,6 +129,36 @@ namespace nodetool
     bool m_in_timedsync;
     bool is_ping;
     std::set<epee::net_utils::network_address> sent_addresses;
+  };
+
+  // IPv4 /24 or native IPv6 /32 used to group pending pingbacks.
+  using peer_group = boost::variant<uint32_t, std::array<unsigned char, 4>>;
+
+  class pending_pingbacks
+  {
+  public:
+    class slot
+    {
+      friend class pending_pingbacks;
+      const epee::net_utils::network_address m_host;
+      const boost::optional<peer_group> m_group;
+      std::atomic<bool> m_active{true};
+
+    public:
+      slot(const epee::net_utils::network_address& host, const boost::optional<peer_group>& group)
+        : m_host(host), m_group(group) {}
+      void release() noexcept { m_active = false; }
+    };
+
+    std::shared_ptr<slot> reserve(const epee::net_utils::network_address& host);
+    void stop();
+
+  private:
+    static constexpr std::size_t max_per_group = 4;
+    epee::critical_section m_lock;
+    // Callbacks own the slots and can outlive the node during shutdown.
+    std::array<std::weak_ptr<slot>, 64> m_slots;
+    bool m_stopped = false;
   };
 
   template<class t_payload_net_handler>
@@ -176,9 +213,7 @@ namespace nodetool
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -198,9 +233,7 @@ namespace nodetool
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -219,9 +252,7 @@ namespace nodetool
       net::socks::endpoint m_proxy_address;
       std::atomic<unsigned int> m_current_number_of_out_peers;
       std::atomic<unsigned int> m_current_number_of_in_peers;
-      boost::shared_mutex m_seed_nodes_lock;
       bool m_can_pingback;
-      bool m_seed_nodes_initialized;
 
     private:
       void set_config_defaults() noexcept
@@ -251,7 +282,6 @@ namespace nodetool
         m_offline(false),
         is_closing(false),
         m_network_id(),
-        m_enable_dns_seed_nodes(true),
         max_connections(1)
     {}
     virtual ~node_server();
@@ -295,13 +325,6 @@ namespace nodetool
     virtual void clear_used_stripe_peers();
 
   private:
-    const std::vector<std::string> m_seed_nodes_list =
-    { "seeds.moneroseeds.se"
-    , "seeds.moneroseeds.ae.org"
-    , "seeds.moneroseeds.ch"
-    , "seeds.moneroseeds.li"
-    };
-
     bool islimitup=false;
     bool islimitdown=false;
 
@@ -383,9 +406,8 @@ namespace nodetool
     bool is_addr_recently_failed(const epee::net_utils::network_address& addr);
     bool is_priority_node(const epee::net_utils::network_address& na);
     std::set<std::string> get_ip_seed_nodes() const;
-    std::set<std::string> get_dns_seed_nodes();
-    std::set<std::string> get_seed_nodes(epee::net_utils::zone);
-    bool connect_to_seed(epee::net_utils::zone);
+    std::set<std::string> get_seed_nodes(epee::net_utils::zone) const;
+    bool connect_to_seed(const network_zone& zone);
 
     template <class Container>
     bool connect_to_peerlist(const Container& peers);
@@ -468,7 +490,6 @@ namespace nodetool
 
     std::list<epee::net_utils::network_address>   m_priority_peers;
     std::vector<epee::net_utils::network_address> m_exclusive_peers;
-    std::atomic_flag m_fallback_seed_nodes_added;
     std::vector<nodetool::peerlist_entry> m_command_line_peers;
     uint64_t m_peer_livetime;
     //keep connections to initiate some interactions
@@ -485,6 +506,7 @@ namespace nodetool
     added. `std::map::operator[]` WILL insert! */
     std::map<epee::net_utils::zone, network_zone> m_network_zones;
 
+    pending_pingbacks m_pending_pingbacks;
 
     std::map<std::string, time_t> m_conn_fails_cache;
     epee::critical_section m_conn_fails_cache_lock;
@@ -504,7 +526,6 @@ namespace nodetool
 
     epee::net_utils::ssl_support_t m_ssl_support;
 
-    bool m_enable_dns_seed_nodes;
     bool m_enable_dns_blocklist;
 
     uint32_t max_connections;

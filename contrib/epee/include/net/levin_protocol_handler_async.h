@@ -263,7 +263,7 @@ public:
     }
     virtual void reset_timer()
     {
-      if (m_command == connection_context::handshake_command())
+      if (m_command == connection_context::handshake_command() || connection_context::is_ping_command(m_command))
         return;
       boost::system::error_code ignored_ec;
       if (!m_cancel_timer_called && m_timer.cancel(ignored_ec) > 0)
