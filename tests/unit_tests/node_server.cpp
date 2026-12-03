@@ -88,7 +88,8 @@ public:
   virtual bool is_synchronized() const final { return true; }
   void on_synchronized(){}
   void safesyncmode(const bool){}
-  virtual uint64_t get_current_blockchain_height() const final {return 1;}
+  uint64_t current_height = 1;
+  virtual uint64_t get_current_blockchain_height() const final {return current_height;}
   void set_target_blockchain_height(uint64_t) {}
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
@@ -172,6 +173,8 @@ namespace
       return false;
     }
 
+    bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const { return have_block(id, where); }
+
     bool get_block_by_hash(const crypto::hash& id, cryptonote::block& block, bool *orphan = NULL) const
     {
       ++block_lookups;
@@ -229,6 +232,31 @@ namespace
     const bool accepted = handler.process_payload_sync_data(data, context, initial);
     return {accepted, context.m_state, p2p.fail_score};
   }
+}
+
+TEST(cryptonote_protocol_handler, pending_request_timeout_grace)
+{
+  test_core core;
+  known_top_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<test_core> handler{core, &p2p};
+  cryptonote::cryptonote_connection_context context;
+  constexpr auto response = cryptonote::NOTIFY_RESPONSE_GET_OBJECTS::ID;
+  context.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+  context.m_expect_response = response;
+  context.m_last_request_time = boost::posix_time::microsec_clock::universal_time() - boost::posix_time::minutes(1);
+  const auto timeout = [&] {
+    ++context.m_callback_request_count;
+    context.m_idle_peer_notification = true;
+    return handler.on_callback(context);
+  };
+
+  ASSERT_TRUE(timeout());
+  ASSERT_FALSE(context.m_last_request_timeout.is_not_a_date_time());
+  EXPECT_EQ(context.m_expect_response, response);
+  EXPECT_EQ(context.m_score, 0);
+  context.m_last_request_timeout = context.m_last_request_time;
+  EXPECT_FALSE(timeout());
+  EXPECT_EQ(p2p.fail_score, 5u);
 }
 
 TEST(cryptonote_protocol_handler, known_top_height_matches_main_chain)
@@ -1916,7 +1944,7 @@ TEST(node_server, race_condition)
     }
     bool process_payload_sync_data(const payload_t &payload, contexts::p2p &context, bool is_inital) {
       context.m_state = context_t::state_normal;
-      context.m_needed_objects.resize(512 * 1024);
+      context.m_expected_heights.resize(512 * 1024);
       {
         unique_lock_t guard(lock);
         ++counter;
@@ -2156,6 +2184,59 @@ namespace
     static_cast<epee::net_utils::connection_context_base&>(context) =
       epee::net_utils::connection_context_base{id, address, false, false};
   }
+}
+
+static void check_standby_peer_retries_missing_fork_suffix(uint64_t chain_height)
+{
+  known_top_test_core core;
+  target_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<known_top_test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+  cryptonote::cryptonote_connection_context owner, standby;
+  set_test_address(owner, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, 1));
+  set_test_address(standby, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, 2));
+  p2p.connections = {&owner, &standby};
+
+  const auto prefix = crypto::rand<crypto::hash>();
+  const auto next = crypto::rand<crypto::hash>();
+  const auto last = crypto::rand<crypto::hash>();
+  core.target_height = 6;
+  for (auto* peer : p2p.connections)
+  {
+    peer->m_state = cryptonote::cryptonote_connection_context::state_standby;
+    peer->m_callback_request_count = 1;
+    peer->m_expected_heights = {core.main_top, prefix, next};
+    peer->m_next_needed_offset = 1;
+  }
+  owner.m_expected_heights.push_back(last);
+  owner.m_remote_blockchain_height = core.target_height;
+  owner.m_last_response_height = 3;
+  standby.m_remote_blockchain_height = 3;
+  standby.m_last_response_height = 2;
+
+  ASSERT_TRUE(handler.on_callback(owner));
+  ASSERT_EQ(owner.m_requested_objects.size(), 3u);
+  ASSERT_TRUE(handler.on_callback(standby));
+  ASSERT_EQ(standby.m_state, cryptonote::cryptonote_connection_context::state_standby);
+  EXPECT_TRUE(standby.m_requested_objects.empty());
+
+  core.current_height = chain_height;
+  core.alt_top = prefix;
+  handler.get_block_queue().foreach([](const cryptonote::block_queue::span &span) {
+    span.time -= boost::posix_time::minutes(1);
+    return true;
+  });
+  ++standby.m_callback_request_count;
+  ASSERT_TRUE(handler.on_callback(standby));
+  EXPECT_EQ(standby.m_expect_height, 2u);
+  EXPECT_EQ(standby.m_requested_objects.size(), 1u);
+  EXPECT_EQ(standby.m_requested_objects.count(next), 1u);
+}
+
+TEST(cryptonote_protocol_handler, standby_peer_retries_missing_fork_suffix)
+{
+  check_standby_peer_retries_missing_fork_suffix(1);
+  check_standby_peer_retries_missing_fork_suffix(5);
 }
 
 TEST(cryptonote_protocol_handler, hidden_peer_retains_target_but_restores_safe_sync)

@@ -154,9 +154,21 @@ namespace cryptonote
     //----------------------------------------------------------------------------------
     //bool get_payload_sync_data(HANDSHAKE_DATA::request& hshd, cryptonote_connection_context& context);
     bool should_drop_connection(cryptonote_connection_context& context, uint32_t next_stripe);
-    bool request_missing_objects(cryptonote_connection_context& context, bool check_having_blocks, bool force_next_span = false);
+    void send_initial_chain_request(cryptonote_connection_context& context);
+    void send_chain_request(cryptonote_connection_context& context, NOTIFY_REQUEST_CHAIN::request& request);
+    enum class peer_rotation { none, outgoing, flush_spans };
+    bool request_missing_objects(cryptonote_connection_context& context, bool force_next_span, peer_rotation rotation = peer_rotation::none);
     bool on_connection_synchronized();
+    bool can_serve_block(cryptonote_connection_context& context, uint64_t height) const;
+    struct span_request
+    {
+      block_queue::scheduled_span scheduled, last_request;
+      uint64_t height;
+      size_t nblocks; // zero when the peer needs to refresh its chain history
+    };
+    boost::optional<span_request> get_span_request(cryptonote_connection_context& context, size_t max_blocks) const;
     bool should_download_next_span(cryptonote_connection_context& context, bool standby);
+    bool should_retry_span(cryptonote_connection_context& context, bool standby, const block_queue::scheduled_span &scheduled);
     bool should_ask_for_pruned_data(cryptonote_connection_context& context, uint64_t first_block_height, uint64_t nblocks, bool check_block_weights) const;
     void drop_connection(cryptonote_connection_context &context, bool add_fail, bool flush_all_spans);
     void drop_connection_with_score(cryptonote_connection_context &context, unsigned int score, bool flush_all_spans);
