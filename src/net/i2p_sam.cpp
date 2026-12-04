@@ -35,12 +35,9 @@
 #include <boost/asio/write.hpp>
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/read.hpp>
-#include <boost/filesystem/operations.hpp>
-#include <boost/filesystem/path.hpp>
 #include <array>
 #include <cctype>
 #include <string>
-#include <fstream>
 
 #include "misc_log_ex.h"
 #include "scope_guard.h"
@@ -149,6 +146,7 @@ namespace sam
     static constexpr const std::chrono::seconds COMMAND_TIMEOUT{P2P_DEFAULT_I2P_SAM_CONNECT_TIMEOUT};
 
     static bool has_prefix(std::string_view line, std::string_view prefix);
+    static std::string key_file_path(const std::string& data_dir);
 
     const boost::system::error_category& error_category() noexcept
     {
@@ -173,7 +171,9 @@ namespace sam
         , reconnect_timer_(socket_.get_executor())
         , reconnect_delay_(RECONNECT_DELAY)
         , accept_inbound_(accept_inbound)
-    {}
+    {
+        set_session_id(random_session_id());
+    }
 
     //! Strip characters that SAM bridges may include with CRLF line endings
     static void strip_newlines(std::string& line)
@@ -299,8 +299,13 @@ namespace sam
 
         if (has_prefix(line, "STREAM STATUS"))
         {
+            // e.g. Java I2P reports a router restart after it has already accepted
             const auto status = parse_stream_status(line);
-            if (status) return done(status);
+            if (status)
+            {
+                log_router_message(line, status);
+                return done(status);
+            }
             return done(make_error_code(error::parse_failed));
         }
 
@@ -314,6 +319,16 @@ namespace sam
         remote_peer_ = destination_to_address(line);
         stream_accept_listening_ = false;
         next_state({});
+    }
+
+    void client::log_router_message(std::string_view line, const boost::system::error_code result) const
+    {
+        const std::string message = get_message(line);
+        if (message.empty()) return;
+
+        // A failed connect is routine; the peer may simply be offline
+        if (state_ == state::stream_connect) MDEBUG("I2P router replied " << result.message() << ": " << message);
+        else MWARNING("I2P router replied " << result.message() << ": " << message);
     }
 
     void client::handle_write(boost::system::error_code ec)
@@ -333,7 +348,11 @@ namespace sam
         strip_newlines(line);
 
         auto result = parse_result(line);
-        if (result) return done(result);
+        if (result)
+        {
+            log_router_message(line, result);
+            return done(result);
+        }
 
         next_state({});
     }
@@ -431,6 +450,8 @@ namespace sam
 
     void control_socket::async_reconnect(const bool keep_session)
     {
+        if (stopped_) return;
+
         const auto self = shared_from_this();
 
         reconnect_timer_.cancel();
@@ -442,6 +463,13 @@ namespace sam
         if (!keep_session)
         {
             session_socket_.close(ec);
+
+            // A lost session may linger in the router. With a new ID, i2pd would share the
+            // persistent destination with it, then stop it when the old session closes; the same
+            // ID gets `DUPLICATED_ID` (retried) instead. Only the transient outbound session can
+            // switch IDs. A pending `SESSION CREATE` always keeps its ID.
+            if (session_established_ && !accept_inbound_)
+                set_session_id(random_session_id());
             session_established_ = false;
         }
 
@@ -462,13 +490,41 @@ namespace sam
             }));
     }
 
-    void control_socket::reconnect_after_error()
+    void control_socket::reconnect_after_error(const boost::system::error_code ec)
     {
         if (stopped_) return;
 
+        // Retrying would only send the same key again.
+        if (accept_inbound_ && state_ == state::session_create && ec == make_error_code(error::invalid_key))
+        {
+            MERROR("I2P router rejected the destination key in " << key_file_path(data_dir_) << "; I2P SAM inbound session stopped until restart");
+            stopped_ = true;
+            return;
+        }
 
         // An outbound-only session has no accept loop to retry.
         async_reconnect(accept_inbound_ && session_established_);
+    }
+
+    std::future<void> control_socket::async_stop()
+    {
+        const auto self = shared_from_this();
+        auto closed = std::make_shared<std::promise<void>>();
+        std::future<void> result = closed->get_future();
+        boost::asio::dispatch(strand_, [self, this, closed]()
+        {
+            stopped_ = true;
+            ++generation_;
+            session_established_ = false;
+            reconnect_timer_.cancel();
+            deadline_.cancel();
+
+            boost::system::error_code ec;
+            socket_.close(ec);
+            session_socket_.close(ec);
+            closed->set_value();
+        });
+        return result;
     }
 
     void control_socket::connect_now()
@@ -608,6 +664,48 @@ namespace sam
         return {};
     }
 
+    std::string get_message(std::string_view line)
+    {
+        static constexpr const std::string_view key{" MESSAGE="};
+
+        const std::size_t pos = line.find(key);
+        if (pos == std::string_view::npos) return {};
+
+        const std::string_view value = line.substr(pos + key.size());
+        if (value.empty() || value.front() != '"')
+        {
+            // i2pd sends unquoted multi-word messages; stop at the next `KEY=` parameter
+            const auto is_parameter = [](std::string_view word)
+            {
+                const std::size_t equals = word.find('=');
+                if (equals == 0 || equals == std::string_view::npos) return false;
+                for (std::size_t i = 0; i < equals; ++i)
+                {
+                    const unsigned char c = word[i];
+                    if (!std::isalnum(c) && c != '_') return false;
+                }
+                return true;
+            };
+
+            for (std::size_t space = value.find(' '); space != std::string_view::npos;)
+            {
+                const std::size_t word = value.find_first_not_of(' ', space);
+                if (word == std::string_view::npos || is_parameter(value.substr(word, value.find(' ', word) - word)))
+                    return std::string{value.substr(0, space)};
+                space = value.find(' ', word);
+            }
+            return std::string{value};
+        }
+
+        std::string out;
+        for (std::size_t i = 1; i < value.size() && value[i] != '"'; ++i)
+        {
+            if (value[i] == '\\' && i + 1 < value.size()) ++i;
+            out.push_back(value[i]);
+        }
+        return out;
+    }
+
     boost::system::error_code parse_result_code(std::string_view line)
     {
         std::string result;
@@ -715,7 +813,15 @@ namespace sam
 
     void client::set_session_id(const std::string& id)
     {
-        session_id_ = sanitize_private_key(id);
+        std::string sanitized = sanitize_private_key(id);
+        const std::lock_guard<std::mutex> lock{session_id_lock_};
+        session_id_ = std::move(sanitized);
+    }
+
+    std::string client::session_id() const
+    {
+        const std::lock_guard<std::mutex> lock{session_id_lock_};
+        return session_id_;
     }
 
     bool client::set_connect_command(const net::i2p_address& address)
@@ -761,18 +867,40 @@ namespace sam
 
     static std::string key_file_path(const std::string& data_dir)
     {
-        return (boost::filesystem::path(data_dir) / "i2p_private_key").string();
+        // Not `boost::filesystem::path`, which uses the ANSI code page on Windows
+        std::string path = data_dir;
+#ifdef _WIN32
+        if (!path.empty() && path.back() != '\\' && path.back() != '/')
+            path.push_back('\\');
+#else
+        if (!path.empty() && path.back() != '/')
+            path.push_back('/');
+#endif
+        return path + "i2p_private_key";
     }
 
     bool private_key_from_file(const std::string& data_dir, std::string& private_key)
     {
         const std::string key_path = key_file_path(data_dir);
 
-        if (!epee::file_io_utils::is_file_exist(key_path))
+        bool exists = false;
+        const std::error_code exists_ec = tools::file_exists(key_path, exists);
+        if (exists_ec)
+        {
+            // rather than replace a key that may be there
+            MERROR("Failed to check for I2P destination key " << key_path << ": " << exists_ec.message());
+            return false;
+        }
+        if (!exists)
         {
             private_key.clear();
             return true;
         }
+
+        // A key saved by an older version, or copied in by hand, may be readable by other users
+        const std::error_code secure_ec = tools::secure_private_file(key_path);
+        if (secure_ec)
+            MWARNING("Failed to restrict access to I2P destination key " << key_path << " to the current user (" << secure_ec.message() << "); using it anyway");
 
         std::string loaded_key{};
         if (!epee::file_io_utils::load_file_to_string(key_path, loaded_key))
@@ -791,21 +919,10 @@ namespace sam
     {
         const std::string key_path = key_file_path(data_dir);
 
-        if (!epee::file_io_utils::is_file_exist(key_path))
-            std::ofstream{key_path, std::ios_base::binary | std::ios_base::out};
-
-        boost::system::error_code ec;
-        boost::filesystem::permissions(key_path, boost::filesystem::owner_read | boost::filesystem::owner_write, ec);
+        const std::error_code ec = tools::save_private_file(key_path, private_key);
         if (ec)
         {
-            MERROR("Failed to set permissions for I2P destination key file: " << ec.message());
-            boost::filesystem::remove(key_path, ec);
-            return false;
-        }
-
-        if (!epee::file_io_utils::save_string_to_file(key_path, private_key))
-        {
-            MERROR("Failed to save I2P destination key to " << key_path);
+            MERROR("Failed to save I2P destination key to " << key_path << ": " << ec.message());
             return false;
         }
 
