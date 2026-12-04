@@ -882,6 +882,7 @@ static void get_output_proposal_janus_attack_v1(const JanusAttackProposalV1 &pro
 TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_NOT_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_main = bob.cryptonote_address();
     const CarrotDestinationV1 bob_subaddr = bob.subaddress({{2, 4}});
@@ -935,7 +936,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_NOT_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -957,7 +958,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_NOT_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_main,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -967,6 +968,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_NOT_in_d_e)
 TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_main = bob.cryptonote_address();
     const CarrotDestinationV1 bob_subaddr = bob.subaddress({{2, 4}});
@@ -1020,7 +1022,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -1042,7 +1044,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_main,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -1052,6 +1054,7 @@ TEST(carrot_core, janus_protection_non_coinbase_main_sub_readjust_in_d_e)
 TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_NOT_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_main = bob.cryptonote_address();
     const CarrotDestinationV1 bob_subaddr = bob.subaddress({{2, 4}});
@@ -1105,7 +1108,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_NOT_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -1127,7 +1130,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_NOT_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_subaddr,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -1137,6 +1140,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_NOT_in_d_e)
 TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_main = bob.cryptonote_address();
     const CarrotDestinationV1 bob_subaddr = bob.subaddress({{2, 4}});
@@ -1190,7 +1194,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -1212,7 +1216,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_subaddr,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -1222,6 +1226,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_main_readjust_in_d_e)
 TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_NOT_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_subaddr1 = bob.subaddress({{4, 2}});
     const CarrotDestinationV1 bob_subaddr2 = bob.subaddress({{2, 4}});
@@ -1275,7 +1280,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_NOT_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -1297,7 +1302,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_NOT_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_subaddr1,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -1307,6 +1312,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_NOT_in_d_e)
 TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_in_d_e)
 {
     const crypto::key_image tx_first_key_image = mock::gen_key_image();
+    const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
 
     const CarrotDestinationV1 bob_subaddr1 = bob.subaddress({{4, 2}});
     const CarrotDestinationV1 bob_subaddr2 = bob.subaddress({{2, 4}});
@@ -1360,7 +1366,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_in_d_e)
         output_enote.enote.onetime_address));
 
     EXPECT_FALSE(verify_carrot_normal_janus_protection_to_mock_keys(
-        carrot::make_carrot_input_context(tx_first_key_image),
+        input_context,
         nominal_address_spend_pubkey,
         bob,
         output_enote.enote.enote_ephemeral_pubkey,
@@ -1382,7 +1388,7 @@ TEST(carrot_core, janus_protection_non_coinbase_sub_sub_readjust_in_d_e)
     EXPECT_FALSE(try_scan_carrot_enote_external_sender(output_enote.enote,
         encrypted_payment_id,
         bob_subaddr1,
-        s_sender_receiver,
+        get_enote_ephemeral_privkey(proposal.normal, input_context),
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
@@ -2530,8 +2536,7 @@ TEST(carrot_core, sender_scan_main_address)
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
-        recovered_amount_blinding_factor,
-        /*check_pid=*/true));
+        recovered_amount_blinding_factor));
     ASSERT_EQ(payment_proposal.amount, recovered_amount);
     ASSERT_TRUE(bob.can_open_fcmp_onetime_address(payment_proposal.destination.address_spend_pubkey,
         sender_extension_g,
@@ -2565,8 +2570,7 @@ TEST(carrot_core, sender_scan_subaddress)
         sender_extension_g,
         sender_extension_t,
         recovered_amount,
-        recovered_amount_blinding_factor,
-        /*check_pid=*/true));
+        recovered_amount_blinding_factor));
     ASSERT_EQ(payment_proposal.amount, recovered_amount);
     ASSERT_TRUE(bob.can_open_fcmp_onetime_address(payment_proposal.destination.address_spend_pubkey,
         sender_extension_g,

@@ -151,6 +151,13 @@ bool try_scan_carrot_coinbase_enote_sender(
     crypto::secret_key &sender_extension_g_out,
     crypto::secret_key &sender_extension_t_out)
 {
+    // verify that d_e corresponds to D_e
+    crypto::x25519_pubkey recomputed_enote_ephemeral_pubkey;
+    make_carrot_enote_ephemeral_pubkey_cryptonote(enote_ephemeral_privkey,
+        recomputed_enote_ephemeral_pubkey);
+    if (recomputed_enote_ephemeral_pubkey != enote.enote_ephemeral_pubkey)
+        return false;
+
     // s_sr = d_e ConvertPointE(K^j_v)
     crypto::x25519_pubkey s_sender_receiver;
     if (!try_make_carrot_shared_key_sender(enote_ephemeral_privkey,
@@ -216,8 +223,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     crypto::secret_key &sender_extension_g_out,
     crypto::secret_key &sender_extension_t_out,
     xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid)
+    crypto::secret_key &amount_blinding_factor_out)
 {
     const crypto::secret_key enote_ephemeral_privkey = get_enote_ephemeral_privkey_sender(anchor_norm,
         destination,
@@ -230,8 +236,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
         sender_extension_g_out,
         sender_extension_t_out,
         amount_out,
-        amount_blinding_factor_out,
-        check_pid);
+        amount_blinding_factor_out);
 }
 //-------------------------------------------------------------------------------------------------------------------
 bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
@@ -241,9 +246,18 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     crypto::secret_key &sender_extension_g_out,
     crypto::secret_key &sender_extension_t_out,
     xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid)
+    crypto::secret_key &amount_blinding_factor_out)
 {
+    // verify that d_e corresponds to D_e
+    crypto::x25519_pubkey recomputed_enote_ephemeral_pubkey;
+    if (!try_make_carrot_enote_ephemeral_pubkey(enote_ephemeral_privkey,
+            destination.address_spend_pubkey,
+            destination.is_subaddress,
+            recomputed_enote_ephemeral_pubkey))
+        return false;
+    if (recomputed_enote_ephemeral_pubkey != enote.enote_ephemeral_pubkey)
+        return false;
+
     // s_sr = d_e ConvertPointE(K^j_v)
     crypto::x25519_pubkey s_sender_receiver;
     if (!try_make_carrot_shared_key_sender(enote_ephemeral_privkey,
@@ -251,27 +265,6 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
             s_sender_receiver))
         return false;
 
-    return try_scan_carrot_enote_external_sender(enote,
-        encrypted_payment_id,
-        destination,
-        s_sender_receiver,
-        sender_extension_g_out,
-        sender_extension_t_out,
-        amount_out,
-        amount_blinding_factor_out,
-        check_pid);
-}
-//-------------------------------------------------------------------------------------------------------------------
-bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
-    const std::optional<encrypted_payment_id_t> &encrypted_payment_id,
-    const CarrotDestinationV1 &destination,
-    const crypto::x25519_pubkey &s_sender_receiver,
-    crypto::secret_key &sender_extension_g_out,
-    crypto::secret_key &sender_extension_t_out,
-    xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid)
-{
     crypto::public_key recovered_address_spend_pubkey;
     payment_id_t recovered_payment_id;
     janus_anchor_t recovered_janus_anchor;
@@ -290,6 +283,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     if (recovered_address_spend_pubkey != destination.address_spend_pubkey)
         return false;
 
+    const bool is_integrated = destination.payment_id != null_payment_id;
     if (!verify_carrot_normal_janus_protection(
             make_carrot_input_context(enote.tx_first_key_image),
             destination.address_spend_pubkey,
@@ -299,7 +293,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
             recovered_janus_anchor,
             recovered_payment_id))
         return false;
-    else if (check_pid && recovered_payment_id != destination.payment_id)
+    else if (is_integrated && recovered_payment_id != destination.payment_id)
         return false;
 
     return true;

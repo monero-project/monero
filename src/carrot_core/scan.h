@@ -131,8 +131,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     crypto::secret_key &sender_extension_g_out,
     crypto::secret_key &sender_extension_t_out,
     xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid = true);
+    crypto::secret_key &amount_blinding_factor_out);
 bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     const std::optional<encrypted_payment_id_t> &encrypted_payment_id,
     const CarrotDestinationV1 &destination,
@@ -140,17 +139,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     crypto::secret_key &sender_extension_g_out,
     crypto::secret_key &sender_extension_t_out,
     xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid = true);
-bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
-    const std::optional<encrypted_payment_id_t> &encrypted_payment_id,
-    const CarrotDestinationV1 &destination,
-    const crypto::x25519_pubkey &s_sender_receiver,
-    crypto::secret_key &sender_extension_g_out,
-    crypto::secret_key &sender_extension_t_out,
-    xmr_amount &amount_out,
-    crypto::secret_key &amount_blinding_factor_out,
-    const bool check_pid = true);
+    crypto::secret_key &amount_blinding_factor_out);
 bool try_scan_carrot_enote_external_receiver(const CarrotEnoteV1 &enote,
     const std::optional<encrypted_payment_id_t> &encrypted_payment_id,
     const crypto::x25519_pubkey &s_sender_receiver,
