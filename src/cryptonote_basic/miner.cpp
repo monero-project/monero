@@ -46,13 +46,13 @@
 #include <boost/filesystem.hpp>
 
 #ifdef __APPLE__
-  #include <sys/times.h>
-  #include <IOKit/IOKitLib.h>
-  #include <IOKit/ps/IOPSKeys.h>
-  #include <IOKit/ps/IOPowerSources.h>
-  #include <mach/mach_host.h>
-  #include <AvailabilityMacros.h>
   #include <TargetConditionals.h>
+  #include <sys/times.h>
+  #include <mach/mach_host.h>
+  #include <pthread/qos.h>
+  #if TARGET_OS_OSX
+    #include <IOKit/ps/IOPowerSources.h>
+  #endif
 #elif defined(__linux__)
   #include <unistd.h>
   #include <sys/resource.h>
@@ -100,6 +100,16 @@ namespace cryptonote
     const command_line::arg_descriptor<uint64_t>    arg_bg_mining_min_idle_interval_seconds =  {"bg-mining-min-idle-interval", "Specify min lookback interval in seconds for determining idle state", miner::BACKGROUND_MINING_DEFAULT_MIN_IDLE_INTERVAL_IN_SECONDS, true};
     const command_line::arg_descriptor<uint16_t>     arg_bg_mining_idle_threshold_percentage =  {"bg-mining-idle-threshold", "Specify minimum avg idle percentage over lookback interval", miner::BACKGROUND_MINING_DEFAULT_IDLE_THRESHOLD_PERCENTAGE, true};
     const command_line::arg_descriptor<uint16_t>     arg_bg_mining_miner_target_percentage =  {"bg-mining-miner-target", "Specify maximum percentage cpu use by miner(s)", miner::BACKGROUND_MINING_DEFAULT_MINING_TARGET_PERCENTAGE, true};
+
+    // On macOS, background QoS keeps background mining on efficiency cores
+    void set_background_qos([[maybe_unused]] bool background)
+    {
+#ifdef __APPLE__
+      const int ret = pthread_set_qos_class_self_np(background ? QOS_CLASS_BACKGROUND : QOS_CLASS_DEFAULT, 0);
+      if (ret != 0)
+        MWARNING("Failed to set miner thread QoS class: " << strerror(ret));
+#endif
+    }
   }
 
 
@@ -525,6 +535,7 @@ namespace cryptonote
   {
     const uint32_t th_local_index = m_thread_index++; // atomically increment, getting value before increment
     bool rx_set = false;
+    bool background_qos = false;
 
     MLOG_SET_THREAD_NAME(std::string("[miner ") + std::to_string(th_local_index) + "]");
     MGINFO("Miner thread was started ["<< th_local_index << "]");
@@ -584,10 +595,19 @@ namespace cryptonote
         rx_set = true;
       }
 
+      if (m_is_background_mining_enabled && !background_qos)
+      {
+        set_background_qos(true);
+        background_qos = true;
+      }
+
       m_gbh(b, height, NULL, tools::get_max_concurrency(), h);
 
       if(check_hash(h, local_diff))
       {
+        if (background_qos)
+          set_background_qos(false);
+
         //we lucky!
         ++m_config.current_extra_message_index;
         MGINFO_GREEN("Found block " << get_block_hash(b) << " at height " << height << " for difficulty: " << local_diff);
@@ -601,6 +621,9 @@ namespace cryptonote
           if (!m_config_folder_path.empty())
             epee::serialization::store_t_to_json_file(m_config, m_config_folder_path + "/" + MINER_CONFIG_FILE_NAME);
         }
+
+        if (background_qos)
+          set_background_qos(true);
       }
       nonce+=m_threads_total;
       ++m_hashes;
@@ -981,12 +1004,12 @@ namespace cryptonote
         return boost::logic::tribool(power_status.ACLineStatus != 1);
     	}
 
-    #elif defined(__APPLE__) 
-      
-      #if TARGET_OS_MAC && (!defined(MAC_OS_X_VERSION_MIN_REQUIRED) || MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_7)
+    #elif defined(__APPLE__)
+
+      #if TARGET_OS_OSX
         return boost::logic::tribool(IOPSGetTimeRemainingEstimate() != kIOPSTimeRemainingUnlimited);
       #else
-        // iOS or OSX <10.7
+        // IOKit power source APIs are only available on macOS
         return boost::logic::tribool(boost::logic::indeterminate);
       #endif
 
