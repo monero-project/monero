@@ -159,7 +159,7 @@ std::variant<CarrotPaymentProposalV1, CarrotPaymentProposalSelfSendV1, std::null
         };
     }
 
-    CARROT_THROW(std::invalid_argument, "unrecognized additional output type");
+    CARROT_THROW(carrot_logic_error, "unrecognized additional output type");
 }
 //-------------------------------------------------------------------------------------------------------------------
 void get_output_enote_proposals(const std::vector<CarrotPaymentProposalV1> &normal_payment_proposals,

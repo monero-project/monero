@@ -41,7 +41,7 @@ set(carrot_core_sources
   scan.cpp
   scan_unsafe.cpp)
 
-monero_find_all_headers(carrot_core_headers, "${CMAKE_CURRENT_SOURCE_DIR}")
+monero_find_all_headers(carrot_core_headers "${CMAKE_CURRENT_SOURCE_DIR}")
 
 monero_add_library(carrot_core
   ${carrot_core_sources}

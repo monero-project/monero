@@ -61,7 +61,7 @@ void make_carrot_partial_spend_pubkey(const crypto::secret_key &k_prove_spend,
     crypto::public_key &partial_spend_pubkey_out);
 /**
  * @brief Derive view-balance secret, for viewing all balance information
- *   s_vb = H_n[s_m]()
+ *   s_vb = H_32[s_m]()
  * @param s_master s_m
  * @param[out] s_view_balance_out s_vb
  */

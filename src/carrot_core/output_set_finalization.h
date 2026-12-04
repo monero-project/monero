@@ -61,7 +61,7 @@ enum class AdditionalOutputType
  * @param need_change_output whether an additional change output needs to be included for balance
  * @param have_payment_type_selfsend true if the enote set has a selfsend enote with enote_type="payment"
  * @return AdditionalOutputType if need an additional enote, else std::nullopt
- * @throw std::runtime_error if the output set is in a state where it cannot be finalized
+ * @throw carrot_logic_error if the output set is in a state where it cannot be finalized
  */
 std::optional<AdditionalOutputType> get_additional_output_type(const size_t num_outgoing,
     const size_t num_selfsend,
@@ -76,7 +76,7 @@ std::optional<AdditionalOutputType> get_additional_output_type(const size_t num_
  * @param change_address_spend_pubkey K^j_s of our change address
  * @param change_address_is_subaddress whether change address is a subaddress
  * @return an output proposal if need an additional enote, else none
- * @throw std::runtime_error if the output set is in a state where it cannot be finalized
+ * @throw carrot_logic_error if the output set is in a state where it cannot be finalized
  */
 std::variant<CarrotPaymentProposalV1, CarrotPaymentProposalSelfSendV1, std::nullopt_t> get_additional_payment_proposal(
     const size_t num_outgoing,
@@ -96,7 +96,7 @@ std::variant<CarrotPaymentProposalV1, CarrotPaymentProposalSelfSendV1, std::null
  * @param[out] encrypted_payment_id_out pid_enc
  * @param[out] payment_proposal_order_out (is self-send, payment idx) pairs which specify order of proposals,
  *                                        converted to output enotes (OPTIONAL)
- * throw: std::runtime_error if the payment proposals do not represent a valid tx output set, or if no devices
+ * @throw carrot_logic_error if the payment proposals do not represent a valid tx output set, or if no devices
  */
 void get_output_enote_proposals(const std::vector<CarrotPaymentProposalV1> &normal_payment_proposals,
     const std::vector<CarrotPaymentProposalSelfSendV1> &selfsend_payment_proposals,
@@ -111,7 +111,7 @@ void get_output_enote_proposals(const std::vector<CarrotPaymentProposalV1> &norm
  * @param normal_payment_proposals -
  * @param block_index -
  * @param[out] output_coinbase_enotes_out -
- * @throw std::runtime_error if the payment proposals do not represent a valid tx output set, or if no devices
+ * @throw carrot_logic_error if the payment proposals do not represent a valid tx output set, or if no devices
  */
 void get_coinbase_output_enotes(const std::vector<CarrotPaymentProposalV1> &normal_payment_proposals,
     const uint64_t block_index,

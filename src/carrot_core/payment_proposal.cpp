@@ -201,10 +201,13 @@ crypto::secret_key get_enote_ephemeral_privkey(const CarrotPaymentProposalSelfSe
         std::logic_error, "Other payment proposal in a 2-out tx may not be both normal, and a self-send");
     if (other_normal_payment_proposal)
     {
-        CARROT_CHECK_AND_THROW(!proposal.enote_ephemeral_privkey.has_value(),
-            component_out_of_order, "Self-send in a 2-out tx with a normal may not have an enote ephemeral privkey");
-        return get_enote_ephemeral_privkey(*other_normal_payment_proposal,
-            make_carrot_input_context(tx_first_key_image));
+        const input_context_t input_context = make_carrot_input_context(tx_first_key_image);
+        const crypto::secret_key normal_enote_ephemeral_privkey = get_enote_ephemeral_privkey(
+            *other_normal_payment_proposal, input_context);
+        CARROT_CHECK_AND_THROW(!proposal.enote_ephemeral_privkey.has_value()
+                || proposal.enote_ephemeral_privkey.value() == normal_enote_ephemeral_privkey,
+            component_out_of_order, "Self-send in a 2-out tx with a normal has conflicting enote ephemeral privkey");
+        return normal_enote_ephemeral_privkey;
     }
 
     // resolve d_e b/t selfsend proposals
