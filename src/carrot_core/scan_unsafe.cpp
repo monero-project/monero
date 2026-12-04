@@ -150,6 +150,7 @@ bool try_scan_carrot_coinbase_enote_no_janus(
         input_context,
         enote.onetime_address);
 
+    memwipe(&s_sender_receiver_ctx, sizeof(s_sender_receiver_ctx));
     return true;
 }
 //-------------------------------------------------------------------------------------------------------------------
@@ -196,6 +197,7 @@ bool try_scan_carrot_enote_external_no_janus(const CarrotEnoteV1 &enote,
         input_context,
         enote.onetime_address);
 
+    memwipe(&s_sender_receiver_ctx, sizeof(s_sender_receiver_ctx));
     return true;
 }
 //-------------------------------------------------------------------------------------------------------------------

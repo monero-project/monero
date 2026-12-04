@@ -2759,7 +2759,7 @@ TEST(carrot_some_cats, main)
     constexpr const char MEMO[] = "Gud morning, JWD";
     ASSERT_LE(strlen(MEMO), sizeof(janus_anchor_t));
     janus_anchor_t memo_anchor;
-    strncpy(reinterpret_cast<char*>(&memo_anchor), MEMO, sizeof(janus_anchor_t));
+    memcpy(memo_anchor.bytes, MEMO, strlen(MEMO));
 
     RCTOutputEnoteProposal outgoing_enote;
     encrypted_payment_id_t encrypted_payment_id;

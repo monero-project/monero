@@ -159,7 +159,7 @@ bool try_scan_carrot_coinbase_enote_sender(
         return false;
 
     // s_sr = d_e ConvertPointE(K^j_v)
-    crypto::x25519_pubkey s_sender_receiver;
+    tools::scrubbed<crypto::x25519_pubkey> s_sender_receiver;
     if (!try_make_carrot_shared_key_sender(enote_ephemeral_privkey,
             destination.address_view_pubkey,
             s_sender_receiver))
@@ -259,7 +259,7 @@ bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
         return false;
 
     // s_sr = d_e ConvertPointE(K^j_v)
-    crypto::x25519_pubkey s_sender_receiver;
+    tools::scrubbed<crypto::x25519_pubkey> s_sender_receiver;
     if (!try_make_carrot_shared_key_sender(enote_ephemeral_privkey,
             destination.address_view_pubkey,
             s_sender_receiver))

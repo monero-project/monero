@@ -121,8 +121,6 @@ bool try_scan_carrot_coinbase_enote_receiver(
  * @param[out] amount_blinding_factor_out k_a
  * @param[out] payment_id_out pid
  * @return true iff the scan process succeeded
- *
- * warning: the _sender overloads cannot check for Janus protection on special enotes
  */
 bool try_scan_carrot_enote_external_sender(const CarrotEnoteV1 &enote,
     const std::optional<encrypted_payment_id_t> &encrypted_payment_id,

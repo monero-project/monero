@@ -614,7 +614,7 @@ bool try_recompute_carrot_amount_commitment(const crypto::hash &s_sender_receive
     const amount_commitment_t &amount_commitment,
     crypto::secret_key &amount_blinding_factor_out)
 {
-    // k_a' = H_n[s^ctx_sr](a', K^j_s', enote_type')
+    // k_a' = H_n[s^ctx_sr](a', K^j_s')
     make_carrot_amount_blinding_factor(s_sender_receiver_ctx,
         nominal_amount,
         nominal_address_spend_pubkey,

@@ -229,7 +229,7 @@ bool try_make_carrot_onetime_address(const crypto::public_key &address_spend_pub
     crypto::public_key &onetime_address_out);
 /**
  * @brief Derive blinding factor for enote's amount commitment C_a
- *   k_a = H_n[s^ctx_sr](a, K^j_s, enote_type)
+ *   k_a = H_n[s^ctx_sr](a, K^j_s)
  * @param s_sender_receiver_ctx s^ctx_sr
  * @param amount a
  * @param address_spend_pubkey K^j_s
@@ -402,7 +402,7 @@ bool try_recompute_carrot_amount_commitment(const crypto::hash &s_sender_receive
  * @param address_spend_pubkey K^j_s
  * @param amount_commitment C_a
  * @param[out] amount_out a' = a_enc XOR m_a
- * @param[out] amount_blinding_factor_out k_a' = H_n[s^ctx_sr](a', K^j_s', enote_type')
+ * @param[out] amount_blinding_factor_out k_a' = H_n[s^ctx_sr](a', K^j_s')
  * @return true if successfully recomputed the amount commitment (C_a ?= k_a' G + a' H)
  */
 bool try_get_carrot_amount(const crypto::hash &s_sender_receiver_ctx,

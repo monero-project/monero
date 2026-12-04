@@ -237,7 +237,7 @@ void get_output_enote_proposals(const std::vector<CarrotPaymentProposalV1> &norm
     const bool is_2out_selfsend = num_proposals == 2 && selfsend_payment_proposals.size() == 2;
     assert((num_proposals == 2) == (is_2out_normal ^ is_2out_selfsend));
 
-    // construct selfsend enotes, preferring internal enotes over special enotes when possible
+    // construct selfsend enotes
     for (size_t i = 0; i < num_selfsend_proposals; ++i)
     {
         const CarrotPaymentProposalSelfSendV1 &selfsend_payment_proposal = selfsend_payment_proposals.at(i);
