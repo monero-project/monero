@@ -1415,23 +1415,24 @@ namespace tools
     std::vector<uint8_t> extra;
 
     LOG_PRINT_L3("on_transfer starts");
+    if (!m_wallet) return not_open(er);
+    const fee_algorithm fee_algo = m_wallet->get_fee_algorithm();
     if (m_restricted)
     {
       er.code = WALLET_RPC_ERROR_CODE_DENIED;
       er.message = "Command unavailable in restricted mode.";
       return false;
     }
-    if (!m_wallet) return not_open(er);
-    else if (req.unlock_time)
+    if (req.unlock_time)
     {
       er.code = WALLET_RPC_ERROR_CODE_NONZERO_UNLOCK_TIME;
       er.message = "Transaction cannot have non-zero unlock time";
       return false;
     }
-    else if (!fee_priority_utilities::is_valid(req.priority))
+    else if (!fee_priority_utilities::is_valid(req.priority, fee_algo))
     {
       er.code = WALLET_RPC_ERROR_CODE_INVALID_FEE_PRIORITY;
-      er.message = "Invalid priority value. Must be between 0 and 4.";
+      er.message = "Invalid priority value. Must be between 0 and 5.";
       return false;
     }
 
@@ -1446,7 +1447,7 @@ namespace tools
     try
     {
       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
-      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority));
+      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_2(dsts, mixin, priority, extra, req.account_index, req.subaddr_indices, req.subtract_fee_from_outputs);
 
       if (ptx_vector.empty())
@@ -1481,23 +1482,24 @@ namespace tools
     std::vector<cryptonote::tx_destination_entry> dsts;
     std::vector<uint8_t> extra;
 
+    if (!m_wallet) return not_open(er);
+    const fee_algorithm fee_algo = m_wallet->get_fee_algorithm();
     if (m_restricted)
     {
       er.code = WALLET_RPC_ERROR_CODE_DENIED;
       er.message = "Command unavailable in restricted mode.";
       return false;
     }
-    if (!m_wallet) return not_open(er);
-    else if (req.unlock_time)
+    if (req.unlock_time)
     {
       er.code = WALLET_RPC_ERROR_CODE_NONZERO_UNLOCK_TIME;
       er.message = "Transaction cannot have non-zero unlock time";
       return false;
     }
-    else if (!fee_priority_utilities::is_valid(req.priority))
+    else if (!fee_priority_utilities::is_valid(req.priority, fee_algo))
     {
       er.code = WALLET_RPC_ERROR_CODE_INVALID_FEE_PRIORITY;
-      er.message = "Invalid priority value. Must be between 0 and 4.";
+      er.message = "Invalid priority value. Must be between 0 and 5.";
       return false;
     }
 
@@ -1512,7 +1514,7 @@ namespace tools
     try
     {
       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
-      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority));
+      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
       LOG_PRINT_L2("on_transfer_split calling create_transactions_2");
       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_2(dsts, mixin, priority, extra, req.account_index, req.subaddr_indices);
       LOG_PRINT_L2("on_transfer_split called create_transactions_2");
@@ -1943,23 +1945,24 @@ namespace tools
     std::vector<cryptonote::tx_destination_entry> dsts;
     std::vector<uint8_t> extra;
 
+    if (!m_wallet) return not_open(er);
+    const fee_algorithm fee_algo = m_wallet->get_fee_algorithm();
     if (m_restricted)
     {
       er.code = WALLET_RPC_ERROR_CODE_DENIED;
       er.message = "Command unavailable in restricted mode.";
       return false;
     }
-    if (!m_wallet) return not_open(er);
-    else if (req.unlock_time)
+    if (req.unlock_time)
     {
       er.code = WALLET_RPC_ERROR_CODE_NONZERO_UNLOCK_TIME;
       er.message = "Transaction cannot have non-zero unlock time";
       return false;
     }
-    else if (!fee_priority_utilities::is_valid(req.priority))
+    else if (!fee_priority_utilities::is_valid(req.priority, fee_algo))
     {
       er.code = WALLET_RPC_ERROR_CODE_INVALID_FEE_PRIORITY;
-      er.message = "Invalid priority value. Must be between 0 and 4.";
+      er.message = "Invalid priority value. Must be between 0 and 5.";
       return false;
     }
 
@@ -1996,7 +1999,7 @@ namespace tools
     try
     {
       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
-      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority));
+      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_all(req.below_amount, dsts[0].addr, dsts[0].is_subaddress, req.outputs, mixin, priority, extra, req.account_index, subaddr_indices);
 
       return fill_response(ptx_vector, req.get_tx_keys, res.tx_key_list, res.amount_list, res.amounts_by_dest_list, res.fee_list, res.weight_list, res.multisig_txset, res.unsigned_txset, req.do_not_relay,
@@ -2015,23 +2018,24 @@ namespace tools
     std::vector<cryptonote::tx_destination_entry> dsts;
     std::vector<uint8_t> extra;
 
+    if (!m_wallet) return not_open(er);
+    const fee_algorithm fee_algo = m_wallet->get_fee_algorithm();
     if (m_restricted)
     {
       er.code = WALLET_RPC_ERROR_CODE_DENIED;
       er.message = "Command unavailable in restricted mode.";
       return false;
     }
-    if (!m_wallet) return not_open(er);
-    else if (req.unlock_time)
+    if (req.unlock_time)
     {
       er.code = WALLET_RPC_ERROR_CODE_NONZERO_UNLOCK_TIME;
       er.message = "Transaction cannot have non-zero unlock time";
       return false;
     }
-    else if (!fee_priority_utilities::is_valid(req.priority))
+    else if (!fee_priority_utilities::is_valid(req.priority, fee_algo))
     {
       er.code = WALLET_RPC_ERROR_CODE_INVALID_FEE_PRIORITY;
-      er.message = "Invalid priority value. Must be between 0 and 4.";
+      er.message = "Invalid priority value. Must be between 0 and 5.";
       return false;
     }
 
@@ -2065,7 +2069,7 @@ namespace tools
     try
     {
       uint64_t mixin = m_wallet->adjust_mixin(req.ring_size ? req.ring_size - 1 : 0);
-      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority));
+      const fee_priority priority = m_wallet->adjust_priority(fee_priority_utilities::from_integral(req.priority, fee_algo));
       std::vector<wallet2::pending_tx> ptx_vector = m_wallet->create_transactions_single(ki, dsts[0].addr, dsts[0].is_subaddress, req.outputs, mixin, priority, extra);
 
       if (ptx_vector.empty())
