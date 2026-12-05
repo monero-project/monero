@@ -115,6 +115,8 @@ namespace epee
         \throw std::bad_alloc If allocation fails. */
     void write(const std::uint8_t* ptr, const std::size_t length)
     {
+      if (length == 0)
+        return;
       check(length);
       std::memcpy(tellp(), ptr, length);
       next_write_ += length;
@@ -177,6 +179,8 @@ namespace epee
         \throw std::bad_alloc if allocation fails. */
     void put_n(const std::uint8_t ch, const std::size_t count)
     {
+      if (count == 0)
+        return;
       check(count);
       std::memset(tellp(), ch, count);
       next_write_ += count;
