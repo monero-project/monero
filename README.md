@@ -219,7 +219,7 @@ Monero uses the CMake build system and a top-level [Makefile](Makefile) that inv
 * Install the dependencies
 * Change to the root of the source code directory, change to the most recent release branch, and build:
 
-    ```bash
+    ```sh
     cd monero
     git checkout release-v0.18
     make
@@ -237,7 +237,7 @@ Monero uses the CMake build system and a top-level [Makefile](Makefile) that inv
 
 * **Optional**: build and run the test suite to verify the binaries:
 
-    ```bash
+    ```sh
     make release-test
     ```
 
@@ -245,19 +245,19 @@ Monero uses the CMake build system and a top-level [Makefile](Makefile) that inv
 
 * **Optional**: to build binaries suitable for debugging:
 
-    ```bash
+    ```sh
     make debug
     ```
 
 * **Optional**: build documentation in `doc/html` (omit `HAVE_DOT=YES` if `graphviz` is not installed):
 
-    ```bash
+    ```sh
     HAVE_DOT=YES doxygen Doxyfile
     ```
 
 * **Optional**: use ccache not to rebuild translation units, that haven't really changed. Monero's CMakeLists.txt file automatically handles it
 
-    ```bash
+    ```sh
     sudo apt install ccache
     ```
 
@@ -271,7 +271,7 @@ Tested on a Raspberry Pi 5B with a clean installation of Raspberry Pi OS (64-bit
 
 * **Optional**: increase the system swap size:
 
-    ```bash
+    ```sh
     sudo /etc/init.d/dphys-swapfile stop
     sudo nano /etc/dphys-swapfile
     CONF_SWAPSIZE=2048
@@ -282,7 +282,7 @@ Tested on a Raspberry Pi 5B with a clean installation of Raspberry Pi OS (64-bit
 
 * Clone Monero and checkout the most recent release version:
 
-    ```bash
+    ```sh
     git clone --recursive https://github.com/monero-project/monero.git
     cd monero
     git checkout v0.18.5.5
@@ -290,7 +290,7 @@ Tested on a Raspberry Pi 5B with a clean installation of Raspberry Pi OS (64-bit
 
 * Build:
 
-    ```bash
+    ```sh
     USE_SINGLE_BUILDDIR=1 make release
     ```
 
@@ -316,13 +316,13 @@ Binaries for Windows can be built on Windows using the MinGW toolchain within [M
 * Open the MSYS shell via the `MSYS2 MSYS` shortcut
 * Update packages using pacman:
 
-    ```bash
+    ```sh
     pacman -Syu
     ```
 
 * Install dependencies:
 
-    ```bash
+    ```sh
     pacman -S mingw-w64-x86_64-toolchain make mingw-w64-x86_64-cmake mingw-w64-x86_64-boost mingw-w64-x86_64-openssl mingw-w64-x86_64-zeromq mingw-w64-x86_64-libsodium mingw-w64-x86_64-hidapi mingw-w64-x86_64-unbound mingw-w64-x86_64-rust
     ```
 
@@ -332,7 +332,7 @@ Binaries for Windows can be built on Windows using the MinGW toolchain within [M
 
 * To git clone, run:
 
-    ```bash
+    ```sh
     git clone --recursive https://github.com/monero-project/monero.git
     ```
 
@@ -340,19 +340,19 @@ Binaries for Windows can be built on Windows using the MinGW toolchain within [M
 
 * Change to the cloned directory, run:
 
-    ```bash
+    ```sh
     cd monero
     ```
 
 * If you would like a specific [version/tag](https://github.com/monero-project/monero/tags), do a git checkout for that version. eg. 'v0.18.5.5'. If you don't care about the version and just want binaries from master, skip this step:
 
-    ```bash
+    ```sh
     git checkout v0.18.5.5
     ```
 
 * To build Monero, run:
 
-    ```bash
+    ```sh
     make release-static -j $(nproc)
     ```
 
@@ -360,7 +360,7 @@ Binaries for Windows can be built on Windows using the MinGW toolchain within [M
 
 * **Optional**: to build Windows binaries suitable for debugging, run:
 
-    ```bash
+    ```sh
     make debug -j $(nproc)
     ```
 
@@ -401,7 +401,7 @@ Clone the monero repository recursively and checkout the most recent release as 
 
 The default Solaris linker can't be used, you have to install GNU ld, then run cmake manually with the path to your copy of GNU ld:
 
-```bash
+```sh
 mkdir -p build/release
 cd build/release
 cmake -DCMAKE_LINKER=/path/to/ld -D CMAKE_BUILD_TYPE=Release ../..
@@ -457,7 +457,7 @@ The produced binaries still link libc dynamically. If the binary is compiled on 
 
 If you have an issue with building Monero with Trezor support, you can disable it by setting `USE_DEVICE_TREZOR=OFF`
 
-```bash
+```sh
 USE_DEVICE_TREZOR=OFF make release
 ```
 
@@ -469,7 +469,7 @@ See [contrib/guix/README.md](contrib/guix/README.md).
 
 ### Building and running monerod with Docker
 
-```bash
+```sh
 # Build image
 docker build -t monerod .
 
@@ -488,37 +488,37 @@ Packages are available for
 
 * Debian 12 (Bookworm) or later
 
-    ```bash
+    ```sh
     sudo apt install monero
     ```
   More info and versions in the [Debian package tracker](https://tracker.debian.org/pkg/monero).
 
 * Arch Linux:
 
-    ```bash
+    ```sh
     sudo pacman -S monero
     ```
 
 * NixOS:
 
-    ```bash
+    ```sh
     nix-shell -p monero-cli
     ```
 
 * Guix:
 
-    ```bash
+    ```sh
     guix package -i monero
     ```
 
 * Alpine Linux:
 
-    ```bash
+    ```sh
     apk add monero
     ```
 
 * macOS [(homebrew)](https://brew.sh/)
-    ```bash
+    ```sh
     brew install monero
     ```
 
@@ -528,7 +528,7 @@ Packaging for your favorite distribution would be a welcome contribution!
 
 The build places the binary in `bin/` sub-directory within the build directory from which cmake was invoked (repository root by default). To run in the foreground:
 
-```bash
+```sh
 ./bin/monerod
 ```
 
@@ -536,7 +536,7 @@ To list all available options, run `./bin/monerod --help`. Options can be specif
 
 To run in background:
 
-```bash
+```sh
 ./bin/monerod --log-file monerod.log --detach
 ```
 
@@ -568,7 +568,7 @@ While Monero isn't made to integrate with Tor, it can be used wrapped with torso
 
 Example command line to start monerod through Tor:
 
-```bash
+```sh
 monerod --proxy 127.0.0.1:9050 --p2p-bind-ip 127.0.0.1
 ```
 
@@ -578,7 +578,7 @@ A helper script is in contrib/tor/monero-over-tor.sh. It assumes Tor is installe
 
 TAILS ships with a very restrictive set of firewall rules. Therefore, you need to add a rule to allow this connection too, in addition to telling torsocks to allow inbound connections. Full example:
 
-```bash
+```sh
 sudo iptables -I OUTPUT 2 -p tcp -d 127.0.0.1 -m tcp --dport 18081 -j ACCEPT
 DNS_PUBLIC=tcp torsocks ./monerod --p2p-bind-ip 127.0.0.1 --rpc-bind-ip 127.0.0.1 \
     --data-dir /home/amnesia/Persistent/your/directory/to/the/blockchain
@@ -604,7 +604,7 @@ Run the build.
 
 Once it stalls, enter the following command:
 
-```bash
+```sh
 gdb /path/to/monerod `pidof monerod`
 ```
 
@@ -622,7 +622,7 @@ When it terminates with an output along the lines of "Segmentation fault (core d
 
 You can now analyse this core dump with `gdb` as follows:
 
-```bash
+```sh
 gdb /path/to/monerod /path/to/dumpfile
 ```
 
@@ -630,7 +630,7 @@ Print the stack trace with `bt`
 
  * If a program crashed and cores are managed by systemd, the following can also get a stack trace for that crash:
 
-```bash
+```sh
 coredumpctl -1 gdb
 ```
 
@@ -650,7 +650,7 @@ There are two tools available:
 
 Configure Monero with the -D SANITIZE=ON cmake flag, eg:
 
-```bash
+```sh
 cd build/debug && cmake -D SANITIZE=ON -D CMAKE_BUILD_TYPE=Debug ../..
 ```
 
@@ -666,7 +666,7 @@ Instructions for debugging suspected blockchain corruption as per @HYC
 
 There is an `mdb_stat` command in the LMDB source that can print statistics about the database but it's not routinely built. This can be built with the following command:
 
-```bash
+```sh
 cd ~/monero/external/db_drivers/liblmdb && make
 ```
 
