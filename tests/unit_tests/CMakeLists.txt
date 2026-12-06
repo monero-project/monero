@@ -68,6 +68,7 @@ set(unit_tests_sources
   main.cpp
   memwipe.cpp
   mlocker.cpp
+  mms.cpp
   mnemonics.cpp
   mul_div.cpp
   multiexp.cpp

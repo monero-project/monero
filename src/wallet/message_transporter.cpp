@@ -328,9 +328,28 @@ void message_transporter::start_xml_rpc_cmd(std::string &xml, const std::string 
   xml = (boost::format("<?xml version=\"1.0\"?><methodCall><methodName>%s</methodName><params>") % method_name).str();
 }
 
+// A parameter is written as XML element content, so one that is not escaped can close its
+// own "string" element and add elements of its own to the call
+static std::string xml_escape(const std::string &s)
+{
+  std::string escaped;
+  escaped.reserve(s.size());
+  for (const char c: s)
+  {
+    switch (c)
+    {
+    case '&': escaped += "&amp;"; break;
+    case '<': escaped += "&lt;"; break;
+    case '>': escaped += "&gt;"; break;
+    default: escaped += c; break;
+    }
+  }
+  return escaped;
+}
+
 void message_transporter::add_xml_rpc_string_param(std::string &xml, const std::string &param)
 {
-  xml += (boost::format("<param><value><string>%s</string></value></param>") % param).str();
+  xml += (boost::format("<param><value><string>%s</string></value></param>") % xml_escape(param)).str();
 }
 
 void message_transporter::add_xml_rpc_base64_param(std::string &xml, const std::string &param)

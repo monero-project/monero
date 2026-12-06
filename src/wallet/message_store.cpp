@@ -391,7 +391,7 @@ void message_store::process_auto_config_data_message(uint32_t id)
 
   authorized_signer &signer = m_signers[m.signer_index];
   // "signer.label" does NOT change, see comment above
-  signer.transport_address = data.transport_address;
+  signer.transport_address = get_sanitized_text(data.transport_address, 200);
   signer.monero_address_known = true;
   signer.monero_address = data.monero_address;
   signer.auto_config_running = false;
