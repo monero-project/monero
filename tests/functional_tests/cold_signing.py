@@ -259,6 +259,24 @@ class ColdSigningTest():
         assert rec.address == destination_addr
         assert rec.amount == 1000000000000
 
+        print('Describing transaction with hot wallet')
+        res = self.hot_wallet.describe_transfer(unsigned_txset = unsigned_txset)
+        assert len(res.desc) == 1
+        desc = res.desc[0]
+        assert desc.amount_in >= amount + fee
+        assert desc.amount_out == desc.amount_in - fee
+        assert desc.ring_size == 16
+        assert desc.unlock_time == 0
+        assert desc.payment_id in ['', '0000000000000000']
+        assert desc.change_amount == desc.amount_in - 1000000000000 - fee
+        assert desc.change_address == STANDARD_ADDRESS
+        assert desc.fee == fee
+        assert 'weight' not in desc
+        assert len(desc.recipients) == 1
+        rec = desc.recipients[0]
+        assert rec.address == destination_addr
+        assert rec.amount == 1000000000000
+
         res = self.cold_wallet.sign_transfer(unsigned_txset)
         assert len(res.signed_txset) > 0
         signed_txset = res.signed_txset
