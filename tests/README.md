@@ -2,7 +2,7 @@
 
 To run all tests, run:
 
-```bash
+```sh
 cd /path/to/monero
 make [-jn] debug-test # where n is number of compiler processes
 ```
@@ -17,7 +17,7 @@ Tests are located in `tests/core_tests/`, and follow a straightforward naming co
 
 To run only Monero's core tests (after building):
 
-```bash
+```sh
 cd build/debug/tests/core_tests
 ctest
 ```
@@ -36,7 +36,7 @@ Tests correspond to components under `src/crypto/`. A quick comparison reveals t
 
 To run only Monero's crypto tests (after building):
 
-```bash
+```sh
 cd build/debug/tests/crypto
 ctest
 ```
@@ -49,12 +49,12 @@ To run the same tests on a release build, replace `debug` with `release`.
 Functional tests are located under the `tests/functional_tests` directory.
 
 Building all the tests requires installing the following dependencies:
-```bash
+```sh
 pip install requests zmq deepdiff
 ```
 
 First, run a regtest daemon in the offline mode and with a fixed difficulty:
-```bash
+```sh
 monerod --regtest --offline --fixed-difficulty 1
 ```
 Alternatively, you can run multiple daemons and let them connect with each other by using `--add-exclusive-node`. In this case, make sure that the same fixed difficulty is given to all the daemons.
@@ -79,7 +79,7 @@ The following environment variables may be set to control the mining test:
 
 For example, to customize the run of the functional tests, you may run the following commands from the build directory:
 
-```bash
+```sh
 export MINING_NO_MEASUREMENT=1
 ctest -V -R functional_tests_rpc
 unset MINING_NO_MEASUREMENT
@@ -194,7 +194,7 @@ Hash tests exist under `tests/hash`, and include a set of target hashes in text 
 
 To run only Monero's hash tests (after building):
 
-```bash
+```sh
 cd build/debug/tests/hash
 ctest
 ```
@@ -219,7 +219,7 @@ finishes.
 These tests are added to CTest when the build is configured with
 `BUILD_GUI_DEPS=ON`. To run only this test from such a build directory:
 
-```bash
+```sh
 ctest --test-dir build -R libwallet_api_tests --output-on-failure
 ```
 
@@ -233,7 +233,7 @@ Performance tests are located in `tests/performance_tests`, and test features fo
 
 To run only Monero's performance tests (after building):
 
-```bash
+```sh
 cd build/debug/tests/performance_tests
 ./performance_tests
 ```
@@ -250,7 +250,7 @@ Unit tests are defined under the `tests/unit_tests` directory. Independent compo
 
 To run only Monero's unit tests (after building):
 
-```bash
+```sh
 cd build/debug/tests/unit_tests
 ctest
 ```
