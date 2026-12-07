@@ -3746,7 +3746,7 @@ uint64_t Blockchain::get_adjusted_time(uint64_t height) const
   // the median is calculated from a chunk of past blocks, so we use +1 to offset onto the current block
   median_ts += (BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW + 1) * DIFFICULTY_TARGET_V2 / 2;
 
-  // project the current block's time based on the previous block's time
+  // project the current block's time based on the largest of the 60 timestamps (median() sorted them)
   // we don't use the current block's time directly to mitigate timestamp manipulation
   uint64_t adjusted_current_block_ts = timestamps.back() + DIFFICULTY_TARGET_V2;
 
