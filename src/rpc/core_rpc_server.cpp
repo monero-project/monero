@@ -2813,16 +2813,19 @@ namespace cryptonote
       if (!tools::download(path.string(), res.auto_uri))
       {
         MERROR("Failed to download " << res.auto_uri);
+        res.status = "Failed to download the update";
         return true;
       }
       if (!tools::sha256sum(path.string(), file_hash))
       {
         MERROR("Failed to hash " << path);
+        res.status = "Failed to hash the downloaded update";
         return true;
       }
       if (hash != epee::string_tools::pod_to_hex(file_hash))
       {
         MERROR("Download from " << res.auto_uri << " does not match the expected hash");
+        res.status = "Downloaded update does not match the expected hash";
         return true;
       }
       MINFO("New version downloaded to " << path);
