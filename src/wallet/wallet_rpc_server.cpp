@@ -1463,12 +1463,6 @@ namespace tools
       er.message = "command not supported by HW wallet";
       return false;
     }
-    if(m_wallet->watch_only())
-    {
-      er.code = WALLET_RPC_ERROR_CODE_WATCH_ONLY;
-      er.message = "command not supported by watch-only wallet";
-      return false;
-    }
     CHECK_IF_BACKGROUND_SYNCING();
     if(req.unsigned_txset.empty() && req.multisig_txset.empty())
     {
