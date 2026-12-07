@@ -30,13 +30,13 @@ sudo make install
 
 ### macOS
 
-```bash
+```sh
 brew update && brew bundle --file=contrib/brew/Brewfile
 ```
 
 ### MSYS32
 
-```bash
+```sh
 pacman -S mingw-w64-x86_64-protobuf
 ```
 
