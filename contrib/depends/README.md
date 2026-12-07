@@ -2,19 +2,19 @@
 
 To build dependencies for the current arch+OS, from this working directory:
 
-```bash
+```sh
 make
 ```
 
 To build for another arch/OS:
 
-```bash
+```sh
 make HOST=host-platform-triplet
 ```
 
 For example:
 
-```bash
+```sh
 make HOST=x86_64-w64-mingw32 -j4
 ```
 
@@ -22,7 +22,7 @@ A toolchain will be generated that's suitable for plugging into Monero's
 cmake. In the above example, a dir named x86_64-w64-mingw32 will be
 created. To use it for Monero, from the top of the Monero source tree:
 
-```bash
+```sh
 mkdir build
 cd build
 cmake -DCMAKE_TOOLCHAIN_FILE=$PWD/../contrib/depends/x86_64-w64-mingw32/share/toolchain.cmake ..
@@ -65,7 +65,7 @@ download-linux: run 'make download-linux' to fetch all sources needed for linux 
 
 Building for 32/64bit mingw requires switching alternatives to a posix mode
 
-```bash
+```sh
 update-alternatives --set x86_64-w64-mingw32-g++ x86_64-w64-mingw32-g++-posix
 update-alternatives --set x86_64-w64-mingw32-gcc x86_64-w64-mingw32-gcc-posix
 ```
