@@ -48,7 +48,7 @@ Monerod does not support synchronizing the blockchain over onion or I2P hidden s
 You may sync the blockchain using a SOCKS4 proxy. Monerod will connect to IPv4
 nodes using this proxy to sync the blockchain.
 
-```bash
+```sh
 monerod --proxy 127.0.0.1:9050 --p2p-bind-ip 127.0.0.1
 ```
 
@@ -65,7 +65,7 @@ Connecting to an anonymous address requires the command line option
 `--tx-proxy` which tells `monerod` the ip/port of a socks proxy provided by a
 separate process. On most systems the configuration will look like:
 
-```bash
+```sh
 monerod \
     --tx-proxy tor,127.0.0.1:9050,10 \
     --tx-proxy i2p,127.0.0.1:4447
@@ -78,7 +78,7 @@ with the default max outgoing connections.
 
 If desired, peers can be manually specified:
 
-```bash
+```sh
 --add-exclusive-node 5tymba6faziy36md5ffy42vatbjzlye4vyr3gyz6lcvdfximnvwpmwqd.onion:18084
 --add-priority-node 5tymba6faziy36md5ffy42vatbjzlye4vyr3gyz6lcvdfximnvwpmwqd.onion:18084
 --add-peer 5tymba6faziy36md5ffy42vatbjzlye4vyr3gyz6lcvdfximnvwpmwqd.onion:18084
@@ -95,7 +95,7 @@ Receiving anonymity connections is done through the option
 `--anonymous-inbound`. This option tells `monerod` the inbound address, network
 type, and max connections:
 
-```bash
+```sh
 --anonymous-inbound 5tymba6faziy36md5ffy42vatbjzlye4vyr3gyz6lcvdfximnvwpmwqd.onion:18084,127.0.0.1:18084,25 \
 --anonymous-inbound cmeua5767mz2q5jsaelk2rxhf67agrwuetaso5dzbenyzwlbkg2q.b32.i2p,127.0.0.1:18085
 ```
@@ -125,7 +125,7 @@ HiddenServicePort 18089 127.0.0.1:18089
 ```
 
 Then the wallet will be configured to use a Tor/I2P address:
-```bash
+```sh
 monero-wallet-cli \
     --proxy 127.0.0.1:9050 \
     --daemon-address 5tymba6faziy36md5ffy42vatbjzlye4vyr3gyz6lcvdfximnvwpmwqd.onion:18089
@@ -189,7 +189,7 @@ Please check the [`monerod` reference](https://docs.getmonero.org/interacting/mo
 
 Allows incoming connections and attempts to port forward with UPnP.
 
-```bash
+```sh
 monerod
 ```
 
@@ -199,7 +199,7 @@ Monerod will connect to IPv4 nodes via clearnet, revealing to your ISP
 that you are running a Monero node, but your transactions will be relayed over
 Tor.
 
-```bash
+```sh
 sudo apt install tor # Or install Tor some other way
 systemctl start tor # Or start Tor manually
 monerod --tx-proxy tor,127.0.0.1:9050,10
@@ -210,7 +210,7 @@ monerod --tx-proxy tor,127.0.0.1:9050,10
 This configuration does not connect to hidden services or accept incoming
 connections. Your ISP will see that you are running Tor, but not Monerod.
 
-```bash
+```sh
 sudo apt install tor # Or install Tor some other way
 systemctl start tor # Or start Tor manually
 monerod --proxy 127.0.0.1:9050 --p2p-bind-ip 127.0.0.1
@@ -222,7 +222,7 @@ Your ISP will see that you are running Tor and I2P, but not Monerod. Transaction
 will be relayed to hidden services. Your node will not accept any incoming
 connections (including from Tor and I2P).
 
-```bash
+```sh
 monerod --proxy 127.0.0.1:9050 \
     --p2p-bind-ip 127.0.0.1 \
     --tx-proxy tor,127.0.0.1:9050,10 \
@@ -233,7 +233,7 @@ monerod --proxy 127.0.0.1:9050 \
 
 You will need to configure [hidden services manually for Tor and I2P](https://docs.getmonero.org/running-node/monerod-tori2p/#node-configuration).
 
-```bash
+```sh
 monerod --proxy 127.0.0.1:9050 \
     --p2p-bind-ip 127.0.0.1 \
     --tx-proxy tor,127.0.0.1:9050,10 \
