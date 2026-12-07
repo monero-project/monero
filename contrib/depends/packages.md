@@ -160,6 +160,6 @@ configure step to (usually) correctly configure automatically. Any
 
 Most autotools projects can be properly staged using:
 
-```bash
+```
 $(MAKE) DESTDIR=$($(package)_staging_dir) install
 ```
