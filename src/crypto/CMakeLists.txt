@@ -47,6 +47,7 @@ set(crypto_sources
   keccak.c
   oaes_lib.c
   random.c
+  selene_383.c
   skein.c
   slow-hash.c
   rx-slow-hash.c
