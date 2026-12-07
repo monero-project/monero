@@ -74,8 +74,7 @@ namespace cryptonote
   {
     m_state = state_normal;
     m_expected_heights_start = 0;
-    m_needed_objects.clear();
-    m_needed_objects.shrink_to_fit();
+    m_next_needed_offset = 0;
     m_expected_heights.clear();
     m_expected_heights.shrink_to_fit();
     m_requested_objects.clear();

@@ -37,13 +37,15 @@
 #include <boost/optional/optional_fwd.hpp>
 #include "net/net_utils_base.h"
 #include "crypto/hash.h"
+#include "span.h"
 
 namespace cryptonote
 {
   struct cryptonote_connection_context: public epee::net_utils::connection_context_base
   {
     cryptonote_connection_context(): m_state(state_before_handshake), m_remote_blockchain_height(0), m_last_response_height(0),
-        m_expected_heights_start(0), m_last_request_time(boost::date_time::not_a_date_time), m_callback_request_count(0),
+        m_expected_heights_start(0), m_last_request_time(boost::date_time::not_a_date_time),
+        m_last_request_timeout(boost::date_time::not_a_date_time), m_callback_request_count(0),
         m_last_known_hash(crypto::null_hash), m_pruning_seed(0), m_rpc_port(0), m_rpc_credits_per_hash(0), m_anchor(false), m_score(0),
         m_expect_response(0), m_expect_height(0), m_num_requested(0) {}
 
@@ -97,14 +99,24 @@ namespace cryptonote
 
     boost::optional<crypto::hash> get_expected_hash(uint64_t height) const;
 
+    epee::span<const crypto::hash> needed_objects() const noexcept
+    {
+      auto remaining = epee::to_span(m_expected_heights);
+      remaining.remove_prefix(m_next_needed_offset);
+      return remaining;
+    }
+    uint64_t next_needed_height() const noexcept { return m_expected_heights_start + m_next_needed_offset; }
+    void clear_needed_objects() noexcept { m_next_needed_offset = m_expected_heights.size(); }
+
     state m_state;
-    std::vector<std::pair<crypto::hash, uint64_t>> m_needed_objects;
     std::vector<crypto::hash> m_expected_heights;
+    size_t m_next_needed_offset = 0;
     std::unordered_set<crypto::hash> m_requested_objects;
     uint64_t m_remote_blockchain_height;
     uint64_t m_last_response_height;
     uint64_t m_expected_heights_start;
     boost::posix_time::ptime m_last_request_time;
+    boost::posix_time::ptime m_last_request_timeout;
     copyable_atomic m_callback_request_count; //in debug purpose: problem with double callback rise
     crypto::hash m_last_known_hash;
     bool m_refresh_for_next_span = false;
