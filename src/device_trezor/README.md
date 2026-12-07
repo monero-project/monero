@@ -20,7 +20,7 @@ Trezor uses [Protobuf](https://protobuf.dev/) library.
 Monero is now compiled with C++17 by default. If you are getting Trezor compilation errors, it may be caused by abseil (protobuf dependency) not being compiled with C++17.
 To fix this try installing protobuf from sources:
 
-```shell
+```sh
 git clone --recursive git@github.com:protocolbuffers/protobuf.git
 cd protobuf
 cmake -DABSL_PROPAGATE_CXX_STD=TRUE -DCMAKE_CXX_STANDARD=17 -Dprotobuf_BUILD_SHARED_LIBS=ON -Dprotobuf_BUILD_TESTS=OFF .
