@@ -3181,7 +3181,9 @@ namespace nodetool
       peerlist_entry oldest{}, newcomer{};
       if (zone.second.m_peerlist.get_white_collision(oldest, newcomer))
       {
-        if (is_addr_connected(oldest.adr) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen))
+        // An incumbent we must not connect to, e.g. IPv6 with IPv6 disabled, cannot be tested, so it gives way
+        const bool testable = !should_skip_connect_address(oldest.adr, m_use_ipv6);
+        if (testable && (is_addr_connected(oldest.adr) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen)))
           zone.second.m_peerlist.set_peer_just_seen(oldest.id, oldest.adr, oldest.pruning_seed, oldest.rpc_port, oldest.rpc_credits_per_hash);
         else
         {
