@@ -1212,6 +1212,9 @@ namespace nodetool
       const auto is_blocked = [this](const peerlist_entry& pe) { return !is_remote_host_allowed(pe.adr); };
       peers.white.erase(std::remove_if(peers.white.begin(), peers.white.end(), is_blocked), peers.white.end());
       peers.gray.erase(std::remove_if(peers.gray.begin(), peers.gray.end(), is_blocked), peers.gray.end());
+      // gray buckets keep their entries when full, so do not restore addresses we cannot connect to
+      const auto is_unconnectable = [this](const peerlist_entry& pe) { return should_skip_connect_address(pe.adr, m_use_ipv6); };
+      peers.gray.erase(std::remove_if(peers.gray.begin(), peers.gray.end(), is_unconnectable), peers.gray.end());
       res = zone.second.m_peerlist.init(std::move(peers), m_allow_local_ip);
       CHECK_AND_ASSERT_MES(res, false, "Failed to init peerlist.");
       zone.second.m_peerlist.get_and_empty_anchor_peerlist(zone.second.m_saved_anchors);
@@ -2458,7 +2461,8 @@ namespace nodetool
     LOG_TRACE_CC(context, "REMOTE PEERLIST: " << ENDL << print_peerlist_to_string(peerlist_));
     CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
     return m_network_zones.at(context.m_remote_address.get_zone()).m_peerlist.merge_peerlist(peerlist_, context.m_remote_address, [this](const peerlist_entry &pe) {
-      return !is_forbidden_ipv6_address(pe.adr) &&
+      // gray buckets keep their entries when full, so never admit addresses we cannot connect to
+      return !should_skip_connect_address(pe.adr, m_use_ipv6) &&
         !is_addr_recently_failed(pe.adr) && is_remote_host_allowed(pe.adr);
     });
   }
