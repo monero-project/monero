@@ -88,6 +88,30 @@ namespace nodetool
     return group ? std::string(group->begin(), group->end()) : address.host_str();
   }
 
+  //! \return An IP `address` reduced to what get_netgroup() reads, so a stored gray source keeps its bucket but not the advertiser's host and port
+  inline epee::net_utils::network_address get_source_group_address(const epee::net_utils::network_address& address)
+  {
+    std::optional<epee::net_utils::ipv4_network_address> ipv4 = epee::net_utils::get_ipv4_mapped_address(address);
+    if (address.get_type_id() == epee::net_utils::ipv4_network_address::get_type_id())
+      ipv4 = address.as<const epee::net_utils::ipv4_network_address>();
+    if (ipv4)
+    {
+      uint32_t ip = ipv4->ip();
+      uint8_t octets[4];
+      memcpy(octets, &ip, sizeof(octets));
+      octets[2] = octets[3] = 0;
+      memcpy(&ip, octets, sizeof(ip));
+      return epee::net_utils::ipv4_network_address{ip, 0};
+    }
+
+    if (address.get_type_id() != epee::net_utils::ipv6_network_address::get_type_id())
+      return address;
+
+    boost::asio::ip::address_v6::bytes_type bytes = address.as<const epee::net_utils::ipv6_network_address>().ip().to_bytes();
+    std::fill(bytes.begin() + 4, bytes.end(), 0);
+    return epee::net_utils::ipv6_network_address{boost::asio::ip::address_v6(bytes), 0};
+  }
+
   struct gray_source_entry
   {
     epee::net_utils::network_address adr;
@@ -483,7 +507,7 @@ namespace nodetool
       if (m_gray_bucket_sizes[bucket] >= P2P_LOCAL_GRAY_BUCKET_SIZE)
         return true;
       insert_peer(false, ple, bucket);
-      m_gray_sources.emplace(ple.adr, source);
+      m_gray_sources.emplace(ple.adr, get_source_group_address(source));
     }else
     {
       //update record in gray list
