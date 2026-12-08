@@ -1962,9 +1962,13 @@ void wallet2::process_scan_txs(const tx_entry_data &txs_to_scan, const tx_entry_
   process_txs.insert(process_txs.end(), txs_to_reprocess.tx_entries.begin(), txs_to_reprocess.tx_entries.end());
   sort_scan_tx_entries(process_txs);
 
+  // The refresh skips the blocks of txs confirmed here, so its pool cleanup never sees them
+  std::unordered_set<crypto::hash> confirmed_txids;
   for (const auto &tx_info : process_txs)
   {
     const auto &tx_entry = tx_info.tx_entry;
+    if (!tx_entry.in_pool)
+      confirmed_txids.insert(tx_info.tx_hash);
 
     // Ignore callbacks when re-processing a tx to avoid confusing feedback to user
     bool ignore_callbacks = tx_hashes_to_reprocess.find(tx_info.tx_hash) != tx_hashes_to_reprocess.end();
@@ -1988,6 +1992,8 @@ void wallet2::process_scan_txs(const tx_entry_data &txs_to_scan, const tx_entry_
       m_confirmed_txs[tx_info.tx_hash].m_dests = std::move(dbd.detached_confirmed_txs_dests[tx_info.tx_hash]);
     }
   }
+  if (!confirmed_txids.empty())
+    remove_obsolete_pool_txs(confirmed_txids, true);
 
   LOG_PRINT_L0("Done processing " << txs_to_scan.tx_entries.size() << " txs and re-processing "
       << txs_to_reprocess.tx_entries.size() << " txs");
