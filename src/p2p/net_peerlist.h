@@ -100,6 +100,7 @@ namespace nodetool
     std::vector<peerlist_entry> gray;
     std::vector<anchor_peerlist_entry> anchor;
     std::vector<gray_source_entry> gray_sources;
+    crypto::hash bucket_key = crypto::null_hash; // shared by all zones, null until first saved
   };
 
   class peerlist_storage

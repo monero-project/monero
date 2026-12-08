@@ -48,7 +48,7 @@ namespace nodetool
 {
   namespace
   {
-    constexpr unsigned CURRENT_PEERLIST_STORAGE_ARCHIVE_VER = 7;
+    constexpr unsigned CURRENT_PEERLIST_STORAGE_ARCHIVE_VER = 8;
  
     struct by_zone
     {
@@ -152,6 +152,9 @@ namespace nodetool
     // from v7, the source that advertised each gray peer is stored too
     if (ver >= 7)
       elem.gray_sources = load_peers<gray_source_entry>(a, ver);
+    // from v8, the bucket key is stored too, so a restart keeps every peer in its bucket
+    if (ver >= 8)
+      a & elem.bucket_key.data;
 
     if (ver == 0)
     {
@@ -168,6 +171,8 @@ namespace nodetool
     save_peers(a, boost::range::join(elem.ours.gray, elem.other.gray));
     save_peers(a, boost::range::join(elem.ours.anchor, elem.other.anchor));
     save_peers(a, boost::range::join(elem.ours.gray_sources, elem.other.gray_sources));
+    crypto::hash bucket_key = elem.other.bucket_key == crypto::null_hash ? elem.ours.bucket_key : elem.other.bucket_key;
+    a & bucket_key.data;
   }
 
   boost::optional<peerlist_storage> peerlist_storage::open(std::istream& src, const bool new_format)
@@ -267,6 +272,9 @@ namespace nodetool
     out.gray = do_take_zone(m_types.gray, zone);
     out.anchor = do_take_zone(m_types.anchor, zone);
     out.gray_sources = do_take_zone(m_types.gray_sources, zone);
+    if (m_types.bucket_key == crypto::null_hash)
+      m_types.bucket_key = crypto::rand<crypto::hash>();
+    out.bucket_key = m_types.bucket_key;
     return out;
   }
 
@@ -278,6 +286,8 @@ namespace nodetool
       return false;
 
     m_allow_local_ip = allow_local_ip;
+    if (peers.bucket_key != crypto::null_hash)
+      m_bucket_key = peers.bucket_key;
     add_peers(m_peers_anchor.get<by_addr>(), std::move(peers.anchor));
     std::sort(peers.white.begin(), peers.white.end(), [](const peerlist_entry& a, const peerlist_entry& b) { return a.last_seen > b.last_seen; });
     for (const peerlist_entry& pe : peers.white)
@@ -312,6 +322,7 @@ namespace nodetool
     copy_peers(peers.anchor, m_peers_anchor.get<by_addr>());
     for (const auto& source : m_gray_sources)
       peers.gray_sources.push_back({source.first, source.second});
+    peers.bucket_key = m_bucket_key;
   }
 
   void peerlist_manager::evict_host_from_peerlist(bool use_white, const peerlist_entry& pr)
