@@ -275,7 +275,7 @@ namespace nodetool
       std::atomic<unsigned int> m_current_number_of_out_peers;
       std::atomic<unsigned int> m_current_number_of_in_peers;
       bool m_can_pingback;
-      time_t m_last_handshake_success = 0; // guarded by m_conn_fails_cache_lock
+      std::array<time_t, 2> m_last_handshake_success{}; // by address_family_index(), guarded by m_conn_fails_cache_lock
 
       /* `m_our_address` is set from the I2P SAM control socket's strand after the destination
          is established, which races with reads from other threads once the zone's io_context

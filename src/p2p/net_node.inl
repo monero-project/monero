@@ -179,6 +179,14 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
 
+  // IPv4 and IPv6 connectivity can fail independently, so handshake success is tracked per family
+  inline size_t address_family_index(const epee::net_utils::network_address& address)
+  {
+    using namespace epee::net_utils;
+    return address.get_type_id() == ipv6_network_address::get_type_id() && !get_ipv4_mapped_address(address) ? 1 : 0;
+  }
+  //-----------------------------------------------------------------------------------
+
   inline bool is_forbidden_ipv6_address(const epee::net_utils::network_address& address)
   {
     if (address.get_type_id() != epee::net_utils::ipv6_network_address::get_type_id())
@@ -1677,7 +1685,7 @@ namespace nodetool
       CRITICAL_REGION_LOCAL(m_conn_fails_cache_lock);
       m_conn_fails_cache.erase(na.host_str());
       m_conn_fail_counts.erase(na.str());
-      zone.m_last_handshake_success = time(NULL);
+      zone.m_last_handshake_success[address_family_index(na)] = time(NULL);
     }
     return true;
   }
@@ -1774,7 +1782,7 @@ namespace nodetool
       const time_t now = time(NULL);
       m_conn_fails_cache[addr.host_str()] = now;
       addr_failures& f = m_conn_fail_counts[addr.str()];
-      if (f.last < zone.m_last_handshake_success)
+      if (f.last < zone.m_last_handshake_success[address_family_index(addr)])
         ++f.count;
       f.last = now;
       failures = f.count;
