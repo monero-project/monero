@@ -3185,9 +3185,16 @@ namespace nodetool
           zone.second.m_peerlist.set_peer_just_seen(oldest.id, oldest.adr, oldest.pruning_seed, oldest.rpc_port, oldest.rpc_credits_per_hash);
         else
         {
+          // The newcomer left the queue before the probe, so a ban during the probe did not remove it
+          CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
           zone.second.m_peerlist.remove_from_peer_white(oldest);
-          zone.second.m_peerlist.append_with_peer_white(newcomer);
-          LOG_PRINT_L2("PEER REPLACED IN WHITE PEER LIST: address: " << oldest.adr.host_str() << " by " << newcomer.adr.host_str());
+          if (is_remote_host_allowed(newcomer.adr))
+          {
+            zone.second.m_peerlist.append_with_peer_white(newcomer);
+            LOG_PRINT_L2("PEER REPLACED IN WHITE PEER LIST: address: " << oldest.adr.host_str() << " by " << newcomer.adr.host_str());
+          }
+          else
+            LOG_PRINT_L2("PEER EVICTED FROM WHITE PEER LIST: address: " << oldest.adr.host_str() << ", banned newcomer " << newcomer.adr.host_str() << " dropped");
         }
       }
 
