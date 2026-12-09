@@ -4101,7 +4101,7 @@ std::vector<crypto::hash> BlockchainLMDB::get_txids_loose(const crypto::hash& tx
   return matching_hashes;
 }
 
-bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const
+bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash, block_read_budget* budget) const
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
@@ -4128,6 +4128,11 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
   uint64_t tx_id = ~0;
   for (uint64_t h = start_height; h < blockchain_height && blocks.size() < max_block_count && (size < max_size || blocks.size() < min_block_count); ++h)
   {
+    if (budget && blocks.size() >= min_block_count &&
+        (budget->size.load(std::memory_order_relaxed) >= budget->max_size ||
+         budget->txes.load(std::memory_order_relaxed) >= budget->max_txes))
+      break;
+    const uint64_t size_before = size;
     MDB_cursor_op op = h == start_height ? MDB_SET : MDB_NEXT;
     int result = mdb_cursor_get(m_cur_blocks, &key, &v, op);
     if (result == MDB_NOTFOUND)
@@ -4211,6 +4216,12 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
       current_block.second.emplace_back(tx_hash, prunable_hash, std::move(tx_blob));
 
       size += std::get<2>(current_block.second.back()).size();
+    }
+
+    if (budget)
+    {
+      budget->size.fetch_add(size - size_before, std::memory_order_relaxed);
+      budget->txes.fetch_add(b.tx_hashes.size() + 1, std::memory_order_relaxed);
     }
 
     if (blocks.size() >= min_block_count && num_txes >= max_tx_count)

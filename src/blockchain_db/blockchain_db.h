@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <exception>
 #include <boost/program_options.hpp>
@@ -1460,6 +1461,21 @@ public:
     uint64_t max_num_txs = 0) = 0;
 
   /**
+   * @brief Shared cap budget across concurrent get_blocks_from() calls.
+   *
+   * Workers add each block's byte and transaction counts as they read and
+   * stop before starting another block once either aggregate limit has been
+   * reached (after satisfying their own min_block_count).
+   */
+  struct block_read_budget
+  {
+    std::atomic<size_t> size{0};
+    std::atomic<size_t> txes{0};
+    size_t max_size = 0;
+    size_t max_txes = 0;
+  };
+
+  /**
    * @brief fetches a variable number of blocks and transactions from the given height, in canonical blockchain order
    *
    * The subclass should return the blocks and transactions stored from the one with the given
@@ -1473,12 +1489,13 @@ public:
    * @param blocks the returned block/transaction data
    * @param pruned whether to return full or pruned tx data
    * @param get_miner_tx_hash whether to calculate and return the miner (coinbase) tx hash
+   * @param budget optional shared aggregate byte/tx budget across concurrent callers
    *
    * The call will return at least min_block_count if possible, even if this contravenes max_tx_count
    *
    * @return true iff the blocks and transactions were found
    */
-  virtual bool get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const = 0;
+  virtual bool get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash, block_read_budget* budget = nullptr) const = 0;
 
   /**
    * @brief fetches the prunable transaction blob with the given hash

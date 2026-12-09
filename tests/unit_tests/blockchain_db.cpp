@@ -36,10 +36,14 @@
 #include "gtest/gtest.h"
 
 #include "string_tools.h"
+#include "scope_guard.h"
 #include "blockchain_db/blockchain_db.h"
 #include "blockchain_db/lmdb/db_lmdb.h"
+#include "blockchain_db/testdb.h"
 #include "common/pruning.h"
+#include "common/util.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
+#include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_core/tx_verification_utils.h"
 
 using namespace cryptonote;
@@ -575,6 +579,224 @@ TYPED_TEST(BlockchainDBTest, ResumeInterruptedPruning)
 
   ASSERT_NO_FATAL_FAILURE(test_resume(true));
   ASSERT_NO_FATAL_FAILURE(test_resume(false));
+}
+
+class ParallelBudgetTestDB : public cryptonote::BaseTestDB
+{
+public:
+  using block_container_t = std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>;
+
+  ParallelBudgetTestDB(uint64_t bc_height, size_t blk_size, size_t n_txs, size_t t_size)
+    : chain_height(bc_height), block_size(blk_size), txs_per_block(n_txs), tx_size(t_size)
+  {
+    m_open = true;
+  }
+
+  uint64_t height() const override { return chain_height; }
+
+  crypto::hash top_block_hash(uint64_t *block_height = NULL) const override
+  {
+    if (block_height)
+      *block_height = chain_height - 1;
+    crypto::hash h = crypto::null_hash;
+    uint64_t top = chain_height - 1;
+    memcpy(h.data, &top, sizeof(top));
+    return h;
+  }
+
+  std::vector<uint64_t> get_block_weights(uint64_t start_height, size_t count) const override
+  {
+    return std::vector<uint64_t>(count, 1);
+  }
+
+  bool get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, block_container_t& blocks, bool pruned, bool get_miner_tx_hash, block_read_budget* budget = nullptr) const override
+  {
+    if (budget)
+      budgeted_calls.fetch_add(1, std::memory_order_relaxed);
+    else
+      unbudgeted_calls.fetch_add(1, std::memory_order_relaxed);
+
+    if (budget && delay_ms > 0 && start_height == delay_start_height)
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+
+    uint64_t size = 0;
+    size_t num_txes = 0;
+    for (uint64_t h = start_height; h < chain_height && blocks.size() < max_block_count && (size < max_size || blocks.size() < min_block_count); ++h)
+    {
+      if (budget && blocks.size() >= min_block_count &&
+          (budget->size.load(std::memory_order_relaxed) >= budget->max_size ||
+           budget->txes.load(std::memory_order_relaxed) >= budget->max_txes))
+        break;
+      if (throw_at_height && h == *throw_at_height)
+        throw DB_ERROR("injected db error");
+
+      const uint64_t size_before = size;
+      blocks.resize(blocks.size() + 1);
+      auto &current_block = blocks.back();
+      current_block.first.first.assign(block_size, static_cast<char>(h & 0xff));
+      if (block_size >= sizeof(h))
+        memcpy(&current_block.first.first[0], &h, sizeof(h));
+      current_block.first.second = crypto::null_hash;
+      size += current_block.first.first.size();
+
+      current_block.second.reserve(txs_per_block);
+      num_txes += txs_per_block + 1;
+      for (size_t t = 0; t < txs_per_block; ++t)
+      {
+        crypto::hash tx_hash = crypto::null_hash;
+        memcpy(tx_hash.data, &h, sizeof(h));
+        memcpy(tx_hash.data + sizeof(h), &t, sizeof(t));
+        cryptonote::blobdata tx_blob(tx_size, static_cast<char>((h + t) & 0xff));
+        current_block.second.emplace_back(tx_hash, crypto::null_hash, std::move(tx_blob));
+        size += std::get<2>(current_block.second.back()).size();
+      }
+
+      if (budget)
+      {
+        const size_t delta_bytes = static_cast<size_t>(size - size_before);
+        const size_t delta_txes = txs_per_block + 1;
+        budget->size.fetch_add(delta_bytes, std::memory_order_relaxed);
+        budget->txes.fetch_add(delta_txes, std::memory_order_relaxed);
+        total_budgeted_bytes_read.fetch_add(delta_bytes, std::memory_order_relaxed);
+        total_budgeted_txes_read.fetch_add(delta_txes, std::memory_order_relaxed);
+      }
+
+      if (blocks.size() >= min_block_count && num_txes >= max_tx_count)
+        break;
+    }
+    return true;
+  }
+
+  uint64_t chain_height;
+  size_t block_size;
+  size_t txs_per_block;
+  size_t tx_size;
+  uint64_t delay_start_height = 0;
+  unsigned delay_ms = 0;
+  boost::optional<uint64_t> throw_at_height;
+  mutable std::atomic<size_t> budgeted_calls{0};
+  mutable std::atomic<size_t> unbudgeted_calls{0};
+  mutable std::atomic<size_t> total_budgeted_bytes_read{0};
+  mutable std::atomic<size_t> total_budgeted_txes_read{0};
+};
+
+static bool init_test_blockchain(cryptonote::BlockchainAndPool& bap, ParallelBudgetTestDB* db)
+{
+  static const std::pair<uint8_t, uint64_t> hard_forks[2] = {
+    std::make_pair(static_cast<uint8_t>(1), static_cast<uint64_t>(0)),
+    std::make_pair(static_cast<uint8_t>(0), static_cast<uint64_t>(0))
+  };
+  static const cryptonote::test_options test_opts = { hard_forks };
+  return bap.blockchain.init(db, cryptonote::FAKECHAIN, true, &test_opts, 0, NULL);
+}
+
+TEST(parallel_block_reads, matches_serial_under_caps)
+{
+  const unsigned prev_concurrency = tools::get_max_concurrency();
+  tools::set_max_concurrency(4);
+  const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
+
+  auto* db = new ParallelBudgetTestDB(300, 1024, 3, 256);
+  cryptonote::BlockchainAndPool bap;
+  ASSERT_TRUE(init_test_blockchain(bap, db));
+
+  ParallelBudgetTestDB::block_container_t expected;
+  ASSERT_TRUE(db->get_blocks_from(10, 3, 200, 20000, 100 * 1024 * 1024, expected, true, false));
+  db->unbudgeted_calls.store(0);
+
+  ParallelBudgetTestDB::block_container_t actual;
+  uint64_t total_height = 0, start_height = 0;
+  crypto::hash top_hash = crypto::null_hash;
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 20000));
+  EXPECT_EQ(300u, total_height);
+  EXPECT_EQ(10u, start_height);
+  EXPECT_GT(db->budgeted_calls.load(), 1u);
+  EXPECT_EQ(0u, db->unbudgeted_calls.load());
+  EXPECT_EQ(expected, actual);
+}
+
+TEST(parallel_block_reads, shared_tx_budget_bounds_speculative_reads_and_matches_serial)
+{
+  const unsigned prev_concurrency = tools::get_max_concurrency();
+  tools::set_max_concurrency(4);
+  const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
+
+  // 100 non-coinbase txs + 1 coinbase = 101 txs/block; max_tx_count = 500 -> serial stops at 5 blocks (505 txs).
+  auto* db = new ParallelBudgetTestDB(300, 512, 100, 64);
+  db->delay_start_height = 10;
+  db->delay_ms = 15;
+  cryptonote::BlockchainAndPool bap;
+  ASSERT_TRUE(init_test_blockchain(bap, db));
+
+  ParallelBudgetTestDB::block_container_t expected;
+  ASSERT_TRUE(db->get_blocks_from(10, 3, 200, 500, 100 * 1024 * 1024, expected, true, false));
+  ASSERT_EQ(5u, expected.size());
+  db->unbudgeted_calls.store(0);
+
+  ParallelBudgetTestDB::block_container_t actual;
+  uint64_t total_height = 0, start_height = 0;
+  crypto::hash top_hash = crypto::null_hash;
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 500));
+  EXPECT_EQ(expected, actual);
+  // Aggregate speculative tx reads across all workers stay bounded near 1x cap
+  // (+ at most 1 in-flight block per worker + part 0's min_block_count=3),
+  // well below the unshared 4x worst case (2000+ txs).
+  EXPECT_LE(db->total_budgeted_txes_read.load(), 500u + 7u * 101u);
+}
+
+TEST(parallel_block_reads, shared_byte_budget_bounds_speculative_reads_and_matches_serial)
+{
+  const unsigned prev_concurrency = tools::get_max_concurrency();
+  tools::set_max_concurrency(4);
+  const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
+
+  // 12 MiB per block; 100 MiB cap -> serial stops at 9 blocks (108 MiB).
+  static constexpr size_t block_bytes = 12 * 1024 * 1024;
+  auto* db = new ParallelBudgetTestDB(300, block_bytes, 0, 0);
+  db->delay_start_height = 10;
+  db->delay_ms = 15;
+  cryptonote::BlockchainAndPool bap;
+  ASSERT_TRUE(init_test_blockchain(bap, db));
+
+  ParallelBudgetTestDB::block_container_t expected;
+  ASSERT_TRUE(db->get_blocks_from(10, 3, 200, 20000, 100 * 1024 * 1024, expected, true, false));
+  ASSERT_EQ(9u, expected.size());
+  db->unbudgeted_calls.store(0);
+
+  ParallelBudgetTestDB::block_container_t actual;
+  uint64_t total_height = 0, start_height = 0;
+  crypto::hash top_hash = crypto::null_hash;
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 20000));
+  EXPECT_EQ(expected, actual);
+  // Unshared per-worker 100 MiB caps would read up to ~400 MiB across 4 workers;
+  // shared budget keeps aggregate parallel reads near 1x the 100 MiB cap.
+  EXPECT_LE(db->total_budgeted_bytes_read.load(), 100u * 1024 * 1024 + 7u * block_bytes);
+}
+
+TEST(parallel_block_reads, speculative_error_suppressed_past_cap_and_rethrown_within_cap)
+{
+  const unsigned prev_concurrency = tools::get_max_concurrency();
+  tools::set_max_concurrency(4);
+  const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
+
+  auto* db = new ParallelBudgetTestDB(300, 512, 100, 64);
+  cryptonote::BlockchainAndPool bap;
+  ASSERT_TRUE(init_test_blockchain(bap, db));
+
+  // Cap stops at 5 blocks (heights 10..14); failure at height 150 must not surface.
+  db->throw_at_height = 150;
+  ParallelBudgetTestDB::block_container_t actual;
+  uint64_t total_height = 0, start_height = 0;
+  crypto::hash top_hash = crypto::null_hash;
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 500));
+  EXPECT_EQ(5u, actual.size());
+
+  // Failure at height 12 is within the required response and must be rethrown.
+  db->throw_at_height = 12;
+  actual.clear();
+  EXPECT_THROW(
+      bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 500),
+      DB_ERROR);
 }
 
 }  // anonymous namespace

@@ -2791,8 +2791,12 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
       const size_t per_thread = (wanted + nthreads - 1) / nthreads;
       typedef std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata> > > > block_container_t;
       std::vector<block_container_t> parts(nthreads);
+      std::vector<size_t> part_sub_counts(nthreads, 0);
       std::vector<char> part_failed(nthreads, 0);
       std::vector<std::exception_ptr> part_errors(nthreads);
+      BlockchainDB::block_read_budget budget;
+      budget.max_size = FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE;
+      budget.max_txes = max_tx_count;
       tools::threadpool::waiter waiter(*pool);
       for (size_t i = 0; i < nthreads; ++i)
       {
@@ -2800,14 +2804,17 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
         if (sub_start >= start_height + wanted)
           break;
         const size_t sub_count = std::min(per_thread, static_cast<size_t>(start_height + wanted - sub_start));
+        part_sub_counts[i] = sub_count;
         pool->submit(&waiter, [&, i, sub_start, sub_count]() {
           try
           {
-            // Bound each worker by the response's own caps to limit speculative
-            // memory without changing the merged output.
+            // Share an aggregate byte/tx budget across all workers so a
+            // cap-hitting request cannot read and retain nthreads * cap of
+            // speculative data. Part 0 keeps min_block_count = 3 to guarantee
+            // forward progress and match the serial path's minimum.
             if (!m_db->get_blocks_from(sub_start, i == 0 ? 3 : 0, sub_count, max_tx_count,
                                        FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE, parts[i], pruned,
-                                       get_miner_tx_hash))
+                                       get_miner_tx_hash, &budget))
               part_failed[i] = 1;
           }
           catch (...)
@@ -2825,17 +2832,24 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
       size_t size = 0;
       size_t ntxes = 0;
       bool done = false;
+      bool truncated_by_budget = false;
       for (size_t p = 0; p < parts.size(); ++p)
       {
+        if (part_sub_counts[p] == 0)
+          break;
         if (done || blocks.size() >= max_block_count ||
             !(size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE || blocks.size() < min_block_count))
+        {
+          done = true;
           break;
+        }
         if (part_failed[p])
         {
           if (part_errors[p])
             std::rethrow_exception(part_errors[p]);
           return false;
         }
+        const size_t part_size = parts[p].size();
         for (auto& bd : parts[p])
         {
           if (blocks.size() >= max_block_count)
@@ -2858,6 +2872,47 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
             done = true;
             break;
           }
+        }
+        // If this worker stopped before completing its sub-range (because
+        // later workers helped exhaust the shared budget) and the merged
+        // prefix has not yet reached a global cap, stop merging here so we do
+        // not skip over the unread gap; we release the remaining speculative
+        // parts below and finish the exact tail serially.
+        if (!done && part_size < part_sub_counts[p])
+        {
+          truncated_by_budget = true;
+          break;
+        }
+      }
+
+      // Release discarded speculative parts before any tail read so peak
+      // memory stays bounded to ~1x the response cap.
+      parts.clear();
+      parts.shrink_to_fit();
+
+      if (truncated_by_budget && blocks.size() < max_block_count &&
+          (size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE || blocks.size() < min_block_count) &&
+          !(blocks.size() >= min_block_count && ntxes >= max_tx_count))
+      {
+        const uint64_t next_height = start_height + blocks.size();
+        const size_t rem_min = blocks.size() < min_block_count ? (min_block_count - blocks.size()) : 0;
+        const size_t rem_blocks = max_block_count - blocks.size();
+        const size_t rem_txes = ntxes < max_tx_count ? (max_tx_count - ntxes) : 0;
+        const size_t rem_size = size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE
+            ? (FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE - size) : 0;
+        db_rtxn_guard rtxn_guard(m_db);
+        top_hash = m_db->top_block_hash(&total_height);
+        ++total_height;
+        if (next_height < total_height)
+        {
+          block_container_t tail;
+          CHECK_AND_ASSERT_MES(
+              m_db->get_blocks_from(next_height, rem_min, rem_blocks, rem_txes, rem_size,
+                                    tail, pruned, get_miner_tx_hash),
+              false, "Error getting blocks");
+          blocks.reserve(blocks.size() + tail.size());
+          for (auto& bd : tail)
+            blocks.push_back(std::move(bd));
         }
       }
       return true;
