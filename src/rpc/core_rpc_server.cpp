@@ -389,9 +389,14 @@ namespace cryptonote
       : COMMAND_RPC_GET_BLOCKS_FAST_MAX_BLOCK_COUNT;
 
     std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata> > > > bs;
-    if(!m_core.find_blockchain_supplement(req.start_height, req.block_ids, bs, res.current_height, res.top_block_hash, res.start_height, req.prune, !req.no_miner_tx, req.block_ids_exclusive, max_blocks, COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT))
+    std::vector<std::vector<std::vector<uint64_t>>> output_indices;
+    if(!m_core.find_blockchain_supplement(req.start_height, req.block_ids, bs, res.current_height, res.top_block_hash, res.start_height, req.prune, false, req.block_ids_exclusive, max_blocks, COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT, &output_indices, !req.no_miner_tx))
     {
       add_host_fail(ctx);
+      return false;
+    }
+    if (output_indices.size() != bs.size())
+    {
       return false;
     }
 
@@ -399,17 +404,14 @@ namespace cryptonote
     size_t ntxes = 0;
     res.blocks.reserve(bs.size());
     res.output_indices.reserve(bs.size());
-    for(auto& bd: bs)
+    for (size_t b = 0; b < bs.size(); ++b)
     {
+      auto& bd = bs[b];
       res.blocks.resize(res.blocks.size()+1);
       res.blocks.back().pruned = req.prune;
       cumul_block_data_size += bd.first.first.size();
       res.blocks.back().block = std::move(bd.first.first);
-      res.output_indices.push_back(COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices());
       ntxes += bd.second.size();
-      res.output_indices.back().indices.reserve(1 + bd.second.size());
-      if (req.no_miner_tx)
-        res.output_indices.back().indices.push_back(COMMAND_RPC_GET_BLOCKS_FAST::tx_output_indices());
       res.blocks.back().txs.reserve(bd.second.size());
       for (auto i = bd.second.begin(); i != bd.second.end(); ++i)
       {
@@ -417,22 +419,14 @@ namespace cryptonote
         cumul_block_data_size += res.blocks.back().txs.back().blob.size();
       }
 
-      const size_t n_txes_to_lookup = bd.second.size() + (req.no_miner_tx ? 0 : 1);
-      if (n_txes_to_lookup > 0)
+      if (output_indices[b].size() != 1 + bd.second.size())
       {
-        std::vector<std::vector<uint64_t>> indices;
-        bool r = m_core.get_tx_outputs_gindexs(req.no_miner_tx ? std::get<0>(bd.second.front()) : bd.first.second, n_txes_to_lookup, indices);
-        if (!r)
-        {
-          return false;
-        }
-        if (indices.size() != n_txes_to_lookup || res.output_indices.back().indices.size() != (req.no_miner_tx ? 1 : 0))
-        {
-          return false;
-        }
-        for (size_t i = 0; i < indices.size(); ++i)
-          res.output_indices.back().indices.push_back({std::move(indices[i])});
+        return false;
       }
+      res.output_indices.push_back(COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices());
+      res.output_indices.back().indices.reserve(output_indices[b].size());
+      for (auto& tx_idx : output_indices[b])
+        res.output_indices.back().indices.push_back({std::move(tx_idx)});
     }
     MDEBUG("on_get_blocks: " << bs.size() << " blocks, " << ntxes << " txes, size " << cumul_block_data_size);
 

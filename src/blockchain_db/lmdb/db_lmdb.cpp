@@ -4100,7 +4100,7 @@ std::vector<crypto::hash> BlockchainLMDB::get_txids_loose(const crypto::hash& tx
   return matching_hashes;
 }
 
-bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const
+bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash, std::vector<std::vector<std::vector<uint64_t>>>* output_indices, bool include_miner_tx_output_indices) const
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
@@ -4117,6 +4117,60 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
   {
     RCURSOR(txs_prunable);
   }
+  if (output_indices)
+  {
+    RCURSOR(tx_outputs);
+    output_indices->reserve(std::min<size_t>(max_block_count, 10000));
+  }
+
+  uint64_t next_output_tx_id = 0;
+  bool have_next_output_tx_id = false;
+  auto read_tx_output_indices = [&](uint64_t expected_tx_id, std::vector<uint64_t>& out) {
+    uint64_t seek = expected_tx_id;
+    MDB_val_set(k_out, seek);
+    MDB_val v_out;
+    // tx_ids are dense and monotonically increasing across blocks, so once the
+    // cursor is positioned we can advance sequentially with MDB_NEXT. When
+    // skipping coinbase txs (include_miner_tx_output_indices == false), the gap
+    // between consecutive lookups is 1 (the coinbase), so one extra MDB_NEXT
+    // skips it without a B-tree seek.
+    MDB_cursor_op out_op = MDB_SET;
+    if (have_next_output_tx_id)
+    {
+      if (expected_tx_id == next_output_tx_id)
+      {
+        out_op = MDB_NEXT;
+      }
+      else if (expected_tx_id > next_output_tx_id && expected_tx_id - next_output_tx_id == 1)
+      {
+        int skip_res = mdb_cursor_get(m_cur_tx_outputs, &k_out, &v_out, MDB_NEXT);
+        if (skip_res == 0)
+          out_op = MDB_NEXT;
+        else
+          k_out = {sizeof(seek), &seek};
+      }
+    }
+    int out_res = mdb_cursor_get(m_cur_tx_outputs, &k_out, &v_out, out_op);
+    if (out_res == MDB_NOTFOUND)
+      throw0(DB_ERROR(("Unexpected: no tx_outputs entry for tx id " + std::to_string(expected_tx_id) + ", but every tx should have one even if it has no outputs").c_str()));
+    else if (out_res)
+      throw0(DB_ERROR(lmdb_error("Error attempting to retrieve tx_outputs data from the db: ", out_res).c_str()));
+    uint64_t found_tx_id = 0;
+    if (k_out.mv_size != sizeof(uint64_t))
+      throw0(DB_ERROR("Unexpected key size in tx_outputs"));
+    memcpy(&found_tx_id, k_out.mv_data, sizeof(uint64_t));
+    if (found_tx_id != expected_tx_id)
+      throw0(DB_ERROR(("Unexpected tx_outputs key " + std::to_string(found_tx_id) + ", expected " + std::to_string(expected_tx_id)).c_str()));
+    if (v_out.mv_size % sizeof(uint64_t) != 0)
+      throw0(DB_ERROR("Unexpected value size in tx_outputs"));
+    next_output_tx_id = expected_tx_id + 1;
+    have_next_output_tx_id = true;
+
+    const size_t num_outputs = v_out.mv_size / sizeof(uint64_t);
+    out.resize(num_outputs);
+    if (num_outputs)
+      memcpy(out.data(), v_out.mv_data, num_outputs * sizeof(uint64_t));
+  };
 
   blocks.reserve(std::min<size_t>(max_block_count, 10000)); // guard against very large max count if only checking bytes
   const uint64_t blockchain_height = height();
@@ -4148,7 +4202,7 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
     // get the tx_id for the first tx (the first block's coinbase tx)
     if (h == start_height)
     {
-      crypto::hash hash = cryptonote::get_transaction_hash(b.miner_tx);
+      crypto::hash hash = get_miner_tx_hash ? current_block.first.second : cryptonote::get_transaction_hash(b.miner_tx);
       MDB_val_set(v, hash);
       result = mdb_cursor_get(m_cur_tx_indices, (MDB_val *)&zerokval, &v, MDB_GET_BOTH);
       if (result)
@@ -4160,10 +4214,24 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
       val_tx_id.mv_size = sizeof(tx_id);
     }
 
+    std::vector<std::vector<uint64_t>>* current_block_output_indices = nullptr;
     {
       result = mdb_cursor_get(m_cur_txs_pruned, &val_tx_id, &v, op);
       if (result)
         throw0(DB_ERROR(lmdb_error("Error attempting to retrieve transaction data from the db: ", result).c_str()));
+      if (output_indices)
+      {
+        if (val_tx_id.mv_size != sizeof(uint64_t))
+          throw0(DB_ERROR("Unexpected key size in txs_pruned"));
+        uint64_t coinbase_tx_id = 0;
+        memcpy(&coinbase_tx_id, val_tx_id.mv_data, sizeof(uint64_t));
+        output_indices->emplace_back();
+        current_block_output_indices = &output_indices->back();
+        current_block_output_indices->reserve(1 + b.tx_hashes.size());
+        current_block_output_indices->emplace_back();
+        if (include_miner_tx_output_indices)
+          read_tx_output_indices(coinbase_tx_id, current_block_output_indices->back());
+      }
       if (!pruned)
       {
         result = mdb_cursor_get(m_cur_txs_prunable, &val_tx_id, &v, MDB_SET);
@@ -4184,6 +4252,15 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
       if (result)
         throw0(DB_ERROR(lmdb_error("Error attempting to retrieve transaction data from the db: ", result).c_str()));
       tx_blob.assign((const char*)v.mv_data, v.mv_size);
+      if (current_block_output_indices)
+      {
+        if (val_tx_id.mv_size != sizeof(uint64_t))
+          throw0(DB_ERROR("Unexpected key size in txs_pruned"));
+        uint64_t cur_tx_id = 0;
+        memcpy(&cur_tx_id, val_tx_id.mv_data, sizeof(uint64_t));
+        current_block_output_indices->emplace_back();
+        read_tx_output_indices(cur_tx_id, current_block_output_indices->back());
+      }
 
       crypto::hash prunable_hash = crypto::null_hash;
       if (pruned)
