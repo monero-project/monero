@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <boost/asio/dispatch.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/range/adaptor/reversed.hpp>
@@ -495,10 +496,15 @@ bool Blockchain::deinit()
 
   MTRACE("Stopping blockchain read/write activity");
 
- // stop async service
+  // stop async service and block reader pool before closing LMDB so worker
+  // threads release their thread-local read transactions before mdb_env_close()
   m_async_work_idle.reset();
   m_async_pool.join_all();
   m_async_service.stop();
+  {
+    CRITICAL_REGION_LOCAL(m_block_read_pool_lock);
+    m_block_read_pool.reset();
+  }
 
   // as this should be called if handling a SIGSEGV, need to check
   // if m_db is a NULL pointer (and thus may have caused the illegal
@@ -2705,6 +2711,9 @@ bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qbloc
 // find split point between ours and foreign blockchain (or start at
 // blockchain height <req_start_block>), and return up to max_count FULL
 // blocks by reference.
+static constexpr size_t BLOCK_SERVE_READER_THREADS = 8;
+static constexpr size_t BLOCK_SERVE_MIN_PARALLEL_BLOCKS = 128;
+
 bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, const std::list<crypto::hash>& qblock_ids, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata> > > >& blocks, uint64_t& total_height, crypto::hash& top_hash, uint64_t& start_height, bool pruned, bool get_miner_tx_hash, const bool qblock_ids_exclusive, size_t max_block_count, size_t max_tx_count) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
@@ -2745,11 +2754,120 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
     }
   }
 
+  // Parallel cold-read path for ranges comfortably below the tip.
+  // Each worker opens its own LMDB read transaction; the caller deliberately
+  // holds no db_rtxn_guard across waiter.wait() so a concurrent LMDB map resize
+  // (once m_blockchain_lock is shared) cannot deadlock waiting for the caller's
+  // transaction while blocking the workers' transactions.
+  // Ranges reaching into BLOCK_SERVE_REORG_MARGIN take the single-snapshot
+  // serial path below.
+  CHECK_AND_ASSERT_MES(total_height > start_height, false, "chain height expected to be higher than start block");
+  const size_t available = total_height - start_height;
+  const size_t wanted = std::min(max_block_count, available);
+  blocks.reserve(std::min(std::min(wanted, (size_t)10000), available));
+
+  const size_t reader_threads = std::min(BLOCK_SERVE_READER_THREADS,
+      static_cast<size_t>(tools::get_max_concurrency()));
+  const bool below_reorg_margin = total_height > BLOCK_SERVE_REORG_MARGIN &&
+      start_height + wanted <= total_height - BLOCK_SERVE_REORG_MARGIN;
+  if (below_reorg_margin && wanted >= BLOCK_SERVE_MIN_PARALLEL_BLOCKS && reader_threads > 1)
+  {
+    tools::threadpool* pool = nullptr;
+    try
+    {
+      CRITICAL_REGION_LOCAL(m_block_read_pool_lock);
+      if (!m_block_read_pool)
+        m_block_read_pool = tools::threadpool::make(reader_threads);
+      pool = m_block_read_pool.get();
+    }
+    catch (const std::exception& e)
+    {
+      MERROR("Failed to start parallel block reader pool (" << e.what() << "), reading serially");
+      pool = nullptr;
+    }
+    if (pool)
+    {
+      const size_t nthreads = std::min(reader_threads, std::max<size_t>(1, wanted / 64));
+      const size_t per_thread = (wanted + nthreads - 1) / nthreads;
+      typedef std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata> > > > block_container_t;
+      std::vector<block_container_t> parts(nthreads);
+      std::vector<char> part_failed(nthreads, 0);
+      std::vector<std::exception_ptr> part_errors(nthreads);
+      tools::threadpool::waiter waiter(*pool);
+      for (size_t i = 0; i < nthreads; ++i)
+      {
+        const uint64_t sub_start = start_height + i * per_thread;
+        if (sub_start >= start_height + wanted)
+          break;
+        const size_t sub_count = std::min(per_thread, static_cast<size_t>(start_height + wanted - sub_start));
+        pool->submit(&waiter, [&, i, sub_start, sub_count]() {
+          try
+          {
+            // Bound each worker by the response's own caps to limit speculative
+            // memory without changing the merged output.
+            if (!m_db->get_blocks_from(sub_start, i == 0 ? 3 : 0, sub_count, max_tx_count,
+                                       FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE, parts[i], pruned,
+                                       get_miner_tx_hash))
+              part_failed[i] = 1;
+          }
+          catch (...)
+          {
+            part_errors[i] = std::current_exception();
+            part_failed[i] = 1;
+          }
+        });
+      }
+      waiter.wait();
+
+      // Merge in order, reproducing BlockchainLMDB::get_blocks_from()'s exact
+      // stopping rules (min_block_count = 3, num_txes += tx_hashes.size() + 1).
+      static constexpr size_t min_block_count = 3;
+      size_t size = 0;
+      size_t ntxes = 0;
+      bool done = false;
+      for (size_t p = 0; p < parts.size(); ++p)
+      {
+        if (done || blocks.size() >= max_block_count ||
+            !(size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE || blocks.size() < min_block_count))
+          break;
+        if (part_failed[p])
+        {
+          if (part_errors[p])
+            std::rethrow_exception(part_errors[p]);
+          return false;
+        }
+        for (auto& bd : parts[p])
+        {
+          if (blocks.size() >= max_block_count)
+          {
+            done = true;
+            break;
+          }
+          if (!(size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE || blocks.size() < min_block_count))
+          {
+            done = true;
+            break;
+          }
+          size += bd.first.first.size();
+          for (const auto& tx : bd.second)
+            size += std::get<2>(tx).size();
+          ntxes += bd.second.size() + 1;
+          blocks.push_back(std::move(bd));
+          if (blocks.size() >= min_block_count && ntxes >= max_tx_count)
+          {
+            done = true;
+            break;
+          }
+        }
+      }
+      return true;
+    }
+  }
+
   db_rtxn_guard rtxn_guard(m_db);
   top_hash = m_db->top_block_hash(&total_height);
   ++total_height;
   CHECK_AND_ASSERT_MES(total_height > start_height, false, "chain height expected to be higher than start block");
-  blocks.reserve(std::min(std::min(max_block_count, (size_t)10000), (size_t)(total_height - start_height)));
   CHECK_AND_ASSERT_MES(m_db->get_blocks_from(start_height, 3, max_block_count, max_tx_count, FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE, blocks, pruned, get_miner_tx_hash),
       false, "Error getting blocks");
 

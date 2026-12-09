@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <stdexcept>
@@ -53,6 +54,9 @@ public:
   }
   static threadpool *getNewForUnitTests(unsigned max_threads = 0) {
     return new threadpool(max_threads);
+  }
+  static std::unique_ptr<threadpool> make(unsigned max_threads = 0) {
+    return std::unique_ptr<threadpool>(new threadpool(max_threads));
   }
 
   // The waiter lets the caller know when all of its

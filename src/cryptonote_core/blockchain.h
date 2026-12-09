@@ -44,6 +44,7 @@
 #include <boost/multi_index/member.hpp>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -65,7 +66,7 @@
 #include "cryptonote_basic/hardfork.h"
 #include "blockchain_db/blockchain_db.h"
 
-namespace tools { class Notify; }
+namespace tools { class Notify; class threadpool; }
 
 namespace cryptonote
 {
@@ -487,6 +488,8 @@ namespace cryptonote
      * @return true if a block found in common, else false
      */
     bool find_blockchain_supplement(const std::list<crypto::hash>& qblock_ids, uint64_t& starter_offset) const;
+
+    static constexpr uint64_t BLOCK_SERVE_REORG_MARGIN = 60;
 
     /**
      * @brief get recent blocks for a foreign chain
@@ -1223,6 +1226,11 @@ namespace cryptonote
     boost::asio::io_context m_async_service;
     boost::thread_group m_async_pool;
     std::unique_ptr<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> m_async_work_idle;
+
+    // Dedicated block-serving reader pool (lazily started, torn down in deinit()
+    // before m_db->close() so worker threads release LMDB TLS before mdb_env_close()).
+    mutable epee::critical_section m_block_read_pool_lock;
+    mutable std::unique_ptr<tools::threadpool> m_block_read_pool;
 
     // some invalid blocks
     blocks_ext_by_hash m_invalid_blocks;     // crypto::hash -> block_extended_info
