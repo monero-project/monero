@@ -123,6 +123,14 @@ namespace epee
     }
     //-----------------------------------------------------------------------------------------------------------
     template<class t_struct>
+    bool store_t_to_binary(t_struct& str_in, std::string& binary_buff)
+    {
+      portable_storage ps;
+      str_in.store(ps);
+      return ps.store_to_binary(binary_buff);
+    }
+    //-----------------------------------------------------------------------------------------------------------
+    template<class t_struct>
     byte_slice store_t_to_binary(t_struct& str_in, size_t initial_buffer_size = 8192)
     {
       byte_slice binary_buff;

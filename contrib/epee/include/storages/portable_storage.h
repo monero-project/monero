@@ -87,6 +87,8 @@ namespace epee
       //-------------------------------------------------------------------------------
       bool		store_to_binary(byte_slice& target, std::size_t initial_buffer_size = 8192);
       bool		store_to_binary(byte_stream& ss);
+      std::size_t	size_of_binary() const;
+      bool		store_to_binary(std::string& target) const;
       bool		load_from_binary(const epee::span<const uint8_t> target, const limits_t *limits = nullptr);
       bool		load_from_binary(const std::string& target, const limits_t *limits = nullptr)
       {
@@ -99,6 +101,9 @@ namespace epee
       bool		  load_from_json(const std::string& source);
 
     private:
+      template<class t_stream>
+      void write_binary(t_stream& strm) const;
+
       section m_root;
       hsection	get_root_section() {return &m_root;}
       storage_entry* find_storage_entry(const std::string& pentry_name, hsection psection);

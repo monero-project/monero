@@ -28,6 +28,7 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <cstdint>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <vector>
 
@@ -332,4 +333,82 @@ TEST(epee_json, unicode_escape_bad_surrogate)
   EXPECT_FALSE(epee::serialization::load_t_from_json(o, "{\"x\":\"\\uD83D\"}"));
   EXPECT_FALSE(epee::serialization::load_t_from_json(o, "{\"x\":\"\\uDE00\"}"));
   EXPECT_FALSE(epee::serialization::load_t_from_json(o, "{\"x\":\"\\uD83D\\u0041\"}"));
+}
+
+namespace
+{
+struct ComplexBinaryInner
+{
+  std::string blob;
+  std::vector<uint64_t> indices;
+
+  BEGIN_KV_SERIALIZE_MAP()
+    KV_SERIALIZE(blob)
+    KV_SERIALIZE(indices)
+  END_KV_SERIALIZE_MAP()
+};
+
+struct ComplexBinaryObj
+{
+  uint64_t height;
+  bool flag;
+  std::string empty;
+  std::string text;
+  std::vector<std::string> strings;
+  std::vector<ComplexBinaryInner> items;
+
+  BEGIN_KV_SERIALIZE_MAP()
+    KV_SERIALIZE(height)
+    KV_SERIALIZE(flag)
+    KV_SERIALIZE(empty)
+    KV_SERIALIZE(text)
+    KV_SERIALIZE(strings)
+    KV_SERIALIZE(items)
+  END_KV_SERIALIZE_MAP()
+};
+}
+
+TEST(epee_binary, store_to_string_matches_byte_slice)
+{
+  ComplexBinaryObj obj{};
+  obj.height = 3500000;
+  obj.flag = true;
+  obj.empty = "";
+  obj.text = std::string(100000, 'x');
+  obj.strings = {"", "short", std::string(200, 'y')};
+  obj.items = {
+    {std::string("\x00\x01\xff", 3), {0, 1, 2, 1000000}},
+    {"", {}},
+    {std::string(5000, 'z'), {42}}
+  };
+
+  epee::serialization::portable_storage ps;
+  obj.store(ps);
+
+  epee::byte_slice slice;
+  ASSERT_TRUE(ps.store_to_binary(slice));
+  EXPECT_EQ(ps.size_of_binary(), slice.size());
+
+  std::string out = "stale content that must be cleared";
+  ASSERT_TRUE(ps.store_to_binary(out));
+  ASSERT_EQ(out.size(), slice.size());
+  EXPECT_EQ(0, std::memcmp(out.data(), slice.data(), slice.size()));
+
+  std::string out2;
+  ASSERT_TRUE(epee::serialization::store_t_to_binary(obj, out2));
+  EXPECT_EQ(out, out2);
+
+  ComplexBinaryObj roundtrip{};
+  ASSERT_TRUE(epee::serialization::load_t_from_binary(roundtrip, out2));
+  EXPECT_EQ(roundtrip.height, obj.height);
+  EXPECT_EQ(roundtrip.flag, obj.flag);
+  EXPECT_EQ(roundtrip.empty, obj.empty);
+  EXPECT_EQ(roundtrip.text, obj.text);
+  EXPECT_EQ(roundtrip.strings, obj.strings);
+  ASSERT_EQ(roundtrip.items.size(), obj.items.size());
+  for (size_t i = 0; i < obj.items.size(); ++i)
+  {
+    EXPECT_EQ(roundtrip.items[i].blob, obj.items[i].blob);
+    EXPECT_EQ(roundtrip.items[i].indices, obj.items[i].indices);
+  }
 }

@@ -54,15 +54,58 @@ namespace serialization
     CATCH_ENTRY("portable_storage::store_to_binary", false);
   }
 
-  bool portable_storage::store_to_binary(byte_stream& ss)
+  namespace
   {
-    TRY_ENTRY();
+    struct counting_sink
+    {
+      std::size_t bytes = 0;
+      void write(const char*, std::size_t len) { bytes += len; }
+    };
+
+    struct string_sink
+    {
+      std::string& out;
+      void write(const char* data, std::size_t len)
+      {
+        if (len)
+          out.append(data, len);
+      }
+    };
+  }
+
+  template<class t_stream>
+  void portable_storage::write_binary(t_stream& strm) const
+  {
     storage_block_header sbh{};
     sbh.m_signature_a = SWAP32LE(PORTABLE_STORAGE_SIGNATUREA);
     sbh.m_signature_b = SWAP32LE(PORTABLE_STORAGE_SIGNATUREB);
     sbh.m_ver = PORTABLE_STORAGE_FORMAT_VER;
-    ss.write(epee::as_byte_span(sbh));
-    pack_entry_to_buff(ss, m_root);
+    strm.write(reinterpret_cast<const char*>(&sbh), sizeof(sbh));
+    pack_entry_to_buff(strm, m_root);
+  }
+
+  std::size_t portable_storage::size_of_binary() const
+  {
+    counting_sink sink;
+    write_binary(sink);
+    return sink.bytes;
+  }
+
+  bool portable_storage::store_to_binary(std::string& target) const
+  {
+    TRY_ENTRY();
+    target.clear();
+    target.reserve(size_of_binary());
+    string_sink sink{target};
+    write_binary(sink);
+    return true;
+    CATCH_ENTRY("portable_storage::store_to_binary", false);
+  }
+
+  bool portable_storage::store_to_binary(byte_stream& ss)
+  {
+    TRY_ENTRY();
+    write_binary(ss);
     return true;
     CATCH_ENTRY("portable_storage::store_to_binary", false);
   }
