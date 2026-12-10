@@ -59,6 +59,7 @@ using namespace epee;
 
 #include "crypto/crypto.h"
 #include "util.h"
+#include "utf8.h"
 #include "stack_trace.h"
 #include "memwipe.h"
 #include "net/http_client.h"                        // epee::net_utils::...
@@ -915,57 +916,19 @@ namespace tools
     int bytes = 1;
     size_t sw = 0;
     char wbuf[8], *wptr;
-    while (avail--)
+    while (avail)
     {
-      if ((*ptr & 0x80) == 0)
-      {
-        cp = *ptr++;
-        bytes = 1;
-      }
-      else if ((*ptr & 0xe0) == 0xc0)
-      {
-        if (avail < 1)
-        {
-          MERROR("Invalid UTF-8");
-          return std::make_pair(s, s.size());
-        }
-        cp = (*ptr++ & 0x1f) << 6;
-        cp |= *ptr++ & 0x3f;
-        --avail;
-        bytes = 2;
-      }
-      else if ((*ptr & 0xf0) == 0xe0)
-      {
-        if (avail < 2)
-        {
-          MERROR("Invalid UTF-8");
-          return std::make_pair(s, s.size());
-        }
-        cp = (*ptr++ & 0xf) << 12;
-        cp |= (*ptr++ & 0x3f) << 6;
-        cp |= *ptr++ & 0x3f;
-        avail -= 2;
-        bytes = 3;
-      }
-      else if ((*ptr & 0xf8) == 0xf0)
-      {
-        if (avail < 3)
-        {
-          MERROR("Invalid UTF-8");
-          return std::make_pair(s, s.size());
-        }
-        cp = (*ptr++ & 0x7) << 18;
-        cp |= (*ptr++ & 0x3f) << 12;
-        cp |= (*ptr++ & 0x3f) << 6;
-        cp |= *ptr++ & 0x3f;
-        avail -= 3;
-        bytes = 4;
-      }
-      else
+      uint32_t decoded = 0;
+      const size_t used = utf8decode(ptr, avail, decoded);
+      if (used == 0)
       {
         MERROR("Invalid UTF-8");
         return std::make_pair(s, s.size());
       }
+      ptr += used;
+      avail -= used;
+      cp = decoded;
+      bytes = (int)used;
 
       wptr = wbuf;
       switch (bytes)

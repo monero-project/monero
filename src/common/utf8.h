@@ -29,11 +29,70 @@
 #pragma once 
 
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <cwchar>
 #include <stdexcept>
 
 namespace tools
 {
+  // Decode one character from the UTF-8 string at ptr, which holds len bytes.
+  // Returns the number of bytes the character occupies, or 0 if the bytes at
+  // ptr are not a well formed UTF-8 sequence (bad continuation byte, overlong
+  // encoding, UTF-16 surrogate half, or code point past U+10FFFF).
+  inline size_t utf8decode(const char *ptr, size_t len, uint32_t &cp)
+  {
+    if (len == 0)
+      return 0;
+
+    const unsigned char *bytes = reinterpret_cast<const unsigned char*>(ptr);
+    uint32_t c, lowest;
+    size_t n;
+
+    if ((bytes[0] & 0x80) == 0)
+    {
+      cp = bytes[0];
+      return 1;
+    }
+    else if ((bytes[0] & 0xe0) == 0xc0)
+    {
+      c = bytes[0] & 0x1f;
+      lowest = 0x80;
+      n = 2;
+    }
+    else if ((bytes[0] & 0xf0) == 0xe0)
+    {
+      c = bytes[0] & 0xf;
+      lowest = 0x800;
+      n = 3;
+    }
+    else if ((bytes[0] & 0xf8) == 0xf0)
+    {
+      c = bytes[0] & 0x7;
+      lowest = 0x10000;
+      n = 4;
+    }
+    else
+      return 0;
+
+    if (len < n)
+      return 0;
+    for (size_t i = 1; i < n; ++i)
+    {
+      if ((bytes[i] & 0xc0) != 0x80)
+        return 0;
+      c = (c << 6) | (bytes[i] & 0x3f);
+    }
+
+    // a code point has exactly one encoding, and surrogate halves are not
+    // characters, so anything else here is ill formed
+    if (c < lowest || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)
+      return 0;
+
+    cp = c;
+    return n;
+  }
+
   template<typename T, typename Transform>
   inline T utf8canonical(const T &s, Transform t = [](wint_t c)->wint_t { return c; })
   {
@@ -43,47 +102,16 @@ namespace tools
     wint_t cp = 0;
     int bytes = 1;
     char wbuf[8], *wptr;
-    while (avail--)
+    while (avail)
     {
-      if ((*ptr & 0x80) == 0)
-      {
-        cp = *ptr++;
-        bytes = 1;
-      }
-      else if ((*ptr & 0xe0) == 0xc0)
-      {
-        if (avail < 1)
-          throw std::runtime_error("Invalid UTF-8");
-        cp = (*ptr++ & 0x1f) << 6;
-        cp |= *ptr++ & 0x3f;
-        --avail;
-        bytes = 2;
-      }
-      else if ((*ptr & 0xf0) == 0xe0)
-      {
-        if (avail < 2)
-          throw std::runtime_error("Invalid UTF-8");
-        cp = (*ptr++ & 0xf) << 12;
-        cp |= (*ptr++ & 0x3f) << 6;
-        cp |= *ptr++ & 0x3f;
-        avail -= 2;
-        bytes = 3;
-      }
-      else if ((*ptr & 0xf8) == 0xf0)
-      {
-        if (avail < 3)
-          throw std::runtime_error("Invalid UTF-8");
-        cp = (*ptr++ & 0x7) << 18;
-        cp |= (*ptr++ & 0x3f) << 12;
-        cp |= (*ptr++ & 0x3f) << 6;
-        cp |= *ptr++ & 0x3f;
-        avail -= 3;
-        bytes = 4;
-      }
-      else
+      uint32_t decoded = 0;
+      const size_t used = utf8decode(ptr, avail, decoded);
+      if (used == 0)
         throw std::runtime_error("Invalid UTF-8");
+      ptr += used;
+      avail -= used;
 
-      cp = t(cp);
+      cp = t(decoded);
       if (cp <= 0x7f)
         bytes = 1;
       else if (cp <= 0x7ff)
