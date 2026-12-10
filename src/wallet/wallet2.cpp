@@ -1699,6 +1699,8 @@ crypto::public_key wallet2::get_subaddress_spend_public_key(const cryptonote::su
 //----------------------------------------------------------------------------------------------------
 std::string wallet2::get_subaddress_as_str(const cryptonote::subaddress_index& index) const
 {
+  if (m_multisig && !get_multisig_status().is_ready)
+    return {};
   cryptonote::account_public_address address = get_subaddress(index);
   return cryptonote::get_account_address_as_str(m_nettype, !index.is_zero(), address);
 }
@@ -5818,6 +5820,23 @@ void wallet2::setup_new_blockchain()
   add_subaddress_account(tr("Primary account"));
 }
 
+void wallet2::remove_address_files(const std::string &wallet_file) const
+{
+  if (wallet_file.empty())
+    return;
+
+  const auto remove_file = [](const std::string &path) {
+    boost::system::error_code ec;
+    if (!boost::filesystem::is_directory(boost::filesystem::symlink_status(path, ec)))
+      boost::filesystem::remove(path, ec);
+    if (ec)
+      MERROR("Failed to remove address file " << path << ": " << ec.message());
+  };
+  remove_file(wallet_file + ".address.txt");
+  if (!m_is_background_wallet && m_background_sync_type == BackgroundSyncCustomPassword)
+    remove_file(make_background_wallet_file_name(wallet_file) + ".address.txt");
+}
+
 void wallet2::create_keys_file(const std::string &wallet_, bool watch_only, const epee::wipeable_string &password, bool create_address_file)
 {
   if (!wallet_.empty())
@@ -5825,7 +5844,9 @@ void wallet2::create_keys_file(const std::string &wallet_, bool watch_only, cons
     bool r = store_keys(m_keys_file, password, watch_only);
     THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_keys_file);
 
-    if (create_address_file)
+    if (m_multisig)
+      remove_address_files(m_wallet_file);
+    else if (create_address_file)
     {
       r = save_to_file(m_wallet_file + ".address.txt", m_account.get_public_address_str(m_nettype), true);
       if(!r) MERROR("String with address text not saved");
@@ -5932,7 +5953,7 @@ void wallet2::finish_generate(const std::string& wallet_, bool watch_only, const
  * \param  wallet_              Name of wallet file
  * \param  password             Password of wallet file
  * \param  multisig_data        The multisig restore info and keys
- * \param  create_address_file  Whether to create an address file
+ * \param  create_address_file  Whether to create an address file (ignored for multisig wallets)
  */
 void wallet2::generate(const std::string& wallet_, const epee::wipeable_string& password,
   const epee::wipeable_string& multisig_data, bool create_address_file)
@@ -6355,8 +6376,7 @@ std::string wallet2::make_multisig(const epee::wipeable_string &password,
   // re-encrypt keys
   unlocker.reset();
 
-  if (!m_wallet_file.empty())
-    this->create_keys_file(m_wallet_file, false, password, boost::filesystem::exists(m_wallet_file + ".address.txt"));
+  this->create_keys_file(m_wallet_file, false, password, false);
 
   this->setup_new_blockchain();
 
@@ -6427,21 +6447,10 @@ std::string wallet2::exchange_multisig_keys(const epee::wipeable_string &passwor
   // release the local key unlocker before writing the wallet keys file
   unlocker.reset();
 
-  // why is this necessary? who knows...
+  this->create_keys_file(m_wallet_file, false, password, false);
+
   if (multisig_account.multisig_is_ready())
   {
-    if (!m_wallet_file.empty())
-    {
-      bool r = this->store_keys(m_keys_file, password, false);
-      THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_keys_file);
-
-      if (boost::filesystem::exists(m_wallet_file + ".address.txt"))
-      {
-        r = this->save_to_file(m_wallet_file + ".address.txt", m_account.get_public_address_str(m_nettype), true);
-        if(!r) MERROR("String with address text not saved");
-      }
-    }
-
     m_subaddresses.clear();
     m_subaddress_labels.clear();
     this->add_subaddress_account(tr("Primary account"));
@@ -6449,10 +6458,6 @@ std::string wallet2::exchange_multisig_keys(const epee::wipeable_string &passwor
     if (!m_wallet_file.empty())
       this->store();
   }
-
-  // wallet/file relationship
-  if (!m_wallet_file.empty())
-    this->create_keys_file(m_wallet_file, false, password, boost::filesystem::exists(m_wallet_file + ".address.txt"));
 
   return multisig_account.get_next_kex_round_msg();
 }
@@ -6888,6 +6893,7 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
   THROW_WALLET_EXCEPTION_IF((use_fs && !keys_buf.empty()) || (!use_fs && keys_buf.empty()), error::file_read_error, "must load keys either from file system or from buffer");\
 
   boost::system::error_code e;
+  bool remove_stale_address_files = false;
   if (use_fs)
   {
     bool exists = boost::filesystem::exists(m_keys_file, e);
@@ -6901,8 +6907,16 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
     {
       THROW_WALLET_EXCEPTION_IF(true, error::file_read_error, m_keys_file);
     }
-    LOG_PRINT_L0("Loaded wallet keys file, with public address: " << m_account.get_public_address_str(m_nettype));
     lock_keys_file();
+    if (m_multisig && !get_multisig_status().is_ready)
+    {
+      THROW_WALLET_EXCEPTION_IF(!is_keys_file_locked(), error::wallet_internal_error, "Cannot remove address files without the wallet keys lock");
+      // Older wallets could write a provisional address during key exchange.
+      remove_stale_address_files = true;
+      LOG_PRINT_L0("Loaded wallet keys file");
+    }
+    else
+      LOG_PRINT_L0("Loaded wallet keys file, with public address: " << m_account.get_public_address_str(m_nettype));
   }
   else if (!load_keys_buf(keys_buf, password))
   {
@@ -6914,6 +6928,8 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
   //keys loaded ok!
   //try to load wallet cache. but even if we failed, it is not big problem
   load_wallet_cache(use_fs, cache_buf);
+  if (remove_stale_address_files)
+    remove_address_files(m_wallet_file);
 
   // Wallets used to wipe, but not erase, old unused multisig key info, which lead to huge memory leaks.
   // Here we erase these multisig keys if they're zero'd out to free up space.
@@ -7363,7 +7379,9 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   if (!same_file && had_old_wallet_files)
   {
     bool r = false;
-    if (boost::filesystem::exists(old_address_file))
+    if (m_multisig)
+      remove_address_files(old_file);
+    else if (boost::filesystem::exists(old_address_file))
     {
       // save address to the new file
       const std::string address_file = m_wallet_file + ".address.txt";
@@ -7425,7 +7443,9 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     }
   }
 
-  if (!had_old_wallet_files && m_nettype != MAINNET)
+  if (!same_file && m_multisig)
+    remove_address_files(m_wallet_file);
+  else if (!had_old_wallet_files && m_nettype != MAINNET)
   {
     const bool r = save_to_file(m_wallet_file + ".address.txt", m_account.get_public_address_str(m_nettype), true);
     if (!r) MERROR("String with address text not saved");
@@ -14539,7 +14559,7 @@ void wallet2::store_background_keys(const crypto::chacha_key &custom_background_
 
   // GUI uses the address file to differentiate non-mainnet wallets in the UI
   const std::string background_address_file = make_background_wallet_file_name(m_wallet_file) + ".address.txt";
-  if (m_nettype != MAINNET && !boost::filesystem::exists(background_address_file))
+  if (!m_multisig && m_nettype != MAINNET && !boost::filesystem::exists(background_address_file))
   {
     r = save_to_file(background_address_file, m_account.get_public_address_str(m_nettype), true);
     if (!r) MERROR("String with address text not saved");

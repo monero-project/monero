@@ -643,7 +643,7 @@ private:
      * \param  wallet_              Name of wallet file
      * \param  password             Password of wallet file
      * \param  multisig_data        The multisig restore info and keys
-     * \param  create_address_file  Whether to create an address file
+     * \param  create_address_file  Whether to create an address file (ignored for multisig wallets)
      */
     void generate(const std::string& wallet_, const epee::wipeable_string& password,
       const epee::wipeable_string& multisig_data, bool create_address_file = false);
@@ -1710,6 +1710,7 @@ private:
 
     void init_type(hw::device::device_type device_type);
     void setup_new_blockchain();
+    void remove_address_files(const std::string &wallet_file) const;
     void create_keys_file(const std::string &wallet_, bool watch_only, const epee::wipeable_string &password, bool create_address_file);
 
     wallet_device_callback * get_device_callback();
