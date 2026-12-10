@@ -97,6 +97,18 @@ namespace cryptonote
     return bp_clawback;
   }
 
+  static void get_tree_hash(const std::vector<crypto::hash>& tx_hashes, crypto::hash& h)
+  {
+    tree_hash(tx_hashes.data(), tx_hashes.size(), h);
+  }
+
+  static crypto::hash get_tree_hash(const std::vector<crypto::hash>& tx_hashes)
+  {
+    crypto::hash h = null_hash;
+    get_tree_hash(tx_hashes, h);
+    return h;
+  }
+
   bool passes_max_size_check(const bool max_size_check, const blobdata_ref &tx_blob)
   {
     if (!max_size_check)
@@ -1648,8 +1660,8 @@ namespace cryptonote
   blobdata get_block_hashing_blob(const block& b)
   {
     blobdata blob = t_serializable_object_to_blob(static_cast<block_header>(b));
-    crypto::hash tree_root_hash = get_tx_tree_hash(b);
-    blob.append(reinterpret_cast<const char*>(&tree_root_hash), sizeof(tree_root_hash));
+    crypto::hash block_content_hash = get_block_content_hash(b);
+    blob.append(reinterpret_cast<const char*>(&block_content_hash), sizeof(block_content_hash));
     blob.append(tools::get_varint_data(b.tx_hashes.size()+1));
     return blob;
   }
@@ -1790,29 +1802,31 @@ namespace cryptonote
     return t_serializable_object_to_blob(tx, b_blob);
   }
   //---------------------------------------------------------------
-  void get_tx_tree_hash(const std::vector<crypto::hash>& tx_hashes, crypto::hash& h)
+  crypto::hash get_block_content_hash(const block& b)
   {
-    tree_hash(tx_hashes.data(), tx_hashes.size(), h);
-  }
-  //---------------------------------------------------------------
-  crypto::hash get_tx_tree_hash(const std::vector<crypto::hash>& tx_hashes)
-  {
-    crypto::hash h = null_hash;
-    get_tx_tree_hash(tx_hashes, h);
-    return h;
-  }
-  //---------------------------------------------------------------
-  crypto::hash get_tx_tree_hash(const block& b)
-  {
-    std::vector<crypto::hash> txs_ids;
-    txs_ids.reserve(1 + b.tx_hashes.size());
-    crypto::hash h = null_hash;
-    size_t bl_sz = 0;
-    CHECK_AND_ASSERT_THROW_MES(get_transaction_hash(b.miner_tx, h, bl_sz), "Failed to calculate transaction hash");
-    txs_ids.push_back(h);
+    // The miner transaction goes first in the Merkle tree so that mining software can update nonces
+    // within, and then the block content hash can be recalculated by re-hashing the left-hand side
+    // of the tree. The number of FCMP tree layers and FCMP tree root go in the following slots so
+    // that they are at a fixed index.
+
+    std::vector<crypto::hash> hashes;
+    hashes.reserve(1 + 1 + 1 + b.tx_hashes.size());
+    // 1. Miner tx
+    hashes.push_back(get_transaction_hash(b.miner_tx));
+    if (b.major_version >= HF_VERSION_FCMP_PLUS_PLUS)
+    {
+      // 2. n tree layers in FCMP++ tree
+      static_assert(sizeof(crypto::hash) >= sizeof(uint8_t), "crypto::hash is too small");
+      hashes.push_back(crypto::hash{static_cast<char>(b.fcmp_pp_n_tree_layers)});
+      // 3. FCMP++ tree root
+      crypto::hash &h = hashes.emplace_back();
+      static_assert(sizeof(crypto::hash) == sizeof(crypto::ec_point), "hash/ec_point size mismatch");
+      memcpy(&h, &b.fcmp_pp_tree_root, sizeof(crypto::hash));
+    }
+    // 4. All other txs
     for(auto& th: b.tx_hashes)
-      txs_ids.push_back(th);
-    return get_tx_tree_hash(txs_ids);
+      hashes.push_back(th);
+    return get_tree_hash(hashes);
   }
   //---------------------------------------------------------------
   static bool get_block_longhash_202612(const blobdata_ref block_hashing_blob, crypto::hash &res)

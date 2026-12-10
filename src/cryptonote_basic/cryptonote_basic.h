@@ -634,6 +634,8 @@ namespace cryptonote
       hash_valid(b.is_hash_valid()),
       miner_tx(b.miner_tx),
       tx_hashes(b.tx_hashes),
+      fcmp_pp_n_tree_layers(b.fcmp_pp_n_tree_layers),
+      fcmp_pp_tree_root(b.fcmp_pp_tree_root),
       hash(b.hash)
     {}
     block(block &&b):
@@ -641,6 +643,8 @@ namespace cryptonote
       hash_valid(b.is_hash_valid()),
       miner_tx(std::move(b.miner_tx)),
       tx_hashes(std::move(b.tx_hashes)),
+      fcmp_pp_n_tree_layers(std::move(b.fcmp_pp_n_tree_layers)),
+      fcmp_pp_tree_root(std::move(b.fcmp_pp_tree_root)),
       hash(std::move(b.hash))
     {
       b.miner_tx.set_null();
@@ -654,6 +658,8 @@ namespace cryptonote
         hash_valid = b.is_hash_valid();
         miner_tx = b.miner_tx;
         tx_hashes = b.tx_hashes;
+        fcmp_pp_n_tree_layers = b.fcmp_pp_n_tree_layers;
+        fcmp_pp_tree_root = b.fcmp_pp_tree_root;
         hash = b.hash;
       }
       return *this;
@@ -666,6 +672,8 @@ namespace cryptonote
         hash_valid = b.is_hash_valid();
         miner_tx = std::move(b.miner_tx);
         tx_hashes = std::move(b.tx_hashes);
+        fcmp_pp_n_tree_layers = b.fcmp_pp_n_tree_layers;
+        fcmp_pp_tree_root = b.fcmp_pp_tree_root;
         hash = std::move(b.hash);
         b.miner_tx.set_null();
         b.tx_hashes.clear();
@@ -680,6 +688,10 @@ namespace cryptonote
     transaction miner_tx;
     std::vector<crypto::hash> tx_hashes;
 
+    // We include both n tree layers and the root so SPV nodes can verify FCMP++ proofs
+    uint8_t fcmp_pp_n_tree_layers{0};
+    crypto::ec_point fcmp_pp_tree_root{};
+
     // hash cash
     mutable crypto::hash hash;
 
@@ -692,6 +704,13 @@ namespace cryptonote
       FIELD(tx_hashes)
       if (tx_hashes.size() > CRYPTONOTE_MAX_TX_PER_BLOCK)
         return false;
+      if (major_version >= HF_VERSION_FCMP_PLUS_PLUS)
+      {
+        FIELD(fcmp_pp_n_tree_layers)
+        if (fcmp_pp_n_tree_layers > FCMP_PLUS_PLUS_MAX_LAYERS)
+          return false;
+        FIELD(fcmp_pp_tree_root)
+      }
     END_SERIALIZE()
   };
 
