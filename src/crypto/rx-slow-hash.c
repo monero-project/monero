@@ -37,6 +37,7 @@
 #include <limits.h>
 
 #include "randomx.h"
+#include "rx-slow-hash-guard.h"
 #include "c_threads.h"
 #include "hash-ops.h"
 #include "misc_log_ex.h"
@@ -264,7 +265,7 @@ static void rx_init_full_vm(randomx_flags flags, randomx_vm** vm)
 static void rx_init_light_vm(randomx_flags flags, randomx_vm** vm, randomx_cache* cache)
 {
   if (*vm) {
-    randomx_vm_set_cache(*vm, cache);
+    rx_randomx_vm_set_cache(*vm, cache);
     return;
   }
 
@@ -371,7 +372,7 @@ static CTHR_THREAD_RTYPE rx_set_main_seedhash_thread(void *arg) {
   rx_alloc_dataset(flags, &main_dataset, 0);
   rx_alloc_cache(flags, &main_cache);
 
-  randomx_init_cache(main_cache, info->seedhash, HASH_SIZE);
+  rx_randomx_init_cache(main_cache, info->seedhash, HASH_SIZE);
   minfo(RX_LOGCAT, "RandomX main cache initialized");
 
   CTHR_RWLOCK_UNLOCK_WRITE(main_cache_lock);
@@ -418,7 +419,7 @@ void rx_slow_hash(const char *seedhash, const void *data, size_t length, char *r
       if (is_main(seedhash)) {
         rx_init_full_vm(flags, &main_vm_full);
         if (main_vm_full) {
-          randomx_calculate_hash(main_vm_full, data, length, result_hash);
+          rx_randomx_calculate_hash(main_vm_full, data, length, result_hash);
           success = 1;
         }
       }
@@ -428,7 +429,7 @@ void rx_slow_hash(const char *seedhash, const void *data, size_t length, char *r
       // Double check that main_seedhash didn't change
       if (is_main(seedhash)) {
         rx_init_light_vm(flags, &main_vm_light, main_cache);
-        randomx_calculate_hash(main_vm_light, data, length, result_hash);
+        rx_randomx_calculate_hash(main_vm_light, data, length, result_hash);
         success = 1;
       }
       CTHR_RWLOCK_UNLOCK_READ(main_cache_lock);
@@ -450,7 +451,7 @@ void rx_slow_hash(const char *seedhash, const void *data, size_t length, char *r
       minfo(RX_LOGCAT, "RandomX new secondary seed hash is %s", buf);
 
       rx_alloc_cache(flags, &secondary_cache);
-      randomx_init_cache(secondary_cache, seedhash, HASH_SIZE);
+      rx_randomx_init_cache(secondary_cache, seedhash, HASH_SIZE);
       minfo(RX_LOGCAT, "RandomX secondary cache updated");
       memcpy(secondary_seedhash, seedhash, HASH_SIZE);
       secondary_seedhash_set = 1;
@@ -461,7 +462,7 @@ void rx_slow_hash(const char *seedhash, const void *data, size_t length, char *r
   CTHR_RWLOCK_LOCK_READ(secondary_cache_lock);
   if (is_secondary(seedhash)) {
     rx_init_light_vm(flags, &secondary_vm_light, secondary_cache);
-    randomx_calculate_hash(secondary_vm_light, data, length, result_hash);
+    rx_randomx_calculate_hash(secondary_vm_light, data, length, result_hash);
     success = 1;
   }
   CTHR_RWLOCK_UNLOCK_READ(secondary_cache_lock);
@@ -477,13 +478,13 @@ void rx_slow_hash(const char *seedhash, const void *data, size_t length, char *r
     hash2hex(seedhash, buf);
     minfo(RX_LOGCAT, "RandomX new secondary seed hash is %s", buf);
 
-    randomx_init_cache(secondary_cache, seedhash, HASH_SIZE);
+    rx_randomx_init_cache(secondary_cache, seedhash, HASH_SIZE);
     minfo(RX_LOGCAT, "RandomX secondary cache updated");
     memcpy(secondary_seedhash, seedhash, HASH_SIZE);
     secondary_seedhash_set = 1;
   }
   rx_init_light_vm(flags, &secondary_vm_light, secondary_cache);
-  randomx_calculate_hash(secondary_vm_light, data, length, result_hash);
+  rx_randomx_calculate_hash(secondary_vm_light, data, length, result_hash);
   CTHR_RWLOCK_UNLOCK_WRITE(secondary_cache_lock);
 }
 
