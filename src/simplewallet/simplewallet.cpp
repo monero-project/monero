@@ -186,7 +186,7 @@ namespace
   const command_line::arg_descriptor<bool> arg_create_address_file = {"create-address-file", sw::tr("Create a main address file for new wallets"), false};
   const command_line::arg_descriptor<std::string> arg_subaddress_lookahead = {"subaddress-lookahead", tools::wallet2::tr("Set subaddress lookahead sizes to <major>:<minor>"), ""};
   const command_line::arg_descriptor<bool> arg_use_english_language_names = {"use-english-language-names", sw::tr("Display English language names"), false};
-  const command_line::arg_descriptor<bool> arg_use_legacy_seed = {"use-legacy-seed", sw::tr("Use 25 word legacy seed instead of Polyseed"), false};
+  const command_line::arg_descriptor<bool> arg_use_legacy_seed = {"use-legacy-seed", sw::tr("No longer supported, new wallets use Polyseed. Legacy seeds may still be restored"), false};
 
   const command_line::arg_descriptor< std::vector<std::string> > arg_command = {"command", sw::tr("Run built-in wallet command and exit")};
 
@@ -972,6 +972,14 @@ bool simple_wallet::print_seed(bool encrypted, bool as_legacy_seed)
     fail_msg_writer() << tr("wallet has a Polyseed which can't get encrypted using this command");
     return true;
   }
+  if (as_legacy_seed)
+  {
+    message_writer(console_color_yellow, true) << tr("WARNING: A legacy seed is your private spend key in word form. A wallet restored from it "
+      "is a legacy seed wallet and loses the protection of Polyseed, whose keys are derived by hashing. "
+      "Only use the legacy seed if you are unable to use your Polyseed, and keep your Polyseed as your backup.");
+    if (!command_line::is_yes(input_line(tr("Display the legacy seed anyway?"), true)))
+      return true;
+  }
 
   SCOPED_WALLET_UNLOCK();
 
@@ -1018,6 +1026,7 @@ bool simple_wallet::print_seed(bool encrypted, bool as_legacy_seed)
   if (success) 
   {
     print_seed(seed, as_legacy_seed, birthday, is_encrypted);
+    warn_if_not_polyseed();
   }
   else
   {
@@ -3299,7 +3308,7 @@ simple_wallet::simple_wallet()
                            tr("Display the wallet seed"));
   m_cmd_binder.set_handler("legacy_seed",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::legacy_seed, _1),
-                           tr("Display a Polyseed as a legacy seed"));
+                           tr("Display a Polyseed as a legacy seed. Not recommended: a wallet restored from a legacy seed loses the protection of the Polyseed."));
   m_cmd_binder.set_handler("restore_height",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::restore_height, _1),
                            tr("Display the restore height"));
@@ -3958,6 +3967,16 @@ bool simple_wallet::ask_wallet_create_if_needed(const std::string &wallet_dir)
   return false;
 }
 
+void simple_wallet::warn_if_not_polyseed()
+{
+  if (!m_wallet || m_wallet->is_polyseed() || m_wallet->watch_only() || m_wallet->key_on_device() ||
+      m_wallet->is_background_wallet() || m_wallet->get_multisig_status().multisig_is_active)
+    return;
+  message_writer(console_color_yellow, true) << tr("This wallet does not use a Polyseed. Its keys are not derived by hashing a seed, "
+    "which gives weaker protection against future attacks on elliptic curve cryptography.");
+  message_writer(console_color_yellow, true) << tr("It is recommended to create a new wallet, which will use a Polyseed, and move your funds to it.");
+}
+//----------------------------------------------------------------------------------------------------
 /*!
  * \brief Prints the seed with a nice message
  * \param seed seed to print
@@ -4075,13 +4094,20 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
     enable_multisig = true;
   }
 
+  if (m_use_legacy_seed && !m_generate_new.empty() && !m_restoring)
+  {
+    fail_msg_writer() << tr("Creating new wallets with a 25-word legacy seed is no longer supported, new wallets use a Polyseed.");
+    fail_msg_writer() << tr("Legacy seeds use the wallet's private spend key directly as the seed, while a Polyseed is hashed to derive the keys.");
+    return false;
+  }
+
   if (!m_generate_new.empty() || m_restoring)
   {
     if (!m_subaddress_lookahead.empty() && !parse_subaddress_lookahead(m_subaddress_lookahead))
       return false;
 
     std::string old_language;
-    bool is_polyseed = !m_restoring && !m_non_deterministic && !m_use_legacy_seed;
+    bool is_polyseed = !m_restoring && !m_non_deterministic;
     polyseed::data polyseed(POLYSEED_MONERO);
 
     // check for recover flag.  if present, require electrum word list (only recovery option for now).
@@ -4697,6 +4723,8 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
 
   if (welcome)
     message_writer(console_color_yellow, true) << tr("If you are new to Monero, type \"welcome\" for a brief overview.");
+
+  warn_if_not_polyseed();
 
   m_last_activity_time = time(NULL);
   return true;

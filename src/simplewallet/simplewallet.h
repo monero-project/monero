@@ -309,6 +309,11 @@ namespace cryptonote
     void print_seed(const epee::wipeable_string &seed, bool as_legacy_seed, uint64_t birthday, bool is_encrypted);
 
     /*!
+     * \brief Warns the user if the open wallet has spend keys not derived from a Polyseed
+     */
+    void warn_if_not_polyseed();
+
+    /*!
      * \brief Gets the word seed language from the user.
      * 
      * User is asked to choose from a list of supported languages.
