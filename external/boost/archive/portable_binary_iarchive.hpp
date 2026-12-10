@@ -244,27 +244,29 @@ portable_binary_iarchive::load_impl(boost::intmax_t & l, char maxsize){
         return;
     }
 
-    bool negative = (size < 0);
-    if(negative)
-        size = -size;
+    // -SCHAR_MIN does not fit in a signed char, so widen before negating:
+    // negating in place leaves a 0x80 length byte negative, and it then
+    // passes the check below.
+    const bool negative = (size < 0);
+    const int length = negative ? -int(size) : int(size);
 
-    if(size > maxsize)
+    if(length > maxsize)
         boost::serialization::throw_exception(
             portable_binary_iarchive_exception()
         );
 
     char * cptr = reinterpret_cast<char *>(& l);
     #if BOOST_ENDIAN_BIG_BYTE
-        cptr += (sizeof(boost::intmax_t) - size);
+        cptr += (sizeof(boost::intmax_t) - length);
     #endif
-    this->primitive_base_t::load_binary(cptr, size);
+    this->primitive_base_t::load_binary(cptr, length);
 
     #if BOOST_ENDIAN_BIG_BYTE
         if((m_flags & endian_little) || (!(m_flags & endian_big)))
     #else
         if(m_flags & endian_big)
     #endif
-    reverse_bytes(size, cptr);
+    reverse_bytes(static_cast<signed char>(length), cptr);
     
     // the minimum signed value is already represented correctly after loading.
     if(negative && l != std::numeric_limits<boost::intmax_t>::min())
