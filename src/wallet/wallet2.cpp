@@ -1964,9 +1964,13 @@ void wallet2::process_scan_txs(const tx_entry_data &txs_to_scan, const tx_entry_
   process_txs.insert(process_txs.end(), txs_to_reprocess.tx_entries.begin(), txs_to_reprocess.tx_entries.end());
   sort_scan_tx_entries(process_txs);
 
+  // The refresh skips the blocks of txs confirmed here, so its pool cleanup never sees them
+  std::unordered_set<crypto::hash> confirmed_txids;
   for (const auto &tx_info : process_txs)
   {
     const auto &tx_entry = tx_info.tx_entry;
+    if (!tx_entry.in_pool)
+      confirmed_txids.insert(tx_info.tx_hash);
 
     // Ignore callbacks when re-processing a tx to avoid confusing feedback to user
     bool ignore_callbacks = tx_hashes_to_reprocess.find(tx_info.tx_hash) != tx_hashes_to_reprocess.end();
@@ -1990,6 +1994,8 @@ void wallet2::process_scan_txs(const tx_entry_data &txs_to_scan, const tx_entry_
       m_confirmed_txs[tx_info.tx_hash].m_dests = std::move(dbd.detached_confirmed_txs_dests[tx_info.tx_hash]);
     }
   }
+  if (!confirmed_txids.empty())
+    remove_obsolete_pool_txs(confirmed_txids, true);
 
   LOG_PRINT_L0("Done processing " << txs_to_scan.tx_entries.size() << " txs and re-processing "
       << txs_to_reprocess.tx_entries.size() << " txs");
@@ -3168,7 +3174,7 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
     && height >= m_skip_to_height);
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
+void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::unordered_set<crypto::hash> &pending_txids, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
   THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices.indices.size(), error::wallet_internal_error,
       "block transactions=" + std::to_string(bche.txs.size()) +
@@ -3195,6 +3201,7 @@ void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cry
     for (size_t idx = 0; idx < b.tx_hashes.size(); ++idx)
     {
       process_new_transaction(b.tx_hashes[idx], parsed_block.txes[idx], parsed_block.o_indices.indices[idx+1].indices, height, b.major_version, b.timestamp, false, false, false, tx_cache_data[tx_cache_data_offset++], output_tracker_cache);
+      pending_txids.erase(b.tx_hashes[idx]);
     }
     TIME_MEASURE_FINISH(txs_handle_time);
     m_last_block_reward = cryptonote::get_outs_money_amount(b.miner_tx);
@@ -3607,6 +3614,20 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
 
   hwdev.set_mode(hw::device::NONE);
 
+  // Reconcile completed transactions even if a later transaction or block throws.
+  std::unordered_set<crypto::hash> pending_txids;
+  for (const auto &payment : m_unconfirmed_payments)
+    pending_txids.insert(payment.second.m_pd.m_tx_hash);
+  const epee::scope_guard reconcile_pool([&]() {
+    if (m_unconfirmed_payments.empty())
+      return;
+    for (size_t i = 0; i < parsed_blocks.size(); ++i)
+      if (m_blockchain.is_in_bounds(start_height + i) && m_blockchain[start_height + i] == parsed_blocks[i].hash)
+        for (const auto &txid : parsed_blocks[i].block.tx_hashes)
+          pending_txids.erase(txid);
+    remove_obsolete_pool_txs(pending_txids, false);
+  });
+
   size_t current_index = start_height;
   size_t tx_cache_data_offset = 0;
   for (size_t i = 0; i < blocks.size(); ++i)
@@ -3616,7 +3637,7 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
 
     if(current_index >= m_blockchain.size())
     {
-      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, output_tracker_cache);
+      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, pending_txids, output_tracker_cache);
       ++blocks_added;
     }
     else if(bl_id != m_blockchain[current_index])
@@ -3633,7 +3654,7 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
         std::to_string(reorg_depth));
 
       handle_reorg(current_index, output_tracker_cache);
-      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, output_tracker_cache);
+      process_new_blockchain_entry(bl, blocks[i], parsed_blocks[i], bl_id, current_index, tx_cache_data, tx_cache_data_offset, pending_txids, output_tracker_cache);
     }
     else
     {
@@ -3642,6 +3663,7 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
     ++current_index;
     tx_cache_data_offset += 1 + parsed_blocks[i].txes.size();
   }
+
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::refresh(bool trusted_daemon)
@@ -3792,6 +3814,8 @@ void wallet2::remove_obsolete_pool_txs(const std::unordered_set<crypto::hash> &t
     if ((!remove_if_found && !found) || (remove_if_found && found))
     {
       MDEBUG("Removing " << txid << " from unconfirmed payments");
+      m_scanned_pool_txs[0].erase(txid);
+      m_scanned_pool_txs[1].erase(txid);
       m_unconfirmed_payments.erase(pit);
     }
   }
@@ -4299,7 +4323,7 @@ std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> wallet2::create
   return cache;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blocks_fetched, bool& received_money, bool check_pool, bool try_incremental, uint64_t max_blocks)
+void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blocks_fetched, bool& received_money, bool check_pool, bool try_incremental, uint64_t max_blocks, bool fetch_pool)
 {
   if (m_offline)
   {
@@ -4414,7 +4438,7 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
         break;
       }
       if (!last)
-        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(first, try_incremental, start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, process_pool_txs, last, error, exception);});
+        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(first && fetch_pool, try_incremental, start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, process_pool_txs, last, error, exception);});
 
       if (!first)
       {
