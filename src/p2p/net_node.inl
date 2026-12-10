@@ -119,44 +119,57 @@ namespace nodetool
       subtract_subnet(Subnet{blocked.subnet(), child_mask}, removed, result);
       subtract_subnet(subnet_traits<Subnet>::upper_half(blocked, child_mask), removed, result);
     }
+  }
 
-    template<typename Subnet>
-    void emplace_blocked_subnet(std::map<Subnet, time_t> &subnets, const Subnet &subnet, const time_t limit)
-    {
-      auto entry = subnets.find(subnet);
-      if (entry == subnets.end() || entry->second < limit)
-        subnets[subnet] = limit;
-    }
+  template<typename Subnet>
+  bool subnet_bans<Subnet>::add(const Subnet &subnet, time_t expiry, bool add_only)
+  {
+    m_masks.insert(subnet.mask());
+    const auto [it, added] = m_entries.try_emplace(subnet, expiry);
+    if (!added && (!add_only || it->second < expiry))
+      it->second = expiry;
+    m_next_expiry = std::min(m_next_expiry, it->second);
+    return added;
+  }
 
-    template<typename Address, typename Subnet>
-    bool is_address_allowed(const Address &address, std::map<Subnet, time_t> &subnets, const time_t now, time_t *t)
+  template<typename Subnet>
+  template<typename Address>
+  bool subnet_bans<Subnet>::is_address_allowed(const Address &address, time_t now, time_t *seconds)
+  {
+    if (now >= m_next_expiry)
     {
-      for (auto i = subnets.begin(); i != subnets.end(); )
+      std::set<uint8_t> masks;
+      time_t next_expiry = std::numeric_limits<time_t>::max();
+      for (auto it = m_entries.begin(); it != m_entries.end(); )
       {
-        if (now >= i->second)
+        if (it->second <= now)
         {
-          MCLOG_CYAN(el::Level::Info, "global", "Subnet " << i->first.host_str() << " unblocked.");
-          i = subnets.erase(i);
-          continue;
+          MCLOG_CYAN(el::Level::Info, "global", "Subnet " << it->first.host_str() << " unblocked.");
+          it = m_entries.erase(it);
         }
-        if (i->first.matches(address))
+        else
         {
-          if (t)
-            *t = i->second - now;
-          return false;
+          masks.insert(it->first.mask());
+          next_expiry = std::min(next_expiry, it->second);
+          ++it;
         }
-        ++i;
       }
-      return true;
+      m_masks.swap(masks);
+      m_next_expiry = next_expiry;
     }
 
-    template<typename Address, typename Subnet>
-    bool matches_blocked_subnet(const Address &address, const std::map<Subnet, time_t> &subnets)
+    // Check one prefix per mask length, broadest first for overlapping bans.
+    for (const uint8_t mask : m_masks)
     {
-      return std::any_of(subnets.begin(), subnets.end(), [&address](const auto &subnet) {
-        return subnet.first.matches(address);
-      });
+      const auto it = m_entries.find(Subnet{address.ip(), mask});
+      if (it != m_entries.end())
+      {
+        if (seconds)
+          *seconds = it->second - now;
+        return false;
+      }
     }
+    return true;
   }
 
   inline boost::optional<peer_group> get_peer_group(const epee::net_utils::network_address& address)
@@ -364,9 +377,9 @@ namespace nodetool
     }
 
     if (address.get_type_id() == epee::net_utils::address_type::ipv4)
-      return is_address_allowed(address.template as<epee::net_utils::ipv4_network_address>(), m_blocked_subnets, now, t);
+      return m_blocked_subnets.is_address_allowed(address.template as<epee::net_utils::ipv4_network_address>(), now, t);
     if (address.get_type_id() == epee::net_utils::address_type::ipv6)
-      return is_address_allowed(address.template as<epee::net_utils::ipv6_network_address>(), m_blocked_ipv6_subnets, now, t);
+      return m_blocked_ipv6_subnets.is_address_allowed(address.template as<epee::net_utils::ipv6_network_address>(), now, t);
 
     // not found in hosts or subnets, allowed
     return true;
@@ -416,11 +429,11 @@ namespace nodetool
       // if the host was already blocked due to being in a blocked subnet, let it be silent
       bool blocked_by_subnet = false;
       if (addr.get_type_id() == epee::net_utils::address_type::ipv4)
-        blocked_by_subnet = matches_blocked_subnet(
-          addr.template as<epee::net_utils::ipv4_network_address>(), m_blocked_subnets);
+        blocked_by_subnet = !m_blocked_subnets.is_address_allowed(
+          addr.template as<epee::net_utils::ipv4_network_address>(), now, nullptr);
       else if (addr.get_type_id() == epee::net_utils::address_type::ipv6)
-        blocked_by_subnet = matches_blocked_subnet(
-          addr.template as<epee::net_utils::ipv6_network_address>(), m_blocked_ipv6_subnets);
+        blocked_by_subnet = !m_blocked_ipv6_subnets.is_address_allowed(
+          addr.template as<epee::net_utils::ipv6_network_address>(), now, nullptr);
       if (!blocked_by_subnet)
         added = true;
     }
@@ -484,7 +497,7 @@ namespace nodetool
   template<class t_payload_net_handler>
   template<typename Subnet>
   bool node_server<t_payload_net_handler>::block_subnet_impl(
-    std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet, time_t seconds, bool add_only)
+    subnet_bans<Subnet> &blocked_subnets, const Subnet &subnet, time_t seconds, bool add_only)
   {
     using address_type = typename subnet_traits<Subnet>::address_type;
     const time_t now = time(nullptr);
@@ -495,11 +508,7 @@ namespace nodetool
       limit = std::numeric_limits<time_t>::max();
     else
       limit = now + seconds;
-    const bool added = blocked_subnets.find(subnet) == blocked_subnets.end();
-    if (add_only)
-      emplace_blocked_subnet(blocked_subnets, subnet, limit);
-    else
-      blocked_subnets[subnet] = limit;
+    const bool added = blocked_subnets.add(subnet, limit, add_only);
 
     // drop any connection to that subnet. This should only have to look into
     // the zone related to the connection, but really make sure everything is
@@ -552,7 +561,7 @@ namespace nodetool
   template<class t_payload_net_handler>
   template<typename Subnet>
   bool node_server<t_payload_net_handler>::unblock_subnet_impl(
-    std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet)
+    subnet_bans<Subnet> &blocked_subnets, const Subnet &subnet)
   {
     using traits = subnet_traits<Subnet>;
     using address_type = typename traits::address_type;
@@ -572,22 +581,22 @@ namespace nodetool
         ++i;
     }
 
-    std::map<Subnet, time_t> remaining_subnets;
+    subnet_bans<Subnet> remaining_subnets;
     std::vector<Subnet> remaining;
     remaining.reserve(traits::bits);
-    for (const auto &blocked_subnet : blocked_subnets)
+    for (const auto &blocked_subnet : blocked_subnets.entries())
     {
       remaining.clear();
       subtract_subnet(blocked_subnet.first, subnet, remaining);
       if (remaining.size() != 1 || remaining.front() != blocked_subnet.first)
         unblocked = true;
       for (const auto &entry : remaining)
-        emplace_blocked_subnet(remaining_subnets, entry, blocked_subnet.second);
+        remaining_subnets.add(entry, blocked_subnet.second, true);
     }
 
     if (!unblocked)
       return false;
-    blocked_subnets.swap(remaining_subnets);
+    blocked_subnets = std::move(remaining_subnets);
     MCLOG_CYAN(el::Level::Info, "global", "Subnet " << subnet.str() << " unblocked.");
     return true;
   }
@@ -608,10 +617,10 @@ namespace nodetool
   bool node_server<t_payload_net_handler>::clear_bans()
   {
     CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
-    const bool had_bans = !m_blocked_hosts.empty() || !m_blocked_subnets.empty() || !m_blocked_ipv6_subnets.empty();
+    const bool had_bans = !m_blocked_hosts.empty() || !m_blocked_subnets.entries().empty() || !m_blocked_ipv6_subnets.entries().empty();
     m_blocked_hosts.clear();
-    m_blocked_subnets.clear();
-    m_blocked_ipv6_subnets.clear();
+    m_blocked_subnets = {};
+    m_blocked_ipv6_subnets = {};
     if (had_bans)
       MCLOG_CYAN(el::Level::Info, "global", "All bans cleared.");
     return had_bans;
@@ -623,15 +632,20 @@ namespace nodetool
     if(!address.is_blockable())
       return false;
 
+    const auto subnet = get_ipv6_ban_subnet(address);
+    const std::string host = subnet ? subnet->host_str() : address.host_str();
     CRITICAL_REGION_LOCAL(m_host_fails_score_lock);
-    uint64_t fails = m_host_fails_score[address.host_str()] += score;
-    MDEBUG("Host " << address.host_str() << " fail score=" << fails);
+    uint64_t fails = m_host_fails_score[host] += score;
+    MDEBUG("Host " << host << " fail score=" << fails);
     if(fails > P2P_IP_FAILS_BEFORE_BLOCK)
     {
-      auto it = m_host_fails_score.find(address.host_str());
+      auto it = m_host_fails_score.find(host);
       CHECK_AND_ASSERT_MES(it != m_host_fails_score.end(), false, "internal error");
       it->second = P2P_IP_FAILS_BEFORE_BLOCK/2;
-      block_host(address);
+      if (subnet)
+        block_subnet(*subnet, P2P_IP_BLOCKTIME, true);
+      else
+        block_host(address);
     }
     return true;
   }
