@@ -72,14 +72,25 @@ void threadpool::recycle() {
 }
 
 void threadpool::create(unsigned int max_threads) {
-  const boost::unique_lock<boost::mutex> lock(mutex);
   boost::thread::attributes attrs;
   attrs.set_stack_size(THREAD_STACK_SIZE);
-  max = max_threads ? max_threads : tools::get_max_concurrency();
-  size_t i = max ? max - 1 : 0;
-  running = true;
-  while(i--) {
-    threads.push_back(boost::thread(attrs, boost::bind(&threadpool::run, this, false)));
+  const unsigned int target = max_threads ? max_threads : tools::get_max_concurrency();
+  const size_t nworkers = target ? target - 1 : 0;
+  try
+  {
+    const boost::unique_lock<boost::mutex> lock(mutex);
+    max = target;
+    running = true;
+    threads.reserve(nworkers);
+    for (size_t i = 0; i < nworkers; ++i)
+      threads.emplace_back(attrs, boost::bind(&threadpool::run, this, false));
+  }
+  catch (...)
+  {
+    // If spawning a worker fails mid-construction, ~threadpool() will not run;
+    // shut down and join any workers already started before rethrowing.
+    destroy();
+    throw;
   }
 }
 

@@ -4140,8 +4140,9 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
     else if (result)
       throw0(DB_ERROR(lmdb_error("Error attempting to retrieve a block from the db", result).c_str()));
 
-    blocks.resize(blocks.size() + 1);
-    auto &current_block = blocks.back();
+    // Build each block locally and append only once every transaction has been
+    // read, so an exception mid-block never leaves a partial entry in `blocks`.
+    std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>> current_block;
 
     current_block.first.first.assign(reinterpret_cast<char*>(v.mv_data), v.mv_size);
     size += v.mv_size;
@@ -4217,6 +4218,8 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
 
       size += std::get<2>(current_block.second.back()).size();
     }
+
+    blocks.push_back(std::move(current_block));
 
     if (budget)
     {

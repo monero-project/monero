@@ -2843,12 +2843,9 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
           done = true;
           break;
         }
-        if (part_failed[p])
-        {
-          if (part_errors[p])
-            std::rethrow_exception(part_errors[p]);
-          return false;
-        }
+        // Merge any valid prefix of parts[p] before checking part_failed[p]:
+        // a worker may have read ahead past the global cap and hit a DB error
+        // in a speculative suffix that the serial path would never reach.
         const size_t part_size = parts[p].size();
         for (auto& bd : parts[p])
         {
@@ -2873,12 +2870,23 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
             break;
           }
         }
+        if (blocks.size() >= max_block_count ||
+            !(size < FIND_BLOCKCHAIN_SUPPLEMENT_MAX_SIZE || blocks.size() < min_block_count))
+          done = true;
+        if (done)
+          break;
+        if (part_failed[p])
+        {
+          if (part_errors[p])
+            std::rethrow_exception(part_errors[p]);
+          return false;
+        }
         // If this worker stopped before completing its sub-range (because
         // later workers helped exhaust the shared budget) and the merged
         // prefix has not yet reached a global cap, stop merging here so we do
         // not skip over the unread gap; we release the remaining speculative
         // parts below and finish the exact tail serially.
-        if (!done && part_size < part_sub_counts[p])
+        if (part_size < part_sub_counts[p])
         {
           truncated_by_budget = true;
           break;

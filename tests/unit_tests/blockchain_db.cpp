@@ -631,8 +631,7 @@ public:
         throw DB_ERROR("injected db error");
 
       const uint64_t size_before = size;
-      blocks.resize(blocks.size() + 1);
-      auto &current_block = blocks.back();
+      block_container_t::value_type current_block;
       current_block.first.first.assign(block_size, static_cast<char>(h & 0xff));
       if (block_size >= sizeof(h))
         memcpy(&current_block.first.first[0], &h, sizeof(h));
@@ -650,6 +649,7 @@ public:
         current_block.second.emplace_back(tx_hash, crypto::null_hash, std::move(tx_blob));
         size += std::get<2>(current_block.second.back()).size();
       }
+      blocks.push_back(std::move(current_block));
 
       if (budget)
       {
@@ -796,6 +796,45 @@ TEST(parallel_block_reads, speculative_error_suppressed_past_cap_and_rethrown_wi
   actual.clear();
   EXPECT_THROW(
       bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 500),
+      DB_ERROR);
+}
+
+TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
+{
+  const unsigned prev_concurrency = tools::get_max_concurrency();
+  tools::set_max_concurrency(4);
+  const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
+
+  // 200 blocks from height 10 with 4 threads -> 3 parts (per_thread = 67):
+  // part 0: 10..76 (67 blocks, 670 txs), part 1: 77..143, part 2: 144..209.
+  // With max_tx_count = 700, serial reads all 67 blocks of part 0 + 3 blocks
+  // of part 1 (heights 77..79, total 70 blocks = 700 txs).
+  auto* db = new ParallelBudgetTestDB(300, 512, 9, 64);
+  db->delay_start_height = 10;
+  db->delay_ms = 15;
+  cryptonote::BlockchainAndPool bap;
+  ASSERT_TRUE(init_test_blockchain(bap, db));
+
+  ParallelBudgetTestDB::block_container_t expected;
+  ASSERT_TRUE(db->get_blocks_from(10, 3, 200, 700, 100 * 1024 * 1024, expected, true, false));
+  ASSERT_EQ(70u, expected.size());
+
+  // Delayed part 0 lets part 1 read ahead into its suffix and hit an error at
+  // height 85 (past the cap at height 79). The valid prefix of part 1 must
+  // satisfy the cap without surfacing the speculative suffix error.
+  db->throw_at_height = 85;
+  ParallelBudgetTestDB::block_container_t actual;
+  uint64_t total_height = 0, start_height = 0;
+  crypto::hash top_hash = crypto::null_hash;
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 700));
+  EXPECT_EQ(expected, actual);
+
+  // An error at height 78 (inside part 1, BEFORE reaching max_tx_count = 700)
+  // must still propagate.
+  db->throw_at_height = 78;
+  actual.clear();
+  EXPECT_THROW(
+      bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 700),
       DB_ERROR);
 }
 
