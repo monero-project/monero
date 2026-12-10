@@ -9020,8 +9020,18 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
   bool export_keys = false;
   if (local_args.size() > 0 && local_args[0].substr(0, 7) == "option=")
   {
-    export_keys = local_args[0].substr(7, -1) == "with_keys";
+    if (local_args[0].substr(7, -1) != "with_keys")
+    {
+      fail_msg_writer() << tr("invalid option");
+      return true;
+    }
+    export_keys = true;
     local_args.erase(local_args.begin());
+  }
+  if (!local_args.empty())
+  {
+    fail_msg_writer() << tr("unrecognized argument(s)");
+    return true;
   }
   if (export_keys)
   {
