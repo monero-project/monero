@@ -628,7 +628,11 @@ public:
            budget->txes.load(std::memory_order_relaxed) >= budget->max_txes))
         break;
       if (throw_at_height && h == *throw_at_height)
+      {
+        if (budget)
+          budgeted_throws.fetch_add(1, std::memory_order_relaxed);
         throw DB_ERROR("injected db error");
+      }
 
       const uint64_t size_before = size;
       block_container_t::value_type current_block;
@@ -676,6 +680,7 @@ public:
   boost::optional<uint64_t> throw_at_height;
   mutable std::atomic<size_t> budgeted_calls{0};
   mutable std::atomic<size_t> unbudgeted_calls{0};
+  mutable std::atomic<size_t> budgeted_throws{0};
   mutable std::atomic<size_t> total_budgeted_bytes_read{0};
   mutable std::atomic<size_t> total_budgeted_txes_read{0};
 };
@@ -805,10 +810,13 @@ TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
   tools::set_max_concurrency(4);
   const epee::scope_guard restore([&] { tools::set_max_concurrency(prev_concurrency); });
 
-  // 200 blocks from height 10 with 4 threads -> 3 parts (per_thread = 67):
-  // part 0: 10..76 (67 blocks, 670 txs), part 1: 77..143, part 2: 144..209.
-  // With max_tx_count = 700, serial reads all 67 blocks of part 0 + 3 blocks
-  // of part 1 (heights 77..79, total 70 blocks = 700 txs).
+  // 191 blocks from height 10 -> nthreads = min(4, 191/64) = 2 parts:
+  // part 0: 10..105 (96 blocks, 960 txs), part 1: 106..200 (95 blocks).
+  // With max_tx_count = 990, serial reads all 96 blocks of part 0 (960 txs)
+  // plus 3 blocks of part 1 (heights 106..108, total 99 blocks = 990 txs).
+  // Because part 1 throws at height 109 after reading only 30 txs, part 0
+  // sees at most 30 + 950 = 980 < 990 before its last block and is guaranteed
+  // to finish all 96 blocks without falling back to the serial tail.
   auto* db = new ParallelBudgetTestDB(300, 512, 9, 64);
   db->delay_start_height = 10;
   db->delay_ms = 15;
@@ -816,26 +824,36 @@ TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
   ASSERT_TRUE(init_test_blockchain(bap, db));
 
   ParallelBudgetTestDB::block_container_t expected;
-  ASSERT_TRUE(db->get_blocks_from(10, 3, 200, 700, 100 * 1024 * 1024, expected, true, false));
-  ASSERT_EQ(70u, expected.size());
+  ASSERT_TRUE(db->get_blocks_from(10, 3, 191, 990, 100 * 1024 * 1024, expected, true, false));
+  ASSERT_EQ(99u, expected.size());
+  db->unbudgeted_calls.store(0);
+  db->budgeted_throws.store(0);
 
-  // Delayed part 0 lets part 1 read ahead into its suffix and hit an error at
-  // height 85 (past the cap at height 79). The valid prefix of part 1 must
-  // satisfy the cap without surfacing the speculative suffix error.
-  db->throw_at_height = 85;
+  // Delayed part 0 lets part 1 read heights 106..108 and hit the injected
+  // error at height 109 (past the cap at height 108). Merging part 1's valid
+  // prefix must satisfy the cap without taking the serial tail or surfacing
+  // the speculative suffix error.
+  db->throw_at_height = 109;
   ParallelBudgetTestDB::block_container_t actual;
   uint64_t total_height = 0, start_height = 0;
   crypto::hash top_hash = crypto::null_hash;
-  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 700));
+  ASSERT_TRUE(bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 191, 990));
   EXPECT_EQ(expected, actual);
+  EXPECT_EQ(1u, db->budgeted_throws.load());
+  EXPECT_EQ(0u, db->unbudgeted_calls.load());
 
-  // An error at height 78 (inside part 1, BEFORE reaching max_tx_count = 700)
-  // must still propagate.
-  db->throw_at_height = 78;
+  // An error at height 108 (inside part 1, BEFORE reaching max_tx_count = 990)
+  // must still propagate after part 0 completes and part 1's 2-block prefix
+  // leaves the response under cap.
+  db->unbudgeted_calls.store(0);
+  db->budgeted_throws.store(0);
+  db->throw_at_height = 108;
   actual.clear();
   EXPECT_THROW(
-      bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 200, 700),
+      bap.blockchain.find_blockchain_supplement(10, {}, actual, total_height, top_hash, start_height, true, false, false, 191, 990),
       DB_ERROR);
+  EXPECT_EQ(1u, db->budgeted_throws.load());
+  EXPECT_EQ(0u, db->unbudgeted_calls.load());
 }
 
 }  // anonymous namespace
