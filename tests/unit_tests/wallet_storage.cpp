@@ -30,6 +30,18 @@
 #include "gtest/gtest.h"
 
 #include <cctype>
+#include <cstdlib>
+#ifndef _WIN32
+#include <sys/wait.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef interface
+#undef interface
+#endif
+#endif
 
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -49,6 +61,57 @@ static constexpr const char WALLET_00fd416a_PRIMARY_ADDRESS[] =
 
 // https://github.com/monero-project/monero/blob/67d190ce7c33602b6a3b804f633ee1ddb7fbb4a1/src/wallet/wallet2.cpp#L156
 static constexpr const char WALLET2_ASCII_OUTPUT_MAGIC[] = "MoneroAsciiDataV1";
+
+static std::string shell_quote(const std::string &value)
+{
+#ifdef _WIN32
+    std::string result("\"");
+    for (char c : value)
+    {
+        if (c == '"') result += "\\\"";
+        else result += c;
+    }
+    return result + "\"";
+#else
+    std::string result("'");
+    for (char c : value)
+    {
+        if (c == '\'') result += "'\\''";
+        else result += c;
+    }
+    return result + "'";
+#endif
+}
+
+static void expect_wallet_locked_in_child(const std::string &wallet_file)
+{
+    const std::vector<std::string> args = testing::internal::GetArgvs();
+    ASSERT_FALSE(args.empty());
+#ifdef _WIN32
+    const std::string command = "set \"MONERO_WALLET_LOCK_PROBE_PATH=" + wallet_file + "\" && " +
+        shell_quote(args[0]) + " --gtest_filter=wallet_storage.password_change_lock_probe";
+#else
+    const std::string command = "MONERO_WALLET_LOCK_PROBE_PATH=" + shell_quote(wallet_file) + " " +
+        shell_quote(args[0]) + " --gtest_filter=wallet_storage.password_change_lock_probe";
+#endif
+    const int result = std::system(command.c_str());
+#ifdef _WIN32
+    EXPECT_EQ(0, result);
+#else
+    ASSERT_NE(-1, result);
+    ASSERT_TRUE(WIFEXITED(result));
+    EXPECT_EQ(0, WEXITSTATUS(result));
+#endif
+}
+
+TEST(wallet_storage, password_change_lock_probe)
+{
+    const char *wallet_file = std::getenv("MONERO_WALLET_LOCK_PROBE_PATH");
+    if (!wallet_file || !*wallet_file)
+        return;
+    tools::wallet2 competing_wallet;
+    EXPECT_THROW(competing_wallet.load(wallet_file, epee::wipeable_string("meepmeep")), tools::error::wallet_internal_error);
+}
 
 TEST(wallet_restore_date, validates_calendar_date)
 {
@@ -766,6 +829,10 @@ TEST(wallet_storage, change_password_same_file)
         const std::string primary_address = w.get_address_as_str();
         EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
         w.change_password(w.get_wallet_file(), old_password, new_password);
+
+        // The lock must follow the replacement inode so a second wallet cannot
+        // open the newly encrypted keys while this wallet remains active.
+        expect_wallet_locked_in_child(interm_wallet_file.string());
     }
 
     {
@@ -779,6 +846,167 @@ TEST(wallet_storage, change_password_same_file)
         tools::wallet2 w;
         EXPECT_THROW(w.load(interm_wallet_file.string(), old_password), tools::error::invalid_password);
     }
+}
+
+TEST(wallet_storage, change_password_same_file_cache_staging_failure_is_recoverable)
+{
+    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
+    const path dir = temp_directory_path() / unique_path("wallet-password-rollback-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    tools::copy_file(source_wallet_file.string(), wallet_file.string());
+    tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
+    const epee::wipeable_string old_password("beepbeep");
+    const epee::wipeable_string new_password("meepmeep");
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+
+    tools::wallet2 wallet;
+    wallet.load(wallet_file.string(), old_password);
+    create_directory(wallet_file.string() + ".new");
+    EXPECT_THROW(wallet.change_password(wallet_file.string(), old_password, new_password), tools::error::file_save_error);
+    remove(wallet_file.string() + ".new");
+
+    std::string cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+
+    // The failed attempt must leave both the in-memory wallet and files usable,
+    // and a later retry must still be able to complete.
+    ASSERT_NO_THROW(wallet.change_password(wallet_file.string(), old_password, new_password));
+    wallet.deinit();
+    tools::wallet2 reopened;
+    reopened.load(wallet_file.string(), new_password);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, reopened.get_address_as_str());
+}
+
+#ifdef _WIN32
+TEST(wallet_storage, change_password_same_file_cache_replace_failure_restores_keys)
+{
+    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
+    const path dir = temp_directory_path() / unique_path("wallet-password-cache-replace-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    tools::copy_file(source_wallet_file.string(), wallet_file.string());
+    tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
+    const epee::wipeable_string old_password("beepbeep");
+    const epee::wipeable_string new_password("meepmeep");
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+
+    tools::wallet2 wallet;
+    wallet.load(wallet_file.string(), old_password);
+
+    // Deny delete sharing on the cache so the keys replacement succeeds but
+    // the following cache replacement fails, exercising the disk rollback.
+    const std::wstring cache_path = wallet_file.wstring();
+    HANDLE cache_lock = CreateFileW(cache_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    ASSERT_NE(INVALID_HANDLE_VALUE, cache_lock);
+    const epee::scope_guard close_cache_lock([&]
+    {
+        if (cache_lock != INVALID_HANDLE_VALUE) CloseHandle(cache_lock);
+    });
+
+    try
+    {
+        wallet.change_password(wallet_file.string(), old_password, new_password);
+        FAIL() << "cache replacement unexpectedly succeeded";
+    }
+    catch (const tools::error::file_save_error &e)
+    {
+        EXPECT_EQ(wallet_file.string(), e.file());
+    }
+    CloseHandle(cache_lock);
+    cache_lock = INVALID_HANDLE_VALUE;
+
+    std::string cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_FALSE(exists(wallet_file.string() + ".keys.bak"));
+    EXPECT_FALSE(exists(wallet_file.string() + ".cache.bak"));
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+    wallet.deinit();
+    tools::wallet2 reopened;
+    ASSERT_NO_THROW(reopened.load(wallet_file.string(), old_password));
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, reopened.get_address_as_str());
+}
+#endif
+
+TEST(wallet_storage, change_password_same_file_does_not_remove_existing_backup)
+{
+    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
+    const path dir = temp_directory_path() / unique_path("wallet-password-backup-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    const path backup_file(wallet_file.string() + ".keys.bak");
+    tools::copy_file(source_wallet_file.string(), wallet_file.string());
+    tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
+    const std::string recovery_data("recovery file from another operation");
+    ASSERT_TRUE(epee::file_io_utils::save_string_to_file(backup_file.string(), recovery_data));
+
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+    tools::wallet2 wallet;
+    wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep"));
+    EXPECT_THROW(wallet.change_password(wallet_file.string(), epee::wipeable_string("beepbeep"),
+        epee::wipeable_string("meepmeep")), tools::error::wallet_password_change_error);
+
+    std::string recovery_after, cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(backup_file.string(), recovery_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
+    EXPECT_EQ(recovery_data, recovery_after);
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+}
+
+TEST(wallet_storage, change_password_same_file_does_not_remove_existing_cache_backup)
+{
+    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
+    const path dir = temp_directory_path() / unique_path("wallet-password-cache-backup-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    const path backup_file(wallet_file.string() + ".cache.bak");
+    tools::copy_file(source_wallet_file.string(), wallet_file.string());
+    tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
+    const std::string recovery_data("cache recovery file from another operation");
+    ASSERT_TRUE(epee::file_io_utils::save_string_to_file(backup_file.string(), recovery_data));
+
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+    tools::wallet2 wallet;
+    wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep"));
+    EXPECT_THROW(wallet.change_password(wallet_file.string(), epee::wipeable_string("beepbeep"),
+        epee::wipeable_string("meepmeep")), tools::error::wallet_password_change_error);
+
+    std::string recovery_after, cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(backup_file.string(), recovery_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
+    EXPECT_EQ(recovery_data, recovery_after);
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+    EXPECT_FALSE(exists(wallet_file.string() + ".keys.bak"));
 }
 
 TEST(wallet_storage, watch_only_wallet_with_distinct_password)

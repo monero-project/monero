@@ -1845,6 +1845,9 @@ private:
     crypto::secret_key m_original_view_secret_key;
 
     crypto::chacha_key m_cache_key;
+    // Set when a password-change rollback cannot restore both files. Avoid
+    // writing a third state over the retained recovery files.
+    bool m_wallet_files_inconsistent = false;
     boost::optional<crypto::chacha_key> m_custom_background_key = boost::none;
     std::shared_ptr<wallet_keys_unlocker> m_encrypt_keys_after_refresh;
 
