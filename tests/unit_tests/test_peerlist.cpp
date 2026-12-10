@@ -34,6 +34,7 @@
 #include "gtest/gtest.h"
 
 #include "common/util.h"
+#include "int-util.h"
 #include "p2p/net_peerlist.h"
 #include "net/net_utils_base.h"
 
@@ -41,7 +42,7 @@ TEST(peer_list, peer_list_general)
 {
   nodetool::peerlist_manager plm;
   plm.init(nodetool::peerlist_types{}, false);
-#define MAKE_IPV4_ADDRESS(a,b,c,d,e) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),e}
+#define MAKE_IPV4_ADDRESS(a,b,c,d,e) epee::net_utils::ipv4_network_address{SWAP32LE(MAKE_IP(a,b,c,d)),e}
 #define ADD_GRAY_NODE(addr_, id_, last_seen_) {  nodetool::peerlist_entry ple; ple.last_seen=last_seen_;ple.adr = addr_; ple.id = id_;plm.append_with_peer_gray(ple, ple.adr);}  
 #define ADD_WHITE_NODE(addr_, id_, last_seen_) {  nodetool::peerlist_entry ple;ple.last_seen=last_seen_; ple.adr = addr_; ple.id = id_;plm.append_with_peer_white(ple);}  
 
@@ -81,11 +82,11 @@ TEST(peer_list, rejects_ipv4_link_local_by_default)
   ASSERT_TRUE(plm.init(nodetool::peerlist_types{}, false));
 
   const nodetool::peerlist_entry link_local{
-    epee::net_utils::ipv4_network_address{MAKE_IP(169, 254, 169, 254), 18080}, 1, 0};
+    MAKE_IPV4_ADDRESS(169, 254, 169, 254, 18080), 1, 0};
   const nodetool::peerlist_entry public_peer{
-    epee::net_utils::ipv4_network_address{MAKE_IP(123, 45, 67, 89), 18080}, 2, 0};
+    MAKE_IPV4_ADDRESS(123, 45, 67, 89, 18080), 2, 0};
   const epee::net_utils::network_address source{
-    epee::net_utils::ipv4_network_address{MAKE_IP(98, 76, 54, 32), 18080}};
+    MAKE_IPV4_ADDRESS(98, 76, 54, 32, 18080)};
   ASSERT_TRUE(plm.merge_peerlist({link_local, public_peer}, source));
   ASSERT_TRUE(plm.append_with_peer_white(link_local));
 
@@ -368,7 +369,7 @@ namespace
     const uint32_t netgroups = octets.size() * 256;
     const uint32_t netgroup = n % netgroups;
     const uint32_t host = n / netgroups;
-    return epee::net_utils::ipv4_network_address{MAKE_IP(octets[netgroup / 256], netgroup % 256, host % 256, 1 + host / 256), 18080};
+    return MAKE_IPV4_ADDRESS(octets[netgroup / 256], netgroup % 256, host % 256, 1 + host / 256, 18080);
   }
 
   void add_white(nodetool::peerlist_manager& plm, const epee::net_utils::network_address& adr, const uint64_t id, const int64_t last_seen)
@@ -412,15 +413,15 @@ namespace
     return count;
   }
 
-  bool is_honest(const uint32_t ip) { return (ip & 0xff) < 100; }
-  bool is_flood(const uint32_t ip) { return (ip & 0xff) >= 128; }
+  bool is_honest(const uint32_t ip) { return (SWAP32LE(ip) & 0xff) < 100; }
+  bool is_flood(const uint32_t ip) { return (SWAP32LE(ip) & 0xff) >= 128; }
 
   void fill_white(nodetool::peerlist_manager& plm, const int64_t newest)
   {
     for (uint32_t i = 0; i < 4 * P2P_LOCAL_WHITE_PEERLIST_LIMIT; ++i)
       add_white(plm, spread_address(honest_octets, i), i + 1, newest - i);
-    nodetool::peerlist_entry oldest{}, newcomer{};
-    while (plm.get_white_collision(oldest, newcomer));
+    while (const auto probe = plm.get_white_collision())
+      plm.finish_white_collision(*probe, true, true);
   }
 
   constexpr int64_t hour = 60 * 60;
@@ -472,14 +473,12 @@ TEST(peer_list, white_collision_tests_oldest_peer)
   add_white(plm, spread_address(flood_octets, 0), 4 * limit + 1, now);
   EXPECT_EQ(0, count_white(plm, is_flood));
 
-  nodetool::peerlist_entry oldest{}, newcomer{};
-  ASSERT_TRUE(plm.get_white_collision(oldest, newcomer));
-  EXPECT_TRUE(is_honest(oldest.adr.as<epee::net_utils::ipv4_network_address>().ip()));
-  EXPECT_TRUE(newcomer.adr == spread_address(flood_octets, 0));
-  EXPECT_FALSE(plm.get_white_collision(oldest, newcomer));
-
-  plm.remove_from_peer_white(oldest);
-  plm.append_with_peer_white(newcomer);
+  const auto probe = plm.get_white_collision();
+  ASSERT_TRUE(probe);
+  EXPECT_TRUE(is_honest(probe->oldest.adr.as<epee::net_utils::ipv4_network_address>().ip()));
+  EXPECT_TRUE(probe->newcomer.adr == spread_address(flood_octets, 0));
+  EXPECT_TRUE(plm.finish_white_collision(*probe, false, true));
+  EXPECT_FALSE(plm.get_white_collision());
   EXPECT_EQ(1, count_white(plm, is_flood));
   EXPECT_EQ(limit, plm.get_white_peers_count());
 }
@@ -496,9 +495,11 @@ TEST(peer_list, white_collisions_are_capped)
     add_white(plm, spread_address(flood_octets, i), 4 * limit + i + 1, now);
 
   size_t collisions = 0;
-  nodetool::peerlist_entry oldest{}, newcomer{};
-  while (plm.get_white_collision(oldest, newcomer))
+  while (const auto probe = plm.get_white_collision())
+  {
+    plm.finish_white_collision(*probe, true, true);
     ++collisions;
+  }
   EXPECT_EQ(P2P_LOCAL_WHITE_PEERLIST_COLLISIONS_MAX, collisions);
 }
 
@@ -515,8 +516,7 @@ TEST(peer_list, white_collision_takes_freed_slot)
     return is_honest(pe.adr.as<epee::net_utils::ipv4_network_address>().ip());
   });
 
-  nodetool::peerlist_entry oldest{}, newcomer{};
-  EXPECT_FALSE(plm.get_white_collision(oldest, newcomer));
+  EXPECT_FALSE(plm.get_white_collision());
   EXPECT_EQ(1u, plm.get_white_peers_count());
   EXPECT_EQ(1, count_white(plm, is_flood));
 }
@@ -542,8 +542,7 @@ TEST(peer_list, removed_white_collisions_are_dropped)
     return is_honest(pe.adr.as<epee::net_utils::ipv4_network_address>().ip());
   });
 
-  nodetool::peerlist_entry oldest{}, newcomer{};
-  EXPECT_FALSE(plm.get_white_collision(oldest, newcomer));
+  EXPECT_FALSE(plm.get_white_collision());
   EXPECT_EQ(0u, plm.get_white_peers_count());
 }
 
@@ -554,7 +553,7 @@ TEST(peer_list, white_netgroup_fills_only_its_buckets)
   const int64_t now = time(nullptr);
 
   for (uint32_t i = 0; i < P2P_LOCAL_WHITE_PEERLIST_LIMIT; ++i)
-    add_white(plm, epee::net_utils::ipv4_network_address{MAKE_IP(198, 51, i % 256, 1 + i / 256), 18080}, i + 1, now);
+    add_white(plm, MAKE_IPV4_ADDRESS(198, 51, i % 256, 1 + i / 256, 18080), i + 1, now);
 
   EXPECT_GT(plm.get_white_peers_count(), 0u);
   EXPECT_LE(plm.get_white_peers_count(), P2P_LOCAL_WHITE_BUCKETS_PER_GROUP * P2P_LOCAL_WHITE_BUCKET_SIZE);

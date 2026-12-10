@@ -291,7 +291,13 @@ namespace nodetool
     add_peers(m_peers_anchor.get<by_addr>(), std::move(peers.anchor));
     std::sort(peers.white.begin(), peers.white.end(), [](const peerlist_entry& a, const peerlist_entry& b) { return a.last_seen > b.last_seen; });
     for (const peerlist_entry& pe : peers.white)
-      append_with_peer_white(pe, true);
+    {
+      // Newest first: restoring an older entry must not evict or challenge a retained one.
+      const uint32_t bucket = get_white_bucket(pe.adr);
+      if (m_white_bucket_sizes[bucket] < P2P_LOCAL_WHITE_BUCKET_SIZE && is_host_allowed(pe.adr) &&
+          std::none_of(m_peers_white.begin(), m_peers_white.end(), [&pe](const peerlist_entry& p) { return p.adr.is_same_host(pe.adr); }))
+        insert_peer(true, pe, bucket);
+    }
     std::map<epee::net_utils::network_address, epee::net_utils::network_address> sources;
     for (const gray_source_entry& s : peers.gray_sources)
       sources.emplace(s.adr, s.source);

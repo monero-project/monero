@@ -1493,15 +1493,15 @@ namespace nodetool
         context.support_flags = rsp.node_data.support_flags;
         const auto azone = context.m_remote_address.get_zone();
         network_zone& zone = m_network_zones.at(azone);
-        zone.m_peerlist.set_peer_just_seen(rsp.node_data.peer_id, context.m_remote_address, context.m_pruning_seed, context.m_rpc_port, context.m_rpc_credits_per_hash);
 
-        // move
         if(azone == epee::net_utils::zone::public_ && rsp.node_data.peer_id == zone.m_config.m_peer_id)
         {
           LOG_DEBUG_CC(context, "Connection to self detected, dropping connection");
           hsh_result = false;
           return;
         }
+        zone.m_peerlist.set_peer_just_seen(rsp.node_data.peer_id, context.m_remote_address, context.m_pruning_seed, context.m_rpc_port, context.m_rpc_credits_per_hash);
+        context.m_outbound_handshake_complete.store(true);
         LOG_INFO_CC(context, "New connection handshaked, pruning seed " << epee::string_tools::to_string_hex(context.m_pruning_seed));
         LOG_DEBUG_CC(context, " COMMAND_HANDSHAKE INVOKED OK");
       }else
@@ -1611,7 +1611,7 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::is_addr_connected(const epee::net_utils::network_address& peer)
+  bool node_server<t_payload_net_handler>::is_addr_connected(const epee::net_utils::network_address& peer, bool require_handshake)
   {
     const auto zone = m_network_zones.find(peer.get_zone());
     if (zone == m_network_zones.end())
@@ -1620,7 +1620,8 @@ namespace nodetool
     bool connected = false;
     zone->second.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
     {
-      if(!cntxt.m_is_income && peer == cntxt.m_remote_address)
+      if(!cntxt.m_is_income && peer == cntxt.m_remote_address &&
+          (!require_handshake || cntxt.m_outbound_handshake_complete.load()))
       {
         connected = true;
         return false;//stop enumerating
@@ -2054,12 +2055,13 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::connect_to_seed(const network_zone& zone)
+  bool node_server<t_payload_net_handler>::connect_to_seed(network_zone& zone)
   {
     const auto& seeds = zone.m_seed_nodes;
-    if (seeds.empty())
+    if (seeds.empty() || (std::chrono::steady_clock::now() < zone.m_next_seed_poll && get_outgoing_connections_count(zone) != 0))
       return true;
 
+    MINFO("Requesting peer list from seeds");
     bool already_connected = false;
     size_t index = crypto::rand_idx(seeds.size());
     for (size_t tried = 0; tried < seeds.size(); ++tried)
@@ -2072,7 +2074,10 @@ namespace nodetool
       if (is_peer_used(peer))
         already_connected = true;
       else if (!is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
+      {
+        zone.m_next_seed_poll = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         return true;
+      }
 
       if (++index == seeds.size())
         index = 0;
@@ -2141,7 +2146,6 @@ namespace nodetool
 
       if (start_conn_count == get_outgoing_connections_count(zone.second) && start_conn_count < zone.second.m_config.m_net_config.max_out_connection_count)
       {
-        MINFO("Failed to connect to any, trying seeds");
         if (!connect_to_seed(zone.second))
           continue;
       }
@@ -3182,23 +3186,19 @@ namespace nodetool
         continue;
       }
 
-      peerlist_entry oldest{}, newcomer{};
-      if (zone.second.m_peerlist.get_white_collision(oldest, newcomer))
+      if (const auto probe = zone.second.m_peerlist.get_white_collision())
       {
+        const auto& oldest = probe->oldest;
+        const auto& newcomer = probe->newcomer;
         // An incumbent we must not connect to, e.g. IPv6 with IPv6 disabled, cannot be tested, so it gives way
         const bool testable = !should_skip_connect_address(oldest.adr, m_use_ipv6);
-        if (testable && (is_addr_connected(oldest.adr) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen)))
-          zone.second.m_peerlist.set_peer_just_seen(oldest.id, oldest.adr, oldest.pruning_seed, oldest.rpc_port, oldest.rpc_credits_per_hash);
-        else
+        const bool alive = testable && (is_addr_connected(oldest.adr, true) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen));
+        CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
+        const bool allow_newcomer = is_remote_host_allowed(newcomer.adr);
+        if (zone.second.m_peerlist.finish_white_collision(*probe, alive, allow_newcomer) && !alive)
         {
-          // The newcomer left the queue before the probe, so a ban during the probe did not remove it
-          CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
-          zone.second.m_peerlist.remove_from_peer_white(oldest);
-          if (is_remote_host_allowed(newcomer.adr))
-          {
-            zone.second.m_peerlist.append_with_peer_white(newcomer);
+          if (allow_newcomer)
             LOG_PRINT_L2("PEER REPLACED IN WHITE PEER LIST: address: " << oldest.adr.host_str() << " by " << newcomer.adr.host_str());
-          }
           else
             LOG_PRINT_L2("PEER EVICTED FROM WHITE PEER LIST: address: " << oldest.adr.host_str() << ", banned newcomer " << newcomer.adr.host_str() << " dropped");
         }

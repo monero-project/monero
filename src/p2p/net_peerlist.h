@@ -39,6 +39,7 @@
 #include <iterator>
 #include <list>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,7 @@
 #include "crypto/crypto.h"
 #include "crypto/hash.h"
 #include "cryptonote_config.h"
+#include "int-util.h"
 #include "net/enums.h"
 #include "p2p_protocol_defs.h"
 #include "syncobj.h"
@@ -186,7 +188,9 @@ namespace nodetool
     bool get_and_empty_anchor_peerlist(std::vector<anchor_peerlist_entry>& apl);
     bool remove_from_peer_anchor(const epee::net_utils::network_address& addr);
     bool remove_from_peer_white(const peerlist_entry& pe);
-    bool get_white_collision(peerlist_entry& oldest, peerlist_entry& newcomer);
+    struct white_collision { peerlist_entry oldest, newcomer; };
+    std::shared_ptr<const white_collision> get_white_collision();
+    bool finish_white_collision(const white_collision& probe, bool alive, bool allow_newcomer);
     template<typename F> size_t filter(bool white, const F &f); // f returns true: drop, false: keep
     
   private:
@@ -221,6 +225,7 @@ namespace nodetool
     uint64_t keyed_hash(std::initializer_list<std::string> parts) const;
     const peerlist_entry& get_oldest_white_in_bucket(uint32_t bucket);
     bool make_white_room(uint32_t bucket);
+    template<typename F> void discard_white_newcomers(const F& matches);
     void insert_peer(bool white, const peerlist_entry& pe, uint32_t bucket);
     peers_indexed::index<by_addr>::type::iterator erase_peer(bool white, peers_indexed::index<by_addr>::type::iterator it);
     static peerlist_entry get_nth_latest_peer(peers_indexed& peerlist, size_t n);
@@ -237,6 +242,7 @@ namespace nodetool
     int64_t m_shared_white_expiry = 0;
     anchor_peers_indexed m_peers_anchor;
     std::deque<peerlist_entry> m_white_collisions;
+    std::weak_ptr<const white_collision> m_white_probe; // invalidated by newer peerlist updates
     crypto::hash m_bucket_key = crypto::rand<crypto::hash>();
     std::map<epee::net_utils::network_address, uint32_t> m_white_buckets;
     std::map<epee::net_utils::network_address, uint32_t> m_gray_buckets;
@@ -253,7 +259,7 @@ namespace nodetool
     const crypto::hash hash = crypto::cn_fast_hash(data.data(), data.size());
     uint64_t result;
     memcpy(&result, hash.data, sizeof(result));
-    return result;
+    return SWAP64LE(result);
   }
   //--------------------------------------------------------------------------------------------------
   inline uint32_t peerlist_manager::get_white_bucket(const epee::net_utils::network_address& adr) const
@@ -298,6 +304,8 @@ namespace nodetool
   //--------------------------------------------------------------------------------------------------
   inline peerlist_manager::peers_indexed::index<peerlist_manager::by_addr>::type::iterator peerlist_manager::erase_peer(const bool white, peers_indexed::index<by_addr>::type::iterator it)
   {
+    if (const auto probe = m_white_probe.lock(); white && probe && probe->oldest.adr == it->adr)
+      m_white_probe.reset();
     std::map<epee::net_utils::network_address, uint32_t>& buckets = white ? m_white_buckets : m_gray_buckets;
     const auto bucket = buckets.find(it->adr);
     --(white ? m_white_bucket_sizes : m_gray_bucket_sizes)[bucket->second];
@@ -443,7 +451,9 @@ namespace nodetool
     if(!is_host_allowed(ple.adr))
       return true;
 
-     CRITICAL_REGION_LOCAL(m_peerlist_lock);
+    CRITICAL_REGION_LOCAL(m_peerlist_lock);
+    if (const auto probe = m_white_probe.lock(); probe && (probe->oldest.adr.is_same_host(ple.adr) || probe->newcomer.adr.is_same_host(ple.adr)))
+      m_white_probe.reset();
     //find in white list
     auto by_addr_it_wt = m_peers_white.get<by_addr>().find(ple.adr);
     if(by_addr_it_wt == m_peers_white.get<by_addr>().end())
@@ -574,24 +584,31 @@ namespace nodetool
     }
     remove_shared_white(pe.adr);
 
-    m_white_collisions.erase(std::remove_if(m_white_collisions.begin(), m_white_collisions.end(),
-      [&pe](const peerlist_entry& queued) { return queued.adr == pe.adr; }), m_white_collisions.end());
+    discard_white_newcomers([&pe](const peerlist_entry& queued) { return queued.adr == pe.adr; });
 
     return true;
 
     CATCH_ENTRY_L0("peerlist_manager::remove_from_peer_white()", false);
   }
   //--------------------------------------------------------------------------------------------------
-  inline
-  bool peerlist_manager::get_white_collision(peerlist_entry& oldest, peerlist_entry& newcomer)
+  template<typename F> void peerlist_manager::discard_white_newcomers(const F& matches)
+  {
+    if (const auto probe = m_white_probe.lock(); probe && matches(probe->newcomer))
+      m_white_probe.reset();
+    m_white_collisions.erase(std::remove_if(m_white_collisions.begin(), m_white_collisions.end(), matches), m_white_collisions.end());
+  }
+  //--------------------------------------------------------------------------------------------------
+  inline std::shared_ptr<const peerlist_manager::white_collision> peerlist_manager::get_white_collision()
   {
     TRY_ENTRY();
 
     CRITICAL_REGION_LOCAL(m_peerlist_lock);
+    if (!m_white_probe.expired())
+      return nullptr;
 
     while (!m_white_collisions.empty())
     {
-      newcomer = m_white_collisions.front();
+      const peerlist_entry newcomer = m_white_collisions.front();
       m_white_collisions.pop_front();
       if (m_peers_white.get<by_addr>().count(newcomer.adr))
         continue;
@@ -601,13 +618,30 @@ namespace nodetool
         append_with_peer_white(newcomer);
         continue;
       }
-      oldest = get_oldest_white_in_bucket(bucket);
-      return true;
+      auto probe = std::make_shared<white_collision>(white_collision{get_oldest_white_in_bucket(bucket), newcomer});
+      m_white_probe = probe;
+      return probe;
     }
 
-    return false;
+    return nullptr;
 
-    CATCH_ENTRY_L0("peerlist_manager::get_white_collision()", false);
+    CATCH_ENTRY_L0("peerlist_manager::get_white_collision()", nullptr);
+  }
+  //--------------------------------------------------------------------------------------------------
+  inline bool peerlist_manager::finish_white_collision(const white_collision& probe, bool alive, bool allow_newcomer)
+  {
+    CRITICAL_REGION_LOCAL(m_peerlist_lock);
+    if (m_white_probe.lock().get() != &probe)
+      return false;
+    m_white_probe.reset();
+    if (alive)
+    {
+      auto& by_address = m_peers_white.get<by_addr>();
+      const auto it = by_address.find(probe.oldest.adr);
+      return it != by_address.end() && by_address.modify(it, [](peerlist_entry& pe) { pe.last_seen = time(nullptr); });
+    }
+    remove_from_peer_white(probe.oldest);
+    return !allow_newcomer || append_with_peer_white(probe.newcomer);
   }
   //--------------------------------------------------------------------------------------------------
   inline
@@ -618,6 +652,7 @@ namespace nodetool
     CRITICAL_REGION_LOCAL(m_peerlist_lock);
 
     peers_indexed::index_iterator<by_addr>::type iterator = m_peers_gray.get<by_addr>().find(pe.adr);
+    discard_white_newcomers([&pe](const peerlist_entry& queued) { return queued.adr == pe.adr; });
 
     if (iterator != m_peers_gray.get<by_addr>().end()) {
       erase_peer(false, iterator);
@@ -686,7 +721,7 @@ namespace nodetool
     }
     if (white)
     {
-      m_white_collisions.erase(std::remove_if(m_white_collisions.begin(), m_white_collisions.end(), f), m_white_collisions.end());
+      discard_white_newcomers(f);
       m_shared_white.erase(std::remove_if(m_shared_white.begin(), m_shared_white.end(), f), m_shared_white.end());
     }
     CATCH_ENTRY_L0("peerlist_manager::filter()", filtered);
