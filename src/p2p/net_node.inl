@@ -1243,14 +1243,19 @@ namespace nodetool
         std::string ipv6_port = "";
         zone.second.m_net_server.set_connection_filter(this);
         zone.second.m_net_server.set_connection_limit(this);
-        MINFO("Binding (IPv4) on " << zone.second.m_bind_ip << ":" << zone.second.m_port);
-        if (!zone.second.m_bind_ipv6_address.empty() && m_use_ipv6)
+        const bool ipv6_bind = zone.second.m_bind_ip.find(':') != std::string::npos;
+        MINFO("Binding (" << (ipv6_bind ? "IPv6" : "IPv4") << ") on " <<
+            (ipv6_bind ? "[" + zone.second.m_bind_ip + "]" : zone.second.m_bind_ip) << ":" << zone.second.m_port);
+        const bool anonymous_ipv6_bind = zone.first != epee::net_utils::zone::public_ && ipv6_bind;
+        const bool use_ipv6 = m_use_ipv6 && !anonymous_ipv6_bind;
+        if (!zone.second.m_bind_ipv6_address.empty() && use_ipv6)
         {
           ipv6_addr = zone.second.m_bind_ipv6_address;
           ipv6_port = zone.second.m_port_ipv6;
           MINFO("Binding (IPv6) on [" << zone.second.m_bind_ipv6_address << "]:" << zone.second.m_port_ipv6);
         }
-        res = zone.second.m_net_server.init_server(zone.second.m_port, zone.second.m_bind_ip, ipv6_port, ipv6_addr, m_use_ipv6, m_require_ipv4, epee::net_utils::ssl_support_t::e_ssl_support_disabled);
+        const bool require_first_bind = anonymous_ipv6_bind || m_require_ipv4;
+        res = zone.second.m_net_server.init_server(zone.second.m_port, zone.second.m_bind_ip, ipv6_port, ipv6_addr, use_ipv6, require_first_bind, epee::net_utils::ssl_support_t::e_ssl_support_disabled);
         CHECK_AND_ASSERT_MES(res, false, "Failed to bind server");
       }
     }
