@@ -1761,8 +1761,10 @@ namespace cryptonote
     const size_t consensus_max_total_weight = version >= 5 ? max_total_weight_v5 : max_total_weight_pre_v5;
     size_t max_total_weight = consensus_max_total_weight
       + static_cast<size_t>(overpick * consensus_max_total_weight);
-    const uint64_t reference_tx_weight = DYNAMIC_FEE_REFERENCE_TRANSACTION_WEIGHT;
-    constexpr size_t min_tx_size_approx = 1200;
+    const uint64_t reference_tx_weight = m_blockchain.get_reference_tx_weight(version);
+    const size_t min_tx_size_approx = version >= HF_VERSION_FCMP_PLUS_PLUS
+      ? 7650
+      : 1200;
 
     selected_backlog.reserve(std::min<size_t>(2 * median_weight / min_tx_size_approx, CRYPTONOTE_MAX_TX_PER_BLOCK));
 
