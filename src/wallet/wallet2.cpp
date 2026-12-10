@@ -11078,6 +11078,7 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
 
   std::vector<std::pair<uint32_t, std::vector<size_t>>> unused_transfers_indices_per_subaddr;
   std::vector<std::pair<uint32_t, std::vector<size_t>>> unused_dust_indices_per_subaddr;
+  std::map<uint32_t, std::vector<size_t>> fractional_indices_per_subaddr;
   uint64_t needed_money, total_needed_money; // 'needed_money' is the sum of the destination amounts, while 'total_needed_money' includes 'needed_money' plus the fee if not 'subtract_fee_from_outputs'
   uint64_t accumulated_fee, accumulated_change;
   struct TX {
@@ -11271,11 +11272,6 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
   for (size_t i = 0; i < m_transfers.size(); ++i)
   {
     const transfer_details& td = m_transfers[i];
-    if (m_ignore_fractional_outputs && td.amount() < fractional_threshold)
-    {
-      MDEBUG("Ignoring output " << i << " of amount " << print_money(td.amount()) << " which is below fractional threshold " << print_money(fractional_threshold));
-      continue;
-    }
     if (!is_spent(td, false) && !td.m_frozen && !td.m_key_image_partial && (use_rct ? true : !td.is_rct()) && is_transfer_unlocked(td) && td.m_subaddr_index.major == subaddr_account && subaddr_indices.count(td.m_subaddr_index.minor) == 1)
     {
       if (td.amount() > m_ignore_outputs_above || td.amount() < m_ignore_outputs_below)
@@ -11284,6 +11280,13 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
         continue;
       }
       const uint32_t index_minor = td.m_subaddr_index.minor;
+      if (m_ignore_fractional_outputs && td.amount() < fractional_threshold)
+      {
+        MDEBUG("Ignoring output " << i << " of amount " << print_money(td.amount()) << " which is below fractional threshold " << print_money(fractional_threshold));
+        if (!subtract_fee_from_outputs.empty())
+          fractional_indices_per_subaddr[index_minor].push_back(i);
+        continue;
+      }
       auto find_predicate = [&index_minor](const std::pair<uint32_t, std::vector<size_t>>& x) { return x.first == index_minor; };
       if ((td.is_rct()) || is_valid_decomposed_amount(td.amount()))
       {
@@ -11402,6 +11405,24 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
     LOG_PRINT_L2("unused_dust_indices: " << strjoin(*unused_dust_indices, " "));
     LOG_PRINT_L2("dsts size " << dsts.size() << ", first " << (dsts.empty() ? "-" : cryptonote::print_money(dsts[0].amount)));
     LOG_PRINT_L2("adding_fee " << adding_fee << ", use_rct " << use_rct);
+
+    // use fractional outputs as a last resort, preferring a subaddress already used by this transaction
+    if (unused_dust_indices->empty() && unused_transfers_indices->empty() && !fractional_indices_per_subaddr.empty()) {
+      auto group = fractional_indices_per_subaddr.end();
+      for (size_t idx : tx.selected_transfers)
+      {
+        group = fractional_indices_per_subaddr.find(m_transfers[idx].m_subaddr_index.minor);
+        if (group != fractional_indices_per_subaddr.end())
+          break;
+      }
+      if (group == fractional_indices_per_subaddr.end())
+        group = std::max_element(fractional_indices_per_subaddr.begin(), fractional_indices_per_subaddr.end(), [&](const auto &x, const auto &y) {
+          return unlocked_balance_per_subaddr.at(x.first).first < unlocked_balance_per_subaddr.at(y.first).first;
+        });
+      LOG_PRINT_L2("Using fractional outputs of subaddress index " << group->first);
+      unused_transfers_indices->swap(group->second);
+      fractional_indices_per_subaddr.erase(group);
+    }
 
     // if we need to spend money and don't have any left, we fail
     if (unused_dust_indices->empty() && unused_transfers_indices->empty()) {
