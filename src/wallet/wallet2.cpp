@@ -49,6 +49,16 @@
 #include <boost/range/adaptor/transformed.hpp>
 #include <boost/preprocessor/stringize.hpp>
 #include <openssl/evp.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef interface
+#undef interface
+#endif
+#endif
+
 #include "include_base_utils.h"
 using namespace epee;
 
@@ -189,6 +199,75 @@ boost::system::error_code remove_backup_file(const std::string &file)
 #define WALLET2_REPLACE_FILE(from, to) tools::replace_file((from), (to))
 #define WALLET2_CREATE_HARD_LINK(from, to) ([&]() { boost::system::error_code ec; boost::filesystem::create_hard_link((from), (to), ec); return ec; }())
 #define WALLET2_REMOVE_BACKUP(file) ([&]() { boost::system::error_code ec; boost::filesystem::remove((file), ec); return ec; }())
+#endif
+
+#ifdef _WIN32
+namespace
+{
+  // Copy through the handle that owns the LockFileEx lock.
+  // Opening the source path again cannot read its exclusively locked range.
+  boost::system::error_code copy_locked_file_to_new_file(
+      const tools::file_locker &source, const std::string &destination)
+  {
+    std::string data;
+    if (!source.read(data, data.max_size()))
+      return boost::system::errc::make_error_code(boost::system::errc::io_error);
+
+    std::wstring wide_destination;
+    try
+    {
+      wide_destination = string_tools::utf8_to_utf16(destination);
+    }
+    catch (...)
+    {
+      return boost::system::errc::make_error_code(boost::system::errc::invalid_argument);
+    }
+
+    // CREATE_NEW guarantees that an existing recovery file is never overwritten.
+    HANDLE output = ::CreateFileW(
+      wide_destination.c_str(), GENERIC_WRITE, 0, nullptr,
+      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (output == INVALID_HANDLE_VALUE)
+      return boost::system::error_code(
+        static_cast<int>(::GetLastError()), boost::system::system_category());
+
+    DWORD write_error = ERROR_SUCCESS;
+    size_t offset = 0;
+
+    while (offset < data.size())
+    {
+      const size_t remaining = data.size() - offset;
+      const DWORD chunk = remaining > MAXDWORD ?
+        MAXDWORD : static_cast<DWORD>(remaining);
+
+      DWORD bytes_written = 0;
+      if (!::WriteFile(output, data.data() + offset, chunk, &bytes_written, nullptr))
+      {
+        write_error = ::GetLastError();
+        break;
+      }
+
+      if (bytes_written == 0)
+      {
+        write_error = ERROR_WRITE_FAULT;
+        break;
+      }
+
+      offset += bytes_written;
+    }
+
+    if (write_error == ERROR_SUCCESS && !::FlushFileBuffers(output))
+      write_error = ::GetLastError();
+
+    if (!::CloseHandle(output) && write_error == ERROR_SUCCESS)
+      write_error = ::GetLastError();
+
+    return write_error == ERROR_SUCCESS ? boost::system::error_code{} :
+      boost::system::error_code(
+        static_cast<int>(write_error), boost::system::system_category());
+  }
+}
 #endif
 
 // used to choose when to stop adding outputs to a tx
@@ -5381,7 +5460,7 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
         cache_existed = false;
       }
       THROW_WALLET_EXCEPTION_IF(exists_ec, error::file_read_error, m_wallet_file, exists_ec);
-      const auto create_backup = [](const std::string &source, const std::string &destination,
+      const auto create_backup = [&](const std::string &source, const std::string &destination,
           bool &used_copy_fallback)
       {
         boost::system::error_code backup_ec = WALLET2_CREATE_HARD_LINK(source, destination);
@@ -5406,7 +5485,21 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
         THROW_WALLET_EXCEPTION_IF(destination_exists, error::wallet_password_change_error,
           "not changing wallet password: recovery backup already exists at " + destination +
           "; inspect and move it before retrying");
-        boost::filesystem::copy_file(source, destination, backup_ec);
+#ifdef _WIN32
+        if (source == m_keys_file)
+        {
+          THROW_WALLET_EXCEPTION_IF(!m_keys_file_locker || !m_keys_file_locker->locked(),
+            error::wallet_internal_error,
+            "wallet keys file is not locked while creating its recovery backup");
+
+          backup_ec = copy_locked_file_to_new_file(*m_keys_file_locker, destination);
+        }
+        else
+#endif
+        {
+          boost::filesystem::copy_file(source, destination, backup_ec);
+        }
+
         THROW_WALLET_EXCEPTION_IF(backup_ec, error::file_save_error, destination, backup_ec);
         used_copy_fallback = true;
       };

@@ -30,6 +30,8 @@
 
 #include <unistd.h>
 #include <algorithm>
+#include <vector>
+#include <cstddef>
 #include <cstdio>
 #include <wchar.h>
 
@@ -455,8 +457,48 @@ namespace tools
       ::SetFileAttributesW(wide_replaced_name.c_str(), attributes & (~FILE_ATTRIBUTE_READONLY));
     }
 
-    bool ok = 0 != ::MoveFileExW(wide_replacement_name.c_str(), wide_replaced_name.c_str(), MOVEFILE_REPLACE_EXISTING);
-    code = ok ? 0 : static_cast<int>(::GetLastError());
+    HANDLE replacement = ::CreateFileW(
+      wide_replacement_name.c_str(), DELETE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (replacement == INVALID_HANDLE_VALUE)
+    {
+      code = static_cast<int>(::GetLastError());
+    }
+    else
+    {
+      // FileRenameInfoEx uses this layout. Define it locally so older
+      // Windows SDK headers do not need to expose the newer structure.
+      struct file_rename_info_ex
+      {
+        DWORD flags;
+        HANDLE root_directory;
+        DWORD file_name_length;
+        WCHAR file_name[1];
+      };
+
+      const size_t name_bytes = wide_replaced_name.size() * sizeof(WCHAR);
+      const size_t info_bytes = sizeof(file_rename_info_ex) + name_bytes;
+      std::vector<unsigned char> buffer(info_bytes);
+
+      auto *info = reinterpret_cast<file_rename_info_ex *>(buffer.data());
+      info->flags = 0x00000001 | 0x00000002; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+      info->root_directory = nullptr;
+      info->file_name_length = static_cast<DWORD>(name_bytes);
+      std::copy(wide_replaced_name.begin(), wide_replaced_name.end(), info->file_name);
+
+      const BOOL renamed = ::SetFileInformationByHandle(
+        replacement, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
+        info, static_cast<DWORD>(info_bytes));
+
+      const DWORD rename_error = renamed ? ERROR_SUCCESS : ::GetLastError();
+      ::CloseHandle(replacement);
+
+      // Do not fall back to MoveFileExW: it cannot reliably replace
+      // the destination while the wallet holds its keys-file handle.
+      code = renamed ? 0 : static_cast<int>(rename_error);
+    }
 #else
     bool ok = 0 == std::rename(old_name.c_str(), new_name.c_str());
     code = ok ? 0 : errno;

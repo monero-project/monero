@@ -1202,8 +1202,10 @@ TEST(wallet_storage, change_password_same_file_uses_copy_when_hard_links_are_uns
 
     tools::wallet2 wallet;
     ASSERT_NO_THROW(wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep")));
+    ASSERT_TRUE(wallet.is_keys_file_locked());
     ASSERT_NO_THROW(wallet.change_password(wallet_file.string(), epee::wipeable_string("beepbeep"),
         epee::wipeable_string("meepmeep")));
+    EXPECT_TRUE(wallet.is_keys_file_locked());
     wallet.deinit();
 
     tools::wallet2 reopened;
