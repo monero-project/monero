@@ -4901,12 +4901,12 @@ void wallet2::handle_reorg(uint64_t height, std::map<std::pair<uint64_t, uint64_
 //----------------------------------------------------------------------------------------------------
 bool wallet2::deinit()
 {
-  if(m_is_initialized) {
-    m_is_initialized = false;
-    unlock_keys_file();
-    unlock_background_keys_file();
+  const bool was_initialized = m_is_initialized;
+  m_is_initialized = false;
+  unlock_keys_file();
+  unlock_background_keys_file();
+  if (was_initialized)
     m_account.deinit();
-  }
   return true;
 }
 //----------------------------------------------------------------------------------------------------

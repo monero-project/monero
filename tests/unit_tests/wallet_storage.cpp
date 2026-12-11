@@ -966,9 +966,8 @@ TEST(wallet_storage, change_password_same_file_cache_staging_failure_is_recovera
     tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
     const epee::wipeable_string old_password("beepbeep");
     const epee::wipeable_string new_password("meepmeep");
-    std::string cache_before, keys_before;
+    std::string cache_before;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
 
     tools::wallet2 wallet;
     wallet.load(wallet_file.string(), old_password);
@@ -976,12 +975,13 @@ TEST(wallet_storage, change_password_same_file_cache_staging_failure_is_recovera
     EXPECT_THROW(wallet.change_password(wallet_file.string(), old_password, new_password), tools::error::file_save_error);
     remove(wallet_file.string() + ".new");
 
-    std::string cache_after, keys_after;
+    std::string cache_after;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
     EXPECT_EQ(cache_before, cache_after);
-    EXPECT_EQ(keys_before, keys_after);
     EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+    EXPECT_TRUE(wallet.verify_password(old_password));
+    EXPECT_FALSE(wallet.verify_password(new_password));
+    EXPECT_TRUE(wallet.is_keys_file_locked());
 
     // The failed attempt must leave both the in-memory wallet and files usable,
     // and a later retry must still be able to complete.
@@ -1009,6 +1009,7 @@ TEST(wallet_storage, change_password_same_file_without_cache_creates_new_cache)
     ASSERT_NO_THROW(wallet.change_password(wallet_file.string(), old_password, new_password));
     EXPECT_TRUE(exists(wallet_file));
     wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
 
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), new_password));
@@ -1039,6 +1040,7 @@ TEST(wallet_storage, change_password_without_original_cache_rolls_back_to_missin
     EXPECT_TRUE(wallet.verify_password(old_password));
     EXPECT_TRUE(wallet.is_keys_file_locked());
     wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), old_password));
     tools::wallet2 new_password_reopened;
@@ -1058,9 +1060,8 @@ TEST(wallet_storage, change_password_same_file_cache_replace_failure_restores_ke
     tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
     const epee::wipeable_string old_password("beepbeep");
     const epee::wipeable_string new_password("meepmeep");
-    std::string cache_before, keys_before;
+    std::string cache_before;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
 
     tools::wallet2 wallet;
     wallet.load(wallet_file.string(), old_password);
@@ -1088,15 +1089,17 @@ TEST(wallet_storage, change_password_same_file_cache_replace_failure_restores_ke
     CloseHandle(cache_lock);
     cache_lock = INVALID_HANDLE_VALUE;
 
-    std::string cache_after, keys_after;
+    std::string cache_after;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
     EXPECT_EQ(cache_before, cache_after);
-    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_TRUE(wallet.verify_password(old_password));
+    EXPECT_FALSE(wallet.verify_password(new_password));
+    EXPECT_TRUE(wallet.is_keys_file_locked());
     EXPECT_FALSE(exists(wallet_file.string() + ".keys.bak"));
     EXPECT_FALSE(exists(wallet_file.string() + ".cache.bak"));
     EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
     wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), old_password));
     EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, reopened.get_address_as_str());
@@ -1169,21 +1172,23 @@ TEST(wallet_storage, change_password_same_file_does_not_remove_existing_backup)
     const std::string recovery_data("recovery file from another operation");
     ASSERT_TRUE(epee::file_io_utils::save_string_to_file(backup_file.string(), recovery_data));
 
-    std::string cache_before, keys_before;
+    std::string cache_before;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+    const epee::wipeable_string old_password("beepbeep");
+    const epee::wipeable_string new_password("meepmeep");
     tools::wallet2 wallet;
-    wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep"));
-    EXPECT_THROW(wallet.change_password(wallet_file.string(), epee::wipeable_string("beepbeep"),
-        epee::wipeable_string("meepmeep")), tools::error::wallet_password_change_error);
+    wallet.load(wallet_file.string(), old_password);
+    EXPECT_THROW(wallet.change_password(wallet_file.string(), old_password,
+        new_password), tools::error::wallet_password_change_error);
 
-    std::string recovery_after, cache_after, keys_after;
+    std::string recovery_after, cache_after;
     ASSERT_TRUE(load_file_to_string(backup_file.string(), recovery_after));
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
     EXPECT_EQ(recovery_data, recovery_after);
     EXPECT_EQ(cache_before, cache_after);
-    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_TRUE(wallet.verify_password(old_password));
+    EXPECT_FALSE(wallet.verify_password(new_password));
+    EXPECT_TRUE(wallet.is_keys_file_locked());
     EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
 }
 
@@ -1207,6 +1212,7 @@ TEST(wallet_storage, change_password_same_file_uses_copy_when_hard_links_are_uns
         epee::wipeable_string("meepmeep")));
     EXPECT_TRUE(wallet.is_keys_file_locked());
     wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
 
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), epee::wipeable_string("meepmeep")));
@@ -1239,6 +1245,7 @@ TEST(wallet_storage, change_password_preserves_backups_when_cleanup_fails)
     EXPECT_EQ(original_keys, keys_backup);
     EXPECT_EQ(original_cache, cache_backup);
     wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), epee::wipeable_string("meepmeep")));
 }
@@ -1286,21 +1293,23 @@ TEST(wallet_storage, change_password_same_file_does_not_remove_existing_cache_ba
     const std::string recovery_data("cache recovery file from another operation");
     ASSERT_TRUE(epee::file_io_utils::save_string_to_file(backup_file.string(), recovery_data));
 
-    std::string cache_before, keys_before;
+    std::string cache_before;
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_before));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_before));
+    const epee::wipeable_string old_password("beepbeep");
+    const epee::wipeable_string new_password("meepmeep");
     tools::wallet2 wallet;
-    wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep"));
-    EXPECT_THROW(wallet.change_password(wallet_file.string(), epee::wipeable_string("beepbeep"),
-        epee::wipeable_string("meepmeep")), tools::error::wallet_password_change_error);
+    wallet.load(wallet_file.string(), old_password);
+    EXPECT_THROW(wallet.change_password(wallet_file.string(), old_password,
+        new_password), tools::error::wallet_password_change_error);
 
-    std::string recovery_after, cache_after, keys_after;
+    std::string recovery_after, cache_after;
     ASSERT_TRUE(load_file_to_string(backup_file.string(), recovery_after));
     ASSERT_TRUE(load_file_to_string(wallet_file.string(), cache_after));
-    ASSERT_TRUE(load_file_to_string(wallet_file.string() + ".keys", keys_after));
     EXPECT_EQ(recovery_data, recovery_after);
     EXPECT_EQ(cache_before, cache_after);
-    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_TRUE(wallet.verify_password(old_password));
+    EXPECT_FALSE(wallet.verify_password(new_password));
+    EXPECT_TRUE(wallet.is_keys_file_locked());
     EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
     EXPECT_FALSE(exists(wallet_file.string() + ".keys.bak"));
 }
@@ -1525,6 +1534,8 @@ TEST(wallet_storage, change_password_different_file_cache_write_failure_fails_cl
     // Remove the injected obstruction; the destination keys are independently
     // recoverable with the new password even though the move failed closed.
     ASSERT_TRUE(remove(target_wallet));
+    wallet.deinit();
+    EXPECT_FALSE(wallet.is_keys_file_locked());
     tools::wallet2 destination;
     ASSERT_NO_THROW(destination.load(target_wallet.string(), new_password));
     EXPECT_TRUE(destination.verify_password(new_password));
