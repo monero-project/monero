@@ -46,13 +46,12 @@
 #include <boost/filesystem.hpp>
 
 #ifdef __APPLE__
-  #include <sys/times.h>
-  #include <IOKit/IOKitLib.h>
-  #include <IOKit/ps/IOPSKeys.h>
-  #include <IOKit/ps/IOPowerSources.h>
-  #include <mach/mach_host.h>
-  #include <AvailabilityMacros.h>
   #include <TargetConditionals.h>
+  #include <sys/times.h>
+  #include <mach/mach_host.h>
+  #if TARGET_OS_OSX
+    #include <IOKit/ps/IOPowerSources.h>
+  #endif
 #elif defined(__linux__)
   #include <unistd.h>
   #include <sys/resource.h>
@@ -981,12 +980,12 @@ namespace cryptonote
         return boost::logic::tribool(power_status.ACLineStatus != 1);
     	}
 
-    #elif defined(__APPLE__) 
-      
-      #if TARGET_OS_MAC && (!defined(MAC_OS_X_VERSION_MIN_REQUIRED) || MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_7)
+    #elif defined(__APPLE__)
+
+      #if TARGET_OS_OSX
         return boost::logic::tribool(IOPSGetTimeRemainingEstimate() != kIOPSTimeRemainingUnlimited);
       #else
-        // iOS or OSX <10.7
+        // IOKit power source APIs are only available on macOS
         return boost::logic::tribool(boost::logic::indeterminate);
       #endif
 
