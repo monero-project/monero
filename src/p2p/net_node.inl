@@ -40,6 +40,7 @@
 #include <boost/algorithm/string.hpp>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <tuple>
@@ -716,8 +717,11 @@ namespace nodetool
 
     if (command_line::has_arg(vm, arg_p2p_seed_node))
     {
-      if (!parse_peers_and_add_to_container(vm, arg_p2p_seed_node, public_zone.m_seed_nodes))
+      std::vector<epee::net_utils::network_address> seed_nodes;
+      if (!parse_peers_and_add_to_container(vm, arg_p2p_seed_node, seed_nodes))
         return false;
+      for (const auto& address : seed_nodes)
+        m_network_zones.at(address.get_zone()).m_seed_nodes.push_back(address);
     }
 
     if (!command_line::is_arg_defaulted(vm, arg_ban_list))
@@ -1206,6 +1210,7 @@ namespace nodetool
       peers.gray.erase(std::remove_if(peers.gray.begin(), peers.gray.end(), is_blocked), peers.gray.end());
       res = zone.second.m_peerlist.init(std::move(peers), m_allow_local_ip);
       CHECK_AND_ASSERT_MES(res, false, "Failed to init peerlist.");
+      CRITICAL_REGION_LOCAL(zone.second.m_saved_anchors_lock);
       zone.second.m_peerlist.get_and_empty_anchor_peerlist(zone.second.m_saved_anchors);
     }
 
@@ -1313,8 +1318,24 @@ namespace nodetool
     public_zone.m_net_server.add_idle_handler(boost::bind(&node_server<t_payload_net_handler>::idle_worker, this), std::chrono::seconds{1});
     public_zone.m_net_server.add_idle_handler(boost::bind(&t_payload_net_handler::on_idle, &m_payload_handler), std::chrono::seconds{1});
     for (auto& zone : m_network_zones)
-      if (zone.first != epee::net_utils::zone::public_)
-        schedule_anonymous_peer_sync(zone.second);
+    {
+      if (zone.first == epee::net_utils::zone::public_)
+        continue;
+      schedule_anonymous_peer_sync(zone.second);
+      // Blocking dials must not delay other zones. Randomize housekeeping independently.
+      zone.second.m_net_server.add_idle_handler([this, zone_type = zone.first,
+        next_housekeeping = std::chrono::steady_clock::now() + std::chrono::seconds{crypto::rand_range(30u, 90u)}]() mutable {
+        if (m_stop_signal_sent_once)
+          return false;
+        connections_maker(zone_type);
+        if (!m_stop_signal_sent_once && std::chrono::steady_clock::now() >= next_housekeeping)
+        {
+          gray_peerlist_housekeeping(zone_type);
+          next_housekeeping = std::chrono::steady_clock::now() + std::chrono::seconds{crypto::rand_range(30u, 90u)};
+        }
+        return !m_stop_signal_sent_once;
+      }, std::chrono::seconds{1});
+    }
 
     //here you can set worker threads count
     int thrds_count = 10;
@@ -1368,6 +1389,7 @@ namespace nodetool
     peerlist_types active{};
     for (auto& zone : m_network_zones)
     {
+      CRITICAL_REGION_LOCAL(zone.second.m_saved_anchors_lock);
       zone.second.m_peerlist.get_peerlist(active);
       active.anchor.insert(active.anchor.end(), zone.second.m_saved_anchors.begin(), zone.second.m_saved_anchors.end());
     }
@@ -1783,43 +1805,42 @@ namespace nodetool
   template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::make_new_connection_from_anchor_peerlist(network_zone& zone)
   {
-    while (!zone.m_saved_anchors.empty()) {
-      // connection attempts fail once stopping, don't use up the anchors on them
-      if (zone.m_net_server.is_stop_signal_sent())
-        return false;
-
-      const anchor_peerlist_entry pe = zone.m_saved_anchors.front();
-      zone.m_saved_anchors.erase(zone.m_saved_anchors.begin());
+    while (!zone.m_net_server.is_stop_signal_sent()) {
+      // Only this zone's maintenance handler consumes anchors. Keep the candidate
+      // visible to store_config until the attempt finishes.
+      anchor_peerlist_entry pe;
+      {
+        CRITICAL_REGION_LOCAL(zone.m_saved_anchors_lock);
+        if (zone.m_saved_anchors.empty())
+          return false;
+        pe = zone.m_saved_anchors.front();
+      }
       _note("Considering connecting (out) to anchor peer: " << peerid_to_string(pe.id) << " " << pe.adr.str());
 
+      bool connected = false;
       if(is_peer_used(pe)) {
         _note("Peer is used");
-        continue;
       }
+      else if(is_remote_host_allowed(pe.adr) && !is_addr_recently_failed(pe.adr)) {
+        MDEBUG("Selected peer: " << peerid_to_string(pe.id) << " " << pe.adr.str()
+                                 << "[peer_type=" << anchor
+                                 << "] first_seen: " << epee::misc_utils::get_time_interval_string(time(NULL) - pe.first_seen));
 
-      if(!is_remote_host_allowed(pe.adr)) {
-        continue;
-      }
-
-      if(is_addr_recently_failed(pe.adr)) {
-        continue;
-      }
-
-      MDEBUG("Selected peer: " << peerid_to_string(pe.id) << " " << pe.adr.str()
-                               << "[peer_type=" << anchor
-                               << "] first_seen: " << epee::misc_utils::get_time_interval_string(time(NULL) - pe.first_seen));
-
-      if(!try_to_connect_and_handshake_with_new_peer(pe.adr, false, 0, anchor, pe.first_seen)) {
-        _note("Handshake failed");
-        // stopping cut the attempt short, keep the anchor
-        if (zone.m_net_server.is_stop_signal_sent()) {
-          zone.m_saved_anchors.insert(zone.m_saved_anchors.begin(), pe);
-          return false;
+        connected = try_to_connect_and_handshake_with_new_peer(pe.adr, false, 0, anchor, pe.first_seen);
+        if (!connected) {
+          _note("Handshake failed");
+          // stopping cut the attempt short, keep the anchor
+          if (zone.m_net_server.is_stop_signal_sent())
+            return false;
         }
-        continue;
       }
 
-      return true;
+      {
+        CRITICAL_REGION_LOCAL(zone.m_saved_anchors_lock);
+        zone.m_saved_anchors.erase(zone.m_saved_anchors.begin());
+      }
+      if (connected)
+        return true;
     }
 
     return false;
@@ -2067,18 +2088,19 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::connections_maker()
+  bool node_server<t_payload_net_handler>::connections_maker(const epee::net_utils::zone zone_type)
   {
-    using zone_type = epee::net_utils::zone;
-
     if (m_offline) return true;
-    if (!connect_to_peerlist(m_exclusive_peers)) return false;
+    if (!connect_to_peerlist(m_exclusive_peers, zone_type)) return false;
 
     if (!m_exclusive_peers.empty()) return true;
 
     bool one_succeeded = false;
     for(auto& zone : m_network_zones)
     {
+      if (zone.first != zone_type)
+        continue;
+
       if (zone.second.m_sam_outbound_control_socket && !zone.second.m_sam_outbound_control_socket->session_established())
       {
         MDEBUG("I2P SAM session not yet established; skipping connection attempts for now");
@@ -2091,7 +2113,7 @@ namespace nodetool
         continue;
       }
 
-      if (zone.first == zone_type::public_ && !connect_to_peerlist(m_priority_peers)) continue;
+      if (!connect_to_peerlist(m_priority_peers, zone_type)) continue;
 
       size_t base_expected_white_connections = (zone.second.m_config.m_net_config.max_out_connection_count*P2P_DEFAULT_WHITELIST_CONNECTIONS_PERCENT)/100;
 
@@ -2135,7 +2157,10 @@ namespace nodetool
       }
 
       // saved anchors left over would otherwise pile up across restarts
-      zone.second.m_saved_anchors.clear();
+      {
+        CRITICAL_REGION_LOCAL(zone.second.m_saved_anchors_lock);
+        zone.second.m_saved_anchors.clear();
+      }
 
       if (start_conn_count == get_outgoing_connections_count(zone.second) && start_conn_count < zone.second.m_config.m_net_config.max_out_connection_count)
       {
@@ -2266,8 +2291,8 @@ namespace nodetool
     m_peer_handshake_idle_maker_interval.do_call(boost::bind(
       &node_server<t_payload_net_handler>::peer_sync_idle_maker, this,
       std::ref(m_network_zones.at(epee::net_utils::zone::public_))));
-    m_connections_maker_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::connections_maker, this));
-    m_gray_peerlist_housekeeping_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::gray_peerlist_housekeeping, this));
+    m_connections_maker_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::connections_maker, this, epee::net_utils::zone::public_));
+    m_gray_peerlist_housekeeping_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::gray_peerlist_housekeeping, this, epee::net_utils::zone::public_));
     m_peerlist_store_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::store_config, this));
     m_incoming_connections_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::check_incoming_connections, this));
     m_dns_blocklist_interval.do_call(boost::bind(&node_server<t_payload_net_handler>::update_dns_blocklist, this));
@@ -2956,15 +2981,15 @@ namespace nodetool
   }
 
   template<class t_payload_net_handler> template <class Container>
-  bool node_server<t_payload_net_handler>::connect_to_peerlist(const Container& peers)
+  bool node_server<t_payload_net_handler>::connect_to_peerlist(const Container& peers, const epee::net_utils::zone zone_type)
   {
-    const network_zone& public_zone = m_network_zones.at(epee::net_utils::zone::public_);
+    const network_zone& zone = m_network_zones.at(zone_type);
     for(const epee::net_utils::network_address& na: peers)
     {
-      if(public_zone.m_net_server.is_stop_signal_sent())
+      if(zone.m_net_server.is_stop_signal_sent())
         return false;
 
-      if(is_addr_connected(na))
+      if(na.get_zone() != zone_type || is_addr_connected(na))
         continue;
 
       try_to_connect_and_handshake_with_new_peer(na);
@@ -3154,13 +3179,16 @@ namespace nodetool
   }
 
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::gray_peerlist_housekeeping()
+  bool node_server<t_payload_net_handler>::gray_peerlist_housekeeping(const epee::net_utils::zone zone_type)
   {
     if (m_offline) return true;
     if (!m_exclusive_peers.empty()) return true;
 
     for (auto& zone : m_network_zones)
     {
+      if (zone.first != zone_type)
+        continue;
+
       if (m_payload_handler.needs_new_sync_connections(zone.first))
         continue;
 
