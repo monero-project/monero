@@ -1013,6 +1013,8 @@ TEST(wallet_storage, change_password_same_file_without_cache_creates_new_cache)
 
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), new_password));
+    reopened.deinit();
+    EXPECT_FALSE(reopened.is_keys_file_locked());
     tools::wallet2 old_password_reopened;
     EXPECT_THROW(old_password_reopened.load(wallet_file.string(), old_password), tools::error::invalid_password);
 }
@@ -1043,6 +1045,8 @@ TEST(wallet_storage, change_password_without_original_cache_rolls_back_to_missin
     EXPECT_FALSE(wallet.is_keys_file_locked());
     tools::wallet2 reopened;
     ASSERT_NO_THROW(reopened.load(wallet_file.string(), old_password));
+    reopened.deinit();
+    EXPECT_FALSE(reopened.is_keys_file_locked());
     tools::wallet2 new_password_reopened;
     EXPECT_THROW(new_password_reopened.load(wallet_file.string(), new_password), tools::error::invalid_password);
 }
