@@ -10596,6 +10596,7 @@ bool simple_wallet::show_transfer(const std::vector<std::string> &args)
 
   const uint64_t last_block_height = m_wallet->get_blockchain_current_height();
 
+  bool found = false;
   std::list<std::pair<crypto::hash, tools::wallet2::payment_details>> payments;
   m_wallet->get_payments(payments, 0, (uint64_t)-1, m_current_subaddress_account);
   for (std::list<std::pair<crypto::hash, tools::wallet2::payment_details>>::const_iterator i = payments.begin(); i != payments.end(); ++i) {
@@ -10634,9 +10635,11 @@ bool simple_wallet::show_transfer(const std::vector<std::string> &args)
       }
       success_msg_writer() << "Address index: " << pd.m_subaddr_index.minor;
       success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
-      return true;
+      found = true;
     }
   }
+  if (found)
+    return true;
 
   std::list<std::pair<crypto::hash, tools::wallet2::confirmed_transfer_details>> payments_out;
   m_wallet->get_payments_out(payments_out, 0, (uint64_t)-1, m_current_subaddress_account);
@@ -10694,7 +10697,7 @@ bool simple_wallet::show_transfer(const std::vector<std::string> &args)
         success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
         if (i->second.m_double_spend_seen)
           success_msg_writer() << tr("Double spend seen on the network: this transaction may or may not end up being mined");
-        return true;
+        found = true;
       }
     }
   }
@@ -10702,6 +10705,8 @@ bool simple_wallet::show_transfer(const std::vector<std::string> &args)
   {
     fail_msg_writer() << "Failed to get pool state";
   }
+  if (found)
+    return true;
 
   std::list<std::pair<crypto::hash, tools::wallet2::unconfirmed_transfer_details>> upayments;
   m_wallet->get_unconfirmed_payments_out(upayments, m_current_subaddress_account);
