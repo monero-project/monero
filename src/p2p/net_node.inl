@@ -3178,6 +3178,28 @@ namespace nodetool
         continue;
       }
 
+      peerlist_entry oldest{}, newcomer{};
+      if (zone.second.m_peerlist.get_white_collision(oldest, newcomer))
+      {
+        // An incumbent we must not connect to, e.g. IPv6 with IPv6 disabled, cannot be tested, so it gives way
+        const bool testable = !should_skip_connect_address(oldest.adr, m_use_ipv6);
+        if (testable && (is_addr_connected(oldest.adr) || check_connection_and_handshake_with_peer(oldest.adr, oldest.last_seen)))
+          zone.second.m_peerlist.set_peer_just_seen(oldest.id, oldest.adr, oldest.pruning_seed, oldest.rpc_port, oldest.rpc_credits_per_hash);
+        else
+        {
+          // The newcomer left the queue before the probe, so a ban during the probe did not remove it
+          CRITICAL_REGION_LOCAL(m_blocked_hosts_lock);
+          zone.second.m_peerlist.remove_from_peer_white(oldest);
+          if (is_remote_host_allowed(newcomer.adr))
+          {
+            zone.second.m_peerlist.append_with_peer_white(newcomer);
+            LOG_PRINT_L2("PEER REPLACED IN WHITE PEER LIST: address: " << oldest.adr.host_str() << " by " << newcomer.adr.host_str());
+          }
+          else
+            LOG_PRINT_L2("PEER EVICTED FROM WHITE PEER LIST: address: " << oldest.adr.host_str() << ", banned newcomer " << newcomer.adr.host_str() << " dropped");
+        }
+      }
+
       peerlist_entry pe{};
       if (!zone.second.m_peerlist.get_random_gray_peer(pe))
         continue;
