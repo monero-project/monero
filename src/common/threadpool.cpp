@@ -108,10 +108,19 @@ void threadpool::submit(waiter *obj, std::function<void()> f, bool leaf) {
   } else {
     if (obj)
       obj->inc();
-    if (leaf)
-      queue.push_front({obj, f, leaf});
-    else
-      queue.push_back({obj, f, leaf});
+    try
+    {
+      if (leaf)
+        queue.push_front({obj, std::move(f), leaf});
+      else
+        queue.push_back({obj, std::move(f), leaf});
+    }
+    catch (...)
+    {
+      if (obj)
+        obj->dec();
+      throw;
+    }
     has_work.notify_one();
   }
 }

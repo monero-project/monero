@@ -31,6 +31,8 @@
 #include <cstdio>
 #include <iostream>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -616,8 +618,18 @@ public:
     else
       unbudgeted_calls.fetch_add(1, std::memory_order_relaxed);
 
-    if (budget && delay_ms > 0 && start_height == delay_start_height)
-      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    if (budget && start_height == delay_start_height)
+    {
+      if (wait_for_throw_before_start)
+      {
+        std::unique_lock<std::mutex> lock(sync_mutex);
+        sync_cv.wait_for(lock, std::chrono::seconds(5), [&] { return throw_reached; });
+      }
+      else if (delay_ms > 0)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+      }
+    }
 
     uint64_t size = 0;
     size_t num_txes = 0;
@@ -630,7 +642,14 @@ public:
       if (throw_at_height && h == *throw_at_height)
       {
         if (budget)
+        {
           budgeted_throws.fetch_add(1, std::memory_order_relaxed);
+          {
+            std::lock_guard<std::mutex> lock(sync_mutex);
+            throw_reached = true;
+          }
+          sync_cv.notify_all();
+        }
         throw DB_ERROR("injected db error");
       }
 
@@ -677,7 +696,11 @@ public:
   size_t tx_size;
   uint64_t delay_start_height = 0;
   unsigned delay_ms = 0;
+  bool wait_for_throw_before_start = false;
   boost::optional<uint64_t> throw_at_height;
+  mutable std::mutex sync_mutex;
+  mutable std::condition_variable sync_cv;
+  mutable bool throw_reached = false;
   mutable std::atomic<size_t> budgeted_calls{0};
   mutable std::atomic<size_t> unbudgeted_calls{0};
   mutable std::atomic<size_t> budgeted_throws{0};
@@ -819,7 +842,7 @@ TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
   // to finish all 96 blocks without falling back to the serial tail.
   auto* db = new ParallelBudgetTestDB(300, 512, 9, 64);
   db->delay_start_height = 10;
-  db->delay_ms = 15;
+  db->wait_for_throw_before_start = true;
   cryptonote::BlockchainAndPool bap;
   ASSERT_TRUE(init_test_blockchain(bap, db));
 
@@ -828,11 +851,12 @@ TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
   ASSERT_EQ(99u, expected.size());
   db->unbudgeted_calls.store(0);
   db->budgeted_throws.store(0);
+  db->throw_reached = false;
 
-  // Delayed part 0 lets part 1 read heights 106..108 and hit the injected
-  // error at height 109 (past the cap at height 108). Merging part 1's valid
-  // prefix must satisfy the cap without taking the serial tail or surfacing
-  // the speculative suffix error.
+  // Handshake holds part 0 until part 1 reads heights 106..108 and reaches the
+  // injected error at height 109 (past the cap at height 108). Merging part 1's
+  // valid prefix must satisfy the cap without taking the serial tail or
+  // surfacing the speculative suffix error.
   db->throw_at_height = 109;
   ParallelBudgetTestDB::block_container_t actual;
   uint64_t total_height = 0, start_height = 0;
@@ -847,6 +871,7 @@ TEST(parallel_block_reads, speculative_error_in_suffix_of_reached_part)
   // leaves the response under cap.
   db->unbudgeted_calls.store(0);
   db->budgeted_throws.store(0);
+  db->throw_reached = false;
   db->throw_at_height = 108;
   actual.clear();
   EXPECT_THROW(
