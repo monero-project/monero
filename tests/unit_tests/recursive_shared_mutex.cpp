@@ -165,6 +165,34 @@ TEST(recursive_shared_mutex, shared_lock_excludes_writers_only)
     lock.unlock_shared();
 }
 
+TEST(recursive_shared_mutex, read_recursion_with_waiting_writer)
+{
+    tools::recursive_shared_mutex lock;
+    lock.lock_shared();
+
+    std::atomic<bool> acquired(false);
+    boost::thread writer([&]()
+    {
+        lock.lock();
+        acquired = true;
+        lock.unlock();
+    });
+
+    // wait until the writer has registered itself, which blocks new readers
+    while (try_lock_from_other_thread(lock, false))
+        boost::this_thread::yield();
+
+    // a nested acquisition must not wait behind the writer
+    lock.lock_shared();
+    EXPECT_FALSE(acquired.load());
+    lock.unlock_shared();
+    EXPECT_FALSE(acquired.load());
+
+    lock.unlock_shared();
+    writer.join();
+    EXPECT_TRUE(acquired.load());
+}
+
 TEST(recursive_shared_mutex, interrupted_writer_does_not_corrupt_mutex)
 {
     tools::recursive_shared_mutex lock;
