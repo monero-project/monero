@@ -146,6 +146,26 @@ namespace tools
    */
   std::error_code replace_file(const std::string& old_name, const std::string& new_name);
 
+  /*! \brief Writes `data` to a new file only the process user can access,
+      then atomically replaces `filename` with it.
+
+      Follows symlinks, replacing the final target. Concurrent calls don't interfere; a crash
+      can leave a temporary file next to the target. Fails if the filesystem can't restrict
+      access (e.g. FAT).
+   */
+  std::error_code save_private_file(const std::string& filename, const std::string& data);
+
+  /*! \brief Restricts an existing file to the process user, as `save_private_file` does for a
+      new one. Follows symlinks. Fails for a directory, or on POSIX for any other non-regular file,
+      or if the filesystem can't restrict access.
+   */
+  std::error_code secure_private_file(const std::string& filename);
+
+  /*! \brief Sets `exists` if `filename` exists, following symlinks. Converts the UTF-8 path
+      as `save_private_file` does, unlike `boost::filesystem::path` on Windows.
+   */
+  std::error_code file_exists(const std::string& filename, bool& exists);
+
   bool sanitize_locale();
 
   bool disable_core_dumps();
