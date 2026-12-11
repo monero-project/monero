@@ -44,7 +44,7 @@ SUBADDRESS2 = '85M4M1RVRcoEeC8sdSxN1ef6GhQYChSfKPWkB4FLKYJiSWuMXXT4Ewv8BHCRzSJB4
 class ColdSigningTest():
     def run_test(self):
         self.reset()
-        self.create(0)
+        self.create()
         self.empty_export_after_reorg()
         self.mine()
         self.recover_from_empty_incremental_export()
@@ -68,7 +68,7 @@ class ColdSigningTest():
         daemon.pop_blocks(res.height - 1)
         daemon.flush_txpool()
 
-    def create(self, idx):
+    def create(self):
         print('Creating hot and cold wallet')
 
         self.hot_wallet = Wallet(idx = 0)
@@ -104,10 +104,9 @@ class ColdSigningTest():
     def mine(self, n_blocks = 80):
         print("Mining some blocks")
         daemon = Daemon()
-        wallet = Wallet()
 
         daemon.generateblocks(STANDARD_ADDRESS, n_blocks)
-        wallet.refresh()
+        self.hot_wallet.refresh()
 
     def empty_export_after_reorg(self):
         print("Importing an empty output export after a reorg")
@@ -477,7 +476,7 @@ class ColdSigningTest():
     def sign_with_refreshed_full_wallet(self):
         print("Signing with a refreshed full wallet after an empty output export")
         self.reset()
-        self.create(0)
+        self.create()
         self.mine()
         self.hot_wallet.refresh()
 
@@ -501,7 +500,7 @@ class ColdSigningTest():
     def sign_with_refreshed_full_wallet_behind_watch_only(self):
         print("Signing with a refreshed full wallet behind the watch-only wallet")
         self.reset()
-        self.create(0)
+        self.create()
         self.mine()
 
         full_wallet = Wallet(idx = 1)
@@ -529,7 +528,7 @@ class ColdSigningTest():
     def sign_after_reorg_with_empty_output_export(self):
         print("Signing after a reorg removes an output known to the cold wallet")
         self.reset()
-        self.create(0)
+        self.create()
         self.mine()
         self.export_import(False)
 
