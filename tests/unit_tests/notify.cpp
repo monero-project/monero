@@ -74,7 +74,16 @@ TEST(notify, works)
       + " " + name_template + " %s";
 
   tools::Notify notify(spec.c_str());
+#ifndef _WIN32
+  struct sigaction sigchld_before = {};
+  ASSERT_EQ(0, sigaction(SIGCHLD, nullptr, &sigchld_before));
+#endif
   notify.notify("%s", "1111111111111111111111111111111111111111111111111111111111111111", NULL);
+#ifndef _WIN32
+  struct sigaction sigchld_after = {};
+  ASSERT_EQ(0, sigaction(SIGCHLD, nullptr, &sigchld_after));
+  EXPECT_EQ(sigchld_before.sa_handler, sigchld_after.sa_handler);
+#endif
 
   bool ok = false;
   for (int i = 0; i < 10; ++i)

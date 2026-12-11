@@ -275,10 +275,10 @@ namespace tools
       MERROR("Failed to convert path \"" << filename << "\" to UTF-16: " << e.what());
       return;
     }
-    // Allow atomic replacement while this handle keeps the file locked. The
-    // handle still denies competing read/write opens; FILE_SHARE_DELETE only
-    // permits rename-based replacement on Windows.
-    m_fd = CreateFileW(filename_wide.c_str(), GENERIC_READ, FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    // Permit key reads and atomic replacement while the byte-range lock keeps
+    // competing wallet opens and writes exclusive.
+    m_fd = CreateFileW(filename_wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (m_fd != INVALID_HANDLE_VALUE)
     {
       OVERLAPPED ov;

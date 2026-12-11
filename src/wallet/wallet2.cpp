@@ -111,6 +111,86 @@ using namespace cryptonote;
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "wallet.wallet2"
 
+#ifdef MONERO_WALLET_TEST_HOOKS
+namespace tools
+{
+namespace wallet2_test
+{
+using replace_file_hook = std::error_code (*)(const std::string &, const std::string &, void *);
+using create_hard_link_hook = boost::system::error_code (*)(const std::string &, const std::string &, void *);
+using remove_backup_hook = boost::system::error_code (*)(const std::string &, void *);
+
+namespace
+{
+thread_local replace_file_hook g_replace_file_hook = nullptr;
+thread_local void *g_replace_file_hook_context = nullptr;
+thread_local create_hard_link_hook g_create_hard_link_hook = nullptr;
+thread_local void *g_create_hard_link_hook_context = nullptr;
+thread_local remove_backup_hook g_remove_backup_hook = nullptr;
+thread_local void *g_remove_backup_hook_context = nullptr;
+}
+
+#if defined(_WIN32) && defined(MONERO_WALLET_TEST_HOOKS_EXPORTS)
+#define MONERO_WALLET_TEST_API __declspec(dllexport)
+#else
+#define MONERO_WALLET_TEST_API
+#endif
+
+MONERO_WALLET_TEST_API void set_replace_file_hook(replace_file_hook hook, void *context)
+{
+  g_replace_file_hook = hook;
+  g_replace_file_hook_context = context;
+}
+
+MONERO_WALLET_TEST_API void set_create_hard_link_hook(create_hard_link_hook hook, void *context)
+{
+  g_create_hard_link_hook = hook;
+  g_create_hard_link_hook_context = context;
+}
+
+MONERO_WALLET_TEST_API void set_remove_backup_hook(remove_backup_hook hook, void *context)
+{
+  g_remove_backup_hook = hook;
+  g_remove_backup_hook_context = context;
+}
+
+#undef MONERO_WALLET_TEST_API
+
+std::error_code replace_file(const std::string &from, const std::string &to)
+{
+  return g_replace_file_hook ? g_replace_file_hook(from, to, g_replace_file_hook_context) :
+    ::tools::replace_file(from, to);
+}
+
+boost::system::error_code create_hard_link(const std::string &from, const std::string &to)
+{
+  if (g_create_hard_link_hook)
+    return g_create_hard_link_hook(from, to, g_create_hard_link_hook_context);
+  boost::system::error_code ec;
+  boost::filesystem::create_hard_link(from, to, ec);
+  return ec;
+}
+
+boost::system::error_code remove_backup_file(const std::string &file)
+{
+  if (g_remove_backup_hook)
+    return g_remove_backup_hook(file, g_remove_backup_hook_context);
+  boost::system::error_code ec;
+  boost::filesystem::remove(file, ec);
+  return ec;
+}
+}
+}
+
+#define WALLET2_REPLACE_FILE(from, to) tools::wallet2_test::replace_file((from), (to))
+#define WALLET2_CREATE_HARD_LINK(from, to) tools::wallet2_test::create_hard_link((from), (to))
+#define WALLET2_REMOVE_BACKUP(file) tools::wallet2_test::remove_backup_file((file))
+#else
+#define WALLET2_REPLACE_FILE(from, to) tools::replace_file((from), (to))
+#define WALLET2_CREATE_HARD_LINK(from, to) ([&]() { boost::system::error_code ec; boost::filesystem::create_hard_link((from), (to), ec); return ec; }())
+#define WALLET2_REMOVE_BACKUP(file) ([&]() { boost::system::error_code ec; boost::filesystem::remove((file), ec); return ec; }())
+#endif
+
 // used to choose when to stop adding outputs to a tx
 #define APPROXIMATE_INPUT_BYTES 80
 
@@ -5222,6 +5302,7 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
   const crypto::chacha_key saved_cache_key = m_cache_key;
   const bool saved_deterministic = m_deterministic;
   const boost::optional<crypto::chacha_key> saved_ringdb_key = m_ringdb_key;
+  const std::string saved_wallet_file = m_wallet_file;
   bool same_file = !filename.empty() && !m_wallet_file.empty() &&
     (filename == m_wallet_file || filename == m_keys_file);
   if (!same_file && !filename.empty() && !m_wallet_file.empty())
@@ -5288,27 +5369,72 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
       success = ::serialization::serialize(archive, cache_data.get()) && save_to_file(cache_tmp, cache_stream.str());
       THROW_WALLET_EXCEPTION_IF(!success, error::file_save_error, cache_tmp);
 
-      // Hard links create backups atomically and fail if another operation has
-      // already created the path. Only backups created below are ever removed.
+      // Prefer atomic hard links. Some filesystems lack hard-link support, so
+      // fall back to a non-overwriting copy. Only backups this operation
+      // successfully created are ever removed.
       boost::system::error_code ec;
       boost::system::error_code exists_ec;
-      const bool cache_existed = boost::filesystem::exists(m_wallet_file, exists_ec);
+      bool cache_existed = boost::filesystem::exists(m_wallet_file, exists_ec);
+      if (exists_ec == boost::system::errc::no_such_file_or_directory)
+      {
+        exists_ec.clear();
+        cache_existed = false;
+      }
       THROW_WALLET_EXCEPTION_IF(exists_ec, error::file_read_error, m_wallet_file, exists_ec);
-      boost::filesystem::create_hard_link(m_keys_file, keys_backup, ec);
-      if (ec == boost::system::errc::file_exists)
-        THROW_WALLET_EXCEPTION(error::wallet_password_change_error,
-          "not changing wallet password: recovery backup already exists at " + keys_backup + "; inspect and move it before retrying");
-      THROW_WALLET_EXCEPTION_IF(ec, error::file_save_error, keys_backup, ec);
+      const auto create_backup = [](const std::string &source, const std::string &destination,
+          bool &used_copy_fallback)
+      {
+        boost::system::error_code backup_ec = WALLET2_CREATE_HARD_LINK(source, destination);
+        if (!backup_ec)
+          return;
+        if (backup_ec == boost::system::errc::file_exists)
+          THROW_WALLET_EXCEPTION(error::wallet_password_change_error,
+            "not changing wallet password: recovery backup already exists at " + destination +
+            "; inspect and move it before retrying");
+
+        // Never let copy_file overwrite a file created concurrently after the
+        // hard-link attempt. If copying fails ambiguously, retain any possible
+        // partial recovery file instead of deleting a path we cannot own.
+        boost::system::error_code destination_ec;
+        bool destination_exists = boost::filesystem::exists(destination, destination_ec);
+        if (destination_ec == boost::system::errc::no_such_file_or_directory)
+        {
+          destination_ec.clear();
+          destination_exists = false;
+        }
+        THROW_WALLET_EXCEPTION_IF(destination_ec, error::file_save_error, destination, destination_ec);
+        THROW_WALLET_EXCEPTION_IF(destination_exists, error::wallet_password_change_error,
+          "not changing wallet password: recovery backup already exists at " + destination +
+          "; inspect and move it before retrying");
+        boost::filesystem::copy_file(source, destination, backup_ec);
+        THROW_WALLET_EXCEPTION_IF(backup_ec, error::file_save_error, destination, backup_ec);
+        used_copy_fallback = true;
+      };
+
+      bool keys_backup_used_copy = false;
+      create_backup(m_keys_file, keys_backup, keys_backup_used_copy);
       have_keys_backup = true;
       if (cache_existed)
       {
-        boost::filesystem::create_hard_link(m_wallet_file, cache_backup, ec);
-        if (ec == boost::system::errc::file_exists)
-          THROW_WALLET_EXCEPTION(error::wallet_password_change_error,
-            "not changing wallet password: recovery backup already exists at " + cache_backup + "; inspect and move it before retrying");
-        THROW_WALLET_EXCEPTION_IF(ec, error::file_save_error, cache_backup, ec);
+        bool cache_backup_used_copy = false;
+        create_backup(m_wallet_file, cache_backup, cache_backup_used_copy);
         have_cache_backup = true;
       }
+
+#ifndef _WIN32
+      if (keys_backup_used_copy)
+      {
+        // Closing the source descriptor for a copy releases POSIX process-level
+        // record locks on that inode. Reacquire before starting replacements.
+        unlock_keys_file();
+        if (!lock_keys_file() || !is_keys_file_locked())
+        {
+          m_wallet_files_inconsistent = true;
+          THROW_WALLET_EXCEPTION(error::wallet_internal_error,
+            "failed to reacquire the wallet keys lock after copying its recovery backup");
+        }
+      }
+#endif
 
       std::unique_ptr<tools::file_locker> staged_keys_lock(new tools::file_locker(keys_tmp));
       if (!staged_keys_lock->locked())
@@ -5318,11 +5444,11 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
       bool cache_changed = false;
       try
       {
-        std::error_code replace_error = tools::replace_file(keys_tmp, m_keys_file);
+        std::error_code replace_error = WALLET2_REPLACE_FILE(keys_tmp, m_keys_file);
         THROW_WALLET_EXCEPTION_IF(replace_error, error::file_save_error, m_keys_file, replace_error);
         keys_changed = true;
 
-        replace_error = tools::replace_file(cache_tmp, m_wallet_file);
+        replace_error = WALLET2_REPLACE_FILE(cache_tmp, m_wallet_file);
         THROW_WALLET_EXCEPTION_IF(replace_error, error::file_save_error, m_wallet_file, replace_error);
         cache_changed = true;
         disk_committed = true;
@@ -5337,7 +5463,7 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
           boost::filesystem::equivalent(keys_backup, m_keys_file, equivalent_ec);
         if (have_keys_backup && (keys_changed || !keys_still_original))
         {
-          const std::error_code restore_error = tools::replace_file(keys_backup, m_keys_file);
+          const std::error_code restore_error = WALLET2_REPLACE_FILE(keys_backup, m_keys_file);
           if (!restore_error) have_keys_backup = false;
           else rollback_incomplete = true;
         }
@@ -5346,7 +5472,7 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
           boost::filesystem::equivalent(cache_backup, m_wallet_file, equivalent_ec);
         if (have_cache_backup && (cache_changed || !cache_still_original))
         {
-          const std::error_code restore_error = tools::replace_file(cache_backup, m_wallet_file);
+          const std::error_code restore_error = WALLET2_REPLACE_FILE(cache_backup, m_wallet_file);
           if (!restore_error) have_cache_backup = false;
           else rollback_incomplete = true;
         }
@@ -5384,15 +5510,23 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
       boost::system::error_code cleanup_ec;
       if (have_keys_backup)
       {
-        boost::filesystem::remove(keys_backup, cleanup_ec);
-        if (cleanup_ec) MERROR("Could not remove wallet password-change backup " << keys_backup << ": " << cleanup_ec.message());
+        cleanup_ec = WALLET2_REMOVE_BACKUP(keys_backup);
+        if (cleanup_ec)
+        {
+          preserve_backups = true;
+          MERROR("Password change committed, but could not remove recovery backup " << keys_backup << ": " << cleanup_ec.message());
+        }
         else have_keys_backup = false;
       }
       cleanup_ec.clear();
       if (have_cache_backup)
       {
-        boost::filesystem::remove(cache_backup, cleanup_ec);
-        if (cleanup_ec) MERROR("Could not remove wallet password-change backup " << cache_backup << ": " << cleanup_ec.message());
+        cleanup_ec = WALLET2_REMOVE_BACKUP(cache_backup);
+        if (cleanup_ec)
+        {
+          preserve_backups = true;
+          MERROR("Password change committed, but could not remove recovery backup " << cache_backup << ": " << cleanup_ec.message());
+        }
         else have_cache_backup = false;
       }
 
@@ -5419,10 +5553,20 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
   {
     if (!disk_committed)
     {
-      m_account = saved_account;
-      m_cache_key = saved_cache_key;
-      m_deterministic = saved_deterministic;
-      m_ringdb_key = saved_ringdb_key;
+      if (!saved_wallet_file.empty() && m_wallet_file != saved_wallet_file)
+      {
+        // A different-file store may already have installed destination keys.
+        // Keep the new key state paired with those destination paths and refuse
+        // further writes; the source pair is retained until cache installation.
+        m_wallet_files_inconsistent = true;
+      }
+      else
+      {
+        m_account = saved_account;
+        m_cache_key = saved_cache_key;
+        m_deterministic = saved_deterministic;
+        m_ringdb_key = saved_ringdb_key;
+      }
     }
     throw;
   }
@@ -7110,13 +7254,18 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
     lock_keys_file();
     THROW_WALLET_EXCEPTION_IF(!is_keys_file_locked(), error::wallet_internal_error, "internal error: \"" + m_keys_file + "\" is opened by another wallet program");
 
-    // this temporary unlocking is necessary for Windows (otherwise the file couldn't be loaded).
+#ifndef _WIN32
+    // POSIX record locks are process-associated. Closing the descriptor opened
+    // by load_from_file() drops every lock this process holds on this inode.
     unlock_keys_file();
+#endif
     if (!load_keys(m_keys_file, password))
     {
       THROW_WALLET_EXCEPTION_IF(true, error::file_read_error, m_keys_file);
     }
-    lock_keys_file();
+    if (!is_keys_file_locked())
+      THROW_WALLET_EXCEPTION_IF(!lock_keys_file() || !is_keys_file_locked(), error::wallet_internal_error,
+        "failed to reacquire wallet keys file lock: " + m_keys_file);
     if (m_multisig && !get_multisig_status().is_ready)
     {
       THROW_WALLET_EXCEPTION_IF(!is_keys_file_locked(), error::wallet_internal_error, "Cannot remove address files without the wallet keys lock");
@@ -7588,38 +7737,6 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_keys_file);
   }
 
-  if (!same_file && had_old_wallet_files)
-  {
-    bool r = false;
-    if (m_multisig)
-      remove_address_files(old_file);
-    else if (boost::filesystem::exists(old_address_file))
-    {
-      // save address to the new file
-      const std::string address_file = m_wallet_file + ".address.txt";
-      r = save_to_file(address_file, m_account.get_public_address_str(m_nettype), true);
-      THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_wallet_file);
-      // remove old address file
-      r = boost::filesystem::remove(old_address_file);
-      if (!r) {
-        LOG_ERROR("error removing file: " << old_address_file);
-      }
-    }
-    // remove old keys file
-    r = boost::filesystem::remove(old_keys_file);
-    if (!r) {
-      LOG_ERROR("error removing file: " << old_keys_file);
-    }
-    // remove old message store file
-    if (boost::filesystem::exists(old_mms_file))
-    {
-      r = boost::filesystem::remove(old_mms_file);
-      if (!r) {
-        LOG_ERROR("error removing file: " << old_mms_file);
-      }
-    }
-  }
-
   // Save cache to new file. If storing to the same file, the temp path has the ".new" extension
 #ifdef _WIN32
     // On Windows avoid using std::ofstream which does not work with UTF-8 filenames
@@ -7639,6 +7756,34 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     ostr.close();
     THROW_WALLET_EXCEPTION_IF(!success || !ostr.good(), error::file_save_error, new_file);
 #endif
+
+  // Keep the source wallet intact until the destination cache is installed.
+  // A failure writing the destination cache then leaves a complete recoverable
+  // source pair while change_password() latches the partially written target.
+  if (!same_file && had_old_wallet_files)
+  {
+    bool r = false;
+    if (m_multisig)
+      remove_address_files(old_file);
+    else if (boost::filesystem::exists(old_address_file))
+    {
+      const std::string address_file = m_wallet_file + ".address.txt";
+      r = save_to_file(address_file, m_account.get_public_address_str(m_nettype), true);
+      THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_wallet_file);
+      r = boost::filesystem::remove(old_address_file);
+      if (!r)
+        LOG_ERROR("error removing file: " << old_address_file);
+    }
+    r = boost::filesystem::remove(old_keys_file);
+    if (!r)
+      LOG_ERROR("error removing file: " << old_keys_file);
+    if (boost::filesystem::exists(old_mms_file))
+    {
+      r = boost::filesystem::remove(old_mms_file);
+      if (!r)
+        LOG_ERROR("error removing file: " << old_mms_file);
+    }
+  }
 
   if (same_file)
   {
