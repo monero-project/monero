@@ -230,9 +230,9 @@ namespace cryptonote
     /**
      * @brief Chooses transactions for a block to include
      *
+     * @param expected_tip only return a backlog if the expected tip lines up to the main chain tip
      * @param median_weight the current median block weight used for penalty calculations
      * @param already_generated_coins the current total number of coins "minted"
-     * @param hf_version the current hard fork version
      * @param overpick if >0, the ratio over the optimal weight for which to limit total weight of `selected_backlog`
      * @param include_sensitive return stempool (only if m_mine_stem_txes), anonymity-pool, and unrelayed txes
      * @param[out] selected_backlog potential (TXID, weight, fee) tuples, in descending preference order
@@ -256,9 +256,9 @@ namespace cryptonote
      *
      * @return true on success
      */
-    bool get_block_template_backlog(size_t median_weight,
+    bool get_block_template_backlog(const crypto::hash &expected_tip,
+      size_t median_weight,
       uint64_t already_generated_coins,
-      uint8_t hf_version,
       float overpick,
       bool include_sensitive,
       std::vector<tx_block_template_backlog_entry> &selected_backlog);
@@ -555,13 +555,10 @@ namespace cryptonote
      *
      * @param txd the transaction to check (and info about it)
      * @param txid the txid of the transaction to check
-     * @param hf_version HF version to verify transaction against
      *
      * @return true if the transaction is good to go, otherwise false
      */
-    bool is_transaction_ready_to_go(txpool_tx_meta_t& txd,
-      const crypto::hash &txid,
-      const uint8_t hf_version) const;
+    bool is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid) const;
 
     /**
      * @brief mark all transactions double spending the one passed
