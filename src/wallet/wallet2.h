@@ -1542,6 +1542,9 @@ private:
 
     bool save_to_file(const std::string& path_to_file, const std::string& binary, bool is_printable = false) const;
     static bool load_from_file(const std::string& path_to_file, std::string& target_str, size_t max_size = 1000000000);
+#ifdef _WIN32
+    static bool load_from_file(const tools::file_locker& file, std::string& target_str, size_t max_size = 1000000000);
+#endif
 
     uint64_t get_bytes_sent() const;
     uint64_t get_bytes_received() const;

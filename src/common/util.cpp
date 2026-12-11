@@ -29,6 +29,7 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <unistd.h>
+#include <algorithm>
 #include <cstdio>
 #include <wchar.h>
 
@@ -330,6 +331,39 @@ namespace tools
     return m_fd != -1;
 #endif
   }
+
+#ifdef _WIN32
+  bool file_locker::read(std::string &data, size_t max_size) const
+  {
+    if (!locked())
+      return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(m_fd, &size) || size.QuadPart < 0 ||
+        static_cast<unsigned long long>(size.QuadPart) > max_size ||
+        static_cast<unsigned long long>(size.QuadPart) > data.max_size())
+      return false;
+
+    LARGE_INTEGER offset{};
+    if (!SetFilePointerEx(m_fd, offset, nullptr, FILE_BEGIN))
+      return false;
+
+    data.resize(static_cast<size_t>(size.QuadPart));
+    size_t read = 0;
+    while (read < data.size())
+    {
+      const DWORD chunk_size = static_cast<DWORD>(std::min<size_t>(data.size() - read, MAXDWORD));
+      DWORD bytes_read = 0;
+      if (!ReadFile(m_fd, &data[read], chunk_size, &bytes_read, nullptr) || bytes_read == 0)
+      {
+        data.clear();
+        return false;
+      }
+      read += bytes_read;
+    }
+    return true;
+  }
+#endif
 
 
 #ifdef _WIN32

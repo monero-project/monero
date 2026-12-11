@@ -5580,7 +5580,14 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
 bool wallet2::load_keys(const std::string& keys_file_name, const epee::wipeable_string& password)
 {
   std::string keys_file_buf;
+#ifdef _WIN32
+  // The exclusive byte-range lock prevents another handle from reading the
+  // locked range on Windows. Read through the handle that owns the lock.
+  bool r = m_keys_file_locker && m_keys_file_locker->locked() ?
+    load_from_file(*m_keys_file_locker, keys_file_buf) : load_from_file(keys_file_name, keys_file_buf);
+#else
   bool r = load_from_file(keys_file_name, keys_file_buf);
+#endif
   THROW_WALLET_EXCEPTION_IF(!r, error::file_read_error, keys_file_name);
 
   // Load keys from buffer
@@ -5596,7 +5603,9 @@ bool wallet2::load_keys(const std::string& keys_file_name, const epee::wipeable_
       // just moan a bit, but not fatal
       MERROR("Error saving keys file with encrypted keys, not fatal");
     }
+#ifndef _WIN32
     m_keys_file_locker.reset();
+#endif
   }
   return r;
 }
@@ -16556,16 +16565,8 @@ bool wallet2::save_to_file(const std::string& path_to_file, const std::string& r
 }
 //----------------------------------------------------------------------------------------------------
 
-bool wallet2::load_from_file(const std::string& path_to_file, std::string& target_str,
-                             size_t max_size)
+static bool load_from_data(std::string data, std::string& target_str)
 {
-  std::string data;
-  bool r = epee::file_io_utils::load_file_to_string(path_to_file, data, max_size);
-  if (!r)
-  {
-    return false;
-  }
-
   if (!boost::algorithm::contains(boost::make_iterator_range(data.begin(), data.end()), ASCII_OUTPUT_MAGIC))
   {
     // It's NOT our ascii dump.
@@ -16608,6 +16609,26 @@ bool wallet2::load_from_file(const std::string& path_to_file, std::string& targe
     return true;
   }
 }
+
+bool wallet2::load_from_file(const std::string& path_to_file, std::string& target_str,
+                             size_t max_size)
+{
+  std::string data;
+  if (!epee::file_io_utils::load_file_to_string(path_to_file, data, max_size))
+    return false;
+  return load_from_data(std::move(data), target_str);
+}
+
+#ifdef _WIN32
+bool wallet2::load_from_file(const tools::file_locker& file, std::string& target_str,
+                             size_t max_size)
+{
+  std::string data;
+  if (!file.read(data, max_size))
+    return false;
+  return load_from_data(std::move(data), target_str);
+}
+#endif
 //----------------------------------------------------------------------------------------------------
 void wallet2::hash_m_transfer(const transfer_details & transfer, crypto::hash &hash) const
 {

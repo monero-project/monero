@@ -191,6 +191,29 @@ TEST(wallet_storage, password_change_lock_probe)
     EXPECT_THROW(competing_wallet.load(wallet_file, epee::wipeable_string("meepmeep")), tools::error::wallet_internal_error);
 }
 
+#ifdef _WIN32
+TEST(wallet_storage, reads_keys_through_exclusive_lock)
+{
+    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
+    const path dir = temp_directory_path() / unique_path("wallet-locked-read-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    tools::copy_file(source_wallet_file.string(), wallet_file.string());
+    tools::copy_file(source_wallet_file.string() + ".keys", wallet_file.string() + ".keys");
+
+    tools::wallet2 wallet;
+    ASSERT_NO_THROW(wallet.load(wallet_file.string(), epee::wipeable_string("beepbeep")));
+    ASSERT_TRUE(wallet.is_keys_file_locked());
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, wallet.get_address_as_str());
+
+    // The owning wallet can read keys through its lock handle, while a second
+    // process still cannot open the same wallet.
+    expect_wallet_locked_in_child(wallet_file.string());
+}
+#endif
+
 TEST(wallet_restore_date, validates_calendar_date)
 {
     EXPECT_TRUE(tools::wallet2::is_valid_restore_date(2024, 2, 29));
