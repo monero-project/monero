@@ -23,9 +23,9 @@ This loads the existing blockchain and exports it to `$MONERO_DATA_DIR/export/bl
 This imports blocks from `$MONERO_DATA_DIR/export/blockchain.raw` (exported using the
 `monero-blockchain-export` tool as described above) into the current database.
 
-Defaults: `--batch on`, `--batch size 20000`, `--verify on`
+Defaults: `--batch on`, verification on. `--batch-size` defaults to 20000 with verification disabled, 5000 with verification on (`100` on 32-bit platforms in both cases).
 
-Batch size refers to number of blocks and can be adjusted for performance based on available RAM.
+Batch size refers to number of blocks and can be adjusted for performance based on available RAM. With verification on, it is the threshold at which buffered blocks are verified and flushed; database batch transactions are only used when verification is disabled.
 
 Verification should only be turned off if importing from a trusted blockchain.
 
@@ -36,8 +36,8 @@ the `monero-blockchain-import` command again, and it will restart from where it 
 ## use default settings to import blockchain.raw into database
 $ monero-blockchain-import
 
-## fast import with large batch size, database mode "fastest", verification off
-$ monero-blockchain-import --batch-size 20000 --database lmdb#fastest --verify off
+## fast import with large batch size, verification off (trusted file only)
+$ monero-blockchain-import --batch-size 20000 --dangerous-unverified-import
 
 ```
 
@@ -48,41 +48,8 @@ specifies input file path for importing
 
 default: `<data-dir>/export/blockchain.raw`
 
-`--output-file`
-specifies output file path to export to
-
-default: `<data-dir>/export/blockchain.raw`
-
 `--block-stop`
 stop at block number
 
-`--database <database type>`
-
-`--database <database type>#<flag(s)>`
-
-database type: `lmdb, memory`
-
-flags:
-
-The flag after the # is interpreted as a composite mode/flag if there's only
-one (no comma separated arguments).
-
-The composite mode represents multiple DB flags and support different database types:
-
-`safe, fast, fastest`
-
-Database-specific flags can be set instead.
-
-LMDB flags (more than one may be specified):
-
-`nosync, nometasync, writemap, mapasync, nordahead`
-
-## Examples:
-
-```bash
-$ monero-blockchain-import --database lmdb#fastest
-
-$ monero-blockchain-import --database lmdb#nosync
-
-$ monero-blockchain-import --database lmdb#nosync,nometasync
-```
+`--dangerous-unverified-import`
+disables verification of imported blocks; only use when importing from a trusted blockchain
