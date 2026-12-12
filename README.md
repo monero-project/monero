@@ -480,6 +480,12 @@ mkdir -p /path/to/bitmonero
 docker run -d --user $(id -u):$(id -g) -v /path/to/bitmonero:/.bitmonero -p 127.0.0.1:18080:18080 -p 127.0.0.1:18081:18081 monerod
 ```
 
+The Dockerfile's default command binds the unrestricted RPC server to `0.0.0.0` inside the
+container. The command above binds the host side of port `18081` to `127.0.0.1`; Docker Engine
+versions older than 28.0.0 may still allow hosts on the same L2 segment to reach localhost-published
+ports (see [Docker's port-publishing docs](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)).
+If untrusted clients can reach the RPC port, configure `monerod` with `--restricted-rpc`.
+
 ## Installing Monero from a package
 
 **DISCLAIMER: These packages are not part of this repository or maintained by this project's contributors, and as such, do not go through the same review process to ensure their trustworthiness and security.**
