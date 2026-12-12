@@ -912,7 +912,7 @@ namespace tools
     std::string sc = "";
     size_t avail = s.size();
     const char *ptr = s.data();
-    wint_t cp = 0;
+    uint32_t cp = 0;
     int bytes = 1;
     size_t sw = 0;
     char wbuf[8], *wptr;
@@ -944,7 +944,7 @@ namespace tools
 #ifdef _WIN32
       int cpw = 1; // Guess who does not implement wcwidth
 #else
-      int cpw = wcwidth(cp);
+      int cpw = wcwidth((wchar_t)cp);
 #endif
       if (cpw > 0)
       {

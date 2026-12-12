@@ -35,5 +35,5 @@ BEGIN_INIT_SIMPLE_FUZZER()
 END_INIT_SIMPLE_FUZZER()
 
 BEGIN_SIMPLE_FUZZER()
-  tools::utf8canonical(std::string((const char*)buf, len), [](wint_t c)->wint_t { return c; });
+  tools::utf8canonical(std::string((const char*)buf, len), [](uint32_t c)->uint32_t { return c; });
 END_SIMPLE_FUZZER()

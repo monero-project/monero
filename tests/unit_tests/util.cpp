@@ -72,7 +72,7 @@ namespace
 
   std::string canonical(const std::string &s)
   {
-    return tools::utf8canonical(s, [](wint_t c)->wint_t { return c; });
+    return tools::utf8canonical(s, [](uint32_t c)->uint32_t { return c; });
   }
 }
 
@@ -147,6 +147,23 @@ TEST(utf8, canonical_keeps_valid)
   ASSERT_EQ(std::string("\xc3\xa9"), canonical("\xc3\xa9"));
   ASSERT_EQ(std::string("\xe2\x82\xac"), canonical("\xe2\x82\xac"));
   ASSERT_EQ(std::string("\xf0\x9f\x98\x80"), canonical("\xf0\x9f\x98\x80"));
+}
+
+TEST(utf8, canonical_transform_keeps_code_point_wide)
+{
+  // the code point used to go through a wint_t, which is 16 bits on some
+  // platforms, so U+1F600 came out of the transform as U+F600
+  const std::string in("\xf0\x9f\x98\x80");
+  const std::string out = tools::utf8canonical(in, [](uint32_t c)->uint32_t { return c == 0x1f600 ? 0x1f601 : c; });
+  ASSERT_EQ(std::string("\xf0\x9f\x98\x81"), out);
+}
+
+TEST(utf8, split_string_by_width_keeps_supplementary_plane)
+{
+  const std::string in("\xf0\x9f\x98\x80");
+  const std::vector<std::pair<std::string, size_t>> lines = tools::split_string_by_width(in, 80);
+  ASSERT_EQ(1u, lines.size());
+  ASSERT_EQ(in, lines[0].first);
 }
 
 TEST(utf8, canonical_rejects_ill_formed)

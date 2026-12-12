@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
+#include <cwctype>
 #include <stdexcept>
 
 namespace tools
@@ -93,13 +94,23 @@ namespace tools
     return n;
   }
 
+  // towlower takes a wint_t, which is not 32 bits everywhere (it is 16 on
+  // MinGW), so leave the code points it cannot represent alone rather than
+  // truncating them.
+  inline uint32_t utf8tolower(uint32_t cp)
+  {
+    if (cp >= (uint32_t)WINT_MAX)
+      return cp;
+    return (uint32_t)std::towlower((wint_t)cp);
+  }
+
   template<typename T, typename Transform>
-  inline T utf8canonical(const T &s, Transform t = [](wint_t c)->wint_t { return c; })
+  inline T utf8canonical(const T &s, Transform t = [](uint32_t c)->uint32_t { return c; })
   {
     T sc = "";
     size_t avail = s.size();
     const char *ptr = s.data();
-    wint_t cp = 0;
+    uint32_t cp = 0;
     int bytes = 1;
     char wbuf[8], *wptr;
     while (avail)
