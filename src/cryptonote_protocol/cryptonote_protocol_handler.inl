@@ -38,7 +38,9 @@
 #include <boost/optional/optional.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <list>
 #include <limits>
 #include <ctime>
@@ -88,6 +90,27 @@
 namespace cryptonote
 {
   //-----------------------------------------------------------------------------------------------------------------------
+  static std::size_t max_n_txs_per_packet()
+  {
+    static const std::size_t MAX_N_TXS = get_command_max_bytes(NOTIFY_NEW_TRANSACTIONS::ID) / get_max_tx_size();
+    CHECK_AND_ASSERT_MES(MAX_N_TXS > 0, 100/*sane default*/, "MAX_N_TXS is expected >0, something is wrong.");
+    return MAX_N_TXS;
+  }
+  //-----------------------------------------------------------------------------------------------------------------------
+  static void shrink_to_fit_hashes_container(std::vector<crypto::hash> &hashes_inout, int command)
+  {
+    const std::size_t max_n_hashes = max_n_tx_hashes_per_packet(command);
+    if (max_n_hashes >= hashes_inout.size())
+      return;
+
+    // If this hits, it means we should look into updating the protocol for filling a node's empty txpool.
+    // The pool complement protocol is not designed to handle refilling huge pools. We truncate to avoid the worst case
+    // of connection drops, since missing pool txs is more desirable than dropped peers. But it would be better to have
+    // a protocol capable of refilling an empty pool when the pool is large.
+    MWARNING("Truncating " << (hashes_inout.size() - max_n_hashes) << " tx hashes for the pool complement");
+    hashes_inout.resize(max_n_hashes);
+  }
+  //-----------------------------------------------------------------------------------------------------------------------
   template<class t_core>
     t_cryptonote_protocol_handler<t_core>::t_cryptonote_protocol_handler(t_core& rcore, nodetool::i_p2p_endpoint<connection_context>* p_net_layout, bool offline):m_core(rcore),
                                                                                                               m_p2p(p_net_layout),
@@ -97,8 +120,9 @@ namespace cryptonote
                                                                                                               m_stopping(false),
                                                                                                               m_no_sync(false),
                                                                                                               m_block_sync_queue_time(0),
-                                                                                                              m_block_queue_limit(0)
-
+                                                                                                              m_block_queue_limit(0),
+                                                                                                              m_request_manager(max_n_txs_per_packet(), P2P_DEFAULT_REQUEST_TIMEOUT, max_n_tx_hashes_per_packet(NOTIFY_TX_POOL_HASH::ID),
+                                                                                                                  P2P_QUEUED_REQUEST_TIMEOUT)
   {
     if(!m_p2p)
       m_p2p = &m_p2p_stub;
@@ -161,11 +185,23 @@ namespace cryptonote
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::set_sync_state(cryptonote_connection_context& context, cryptonote_connection_context::state state)
+  {
+    assert(state == cryptonote_connection_context::state_synchronizing || state == cryptonote_connection_context::state_standby);
+    const bool was_normal = context.m_state == cryptonote_connection_context::state_normal;
+    context.m_state = state;
+    // Pool responses are ignored while syncing.
+    if (was_normal)
+      m_request_manager.cancel_peer_requests(context.m_connection_id);
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
   bool t_cryptonote_protocol_handler<t_core>::on_callback(cryptonote_connection_context& context)
   {
     LOG_PRINT_CCONTEXT_L2("callback fired");
     CHECK_AND_ASSERT_MES_CC( context.m_callback_request_count > 0, false, "false callback fired, but context.m_callback_request_count=" << context.m_callback_request_count);
     --context.m_callback_request_count;
+    const bool request_txs = context.m_tx_request_notification.exchange(0);
 
     uint32_t notified = true;
     if (context.m_idle_peer_notification.compare_exchange_strong(notified, not notified))
@@ -185,7 +221,7 @@ namespace cryptonote
             context.m_refresh_for_next_span = false;
             context.m_expect_height = 0;
             context.m_requested_objects.clear();
-            context.m_state = cryptonote_connection_context::state_standby; // we'll go back to adding, then (if we can't), download
+            set_sync_state(context, cryptonote_connection_context::state_standby); // we'll go back to adding, then (if we can't), download
           }
           else
           {
@@ -201,13 +237,14 @@ namespace cryptonote
     if (context.m_new_stripe_notification.compare_exchange_strong(notified, not notified))
     {
       if (context.m_state == cryptonote_connection_context::state_normal)
-        context.m_state = cryptonote_connection_context::state_synchronizing;
+        set_sync_state(context, cryptonote_connection_context::state_synchronizing);
     }
 
     if(context.m_state == cryptonote_connection_context::state_synchronizing && context.m_last_request_time == boost::posix_time::not_a_date_time)
     {
       NOTIFY_REQUEST_CHAIN::request r = {};
       context.m_needed_objects.clear();
+      context.m_last_known_hash = crypto::null_hash;
       m_core.get_short_chain_history(r.block_ids, context.m_expect_height);
       handler_request_blocks_history( r.block_ids ); // change the limit(?), sleep(?)
       r.prune = m_sync_pruned_blocks;
@@ -219,8 +256,17 @@ namespace cryptonote
     }
     else if(context.m_state == cryptonote_connection_context::state_standby)
     {
-      context.m_state = cryptonote_connection_context::state_synchronizing;
+      set_sync_state(context, cryptonote_connection_context::state_synchronizing);
       try_add_next_blocks(context);
+    }
+
+    // Check readiness and activate requests on this connection's strand, after
+    // processing any sync transitions. Cancellation cannot race this work.
+    if (request_txs &&
+        context.m_state == cryptonote_connection_context::state_normal && is_synchronized())
+    {
+      auto tx_req = m_request_manager.fly_available_requests(context.m_connection_id);
+      send_txs_request(context, std::move(tx_req));
     }
 
     return true;
@@ -516,7 +562,7 @@ namespace cryptonote
       return true;
     }
 
-    context.m_state = cryptonote_connection_context::state_synchronizing;
+    set_sync_state(context, cryptonote_connection_context::state_synchronizing);
     //let the socket to send response to handshake, but request callback, to let send request data after response
     LOG_PRINT_CCONTEXT_L2("requesting callback");
     ++context.m_callback_request_count;
@@ -717,11 +763,17 @@ namespace cryptonote
       // Relay an empty block
       arg.b.txs.clear();
       relay_block(arg, context);
+      bool req_removed = false;
+      for (const auto &tx_hash : new_block.tx_hashes)
+        req_removed = m_request_manager.remove_request(tx_hash) || req_removed;
+      if (req_removed)
+        this->fly_available_requests_in_queue();
     }
     else if( bvc.m_marked_as_orphaned )
     {
       context.m_needed_objects.clear();
-      context.m_state = cryptonote_connection_context::state_synchronizing;
+      context.m_last_known_hash = crypto::null_hash;
+      set_sync_state(context, cryptonote_connection_context::state_synchronizing);
       NOTIFY_REQUEST_CHAIN::request r = {};
       m_core.get_short_chain_history(r.block_ids, context.m_expect_height);
       handler_request_blocks_history( r.block_ids ); // change the limit(?), sleep(?)
@@ -854,26 +906,123 @@ namespace cryptonote
     if(context.m_state != cryptonote_connection_context::state_normal)
       return 1;
 
-    std::vector<std::pair<cryptonote::blobdata, block>> local_blocks;
-    std::vector<cryptonote::blobdata> local_txs;
+    bool tx_relay_v2 = false;
+    if (!m_p2p->for_connection(context.m_connection_id,
+      [&tx_relay_v2](cryptonote_connection_context&, nodetool::peerid_type, uint32_t support_flags) {
+        tx_relay_v2 = (support_flags & P2P_SUPPORT_FLAG_TX_RELAY_V2) != 0;
+        return true;
+      }) || !tx_relay_v2)
+      return 1;
 
-    std::vector<cryptonote::blobdata> txes;
-    if (!m_core.get_txpool_complement(std::move(arg.hashes), txes))
+    NOTIFY_TX_POOL_HASH::request inv_txes_req;
+    if (!m_core.get_txpool_complement(std::move(arg.hashes), inv_txes_req.t))
     {
       LOG_ERROR_CCONTEXT("failed to get txpool complement");
       return 1;
     }
 
-    NOTIFY_NEW_TRANSACTIONS::request new_txes;
-    new_txes.txs = std::move(txes);
+    shrink_to_fit_hashes_container(inv_txes_req.t, NOTIFY_TX_POOL_HASH::ID);
 
-    MLOG_P2P_MESSAGE
-    (
-        "-->>NOTIFY_NEW_TRANSACTIONS: "
-        << ", txs.size()=" << new_txes.txs.size()
-    );
+    MLOG_P2P_MESSAGE("-->>NOTIFY_TX_POOL_HASH:" << " txs.size()=" << inv_txes_req.t.size());
+    post_notify<NOTIFY_TX_POOL_HASH>(inv_txes_req, context);
+    return 1;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  int t_cryptonote_protocol_handler<t_core>::handle_notify_tx_pool_hash(int command, NOTIFY_TX_POOL_HASH::request& arg, cryptonote_connection_context& context)
+  {
+    MLOG_P2P_MESSAGE("Received NOTIFY_TX_POOL_HASH (" << arg.t.size() << " txes)");
 
-    post_notify<NOTIFY_NEW_TRANSACTIONS>(new_txes, context);
+    if (context.m_state == cryptonote_connection_context::state_before_handshake || !is_synchronized())
+    {
+      LOG_DEBUG_CC(context, "Received new tx hash while syncing, ignored");
+      return 1;
+    }
+
+    // If the peer's chain is too far ahead of us, then we ignore its reported pool txs.
+    // We don't need pool txs until we're synced. Uses a 2 block window in case we're in the process of adding blocks,
+    // and we should be able to capture the pool txs once synced.
+    if (context.m_remote_blockchain_height > (m_core.get_current_blockchain_height() + 2))
+    {
+      LOG_DEBUG_CC(context, "Received new tx hash from peer that is too far ahead of us, ignored");
+      return 1;
+    }
+
+    // Create a list to hold transaction hashes missing in our local tx pool.
+    std::vector<crypto::hash> missing_tx_hashes;
+    missing_tx_hashes.reserve(arg.t.size());
+
+    // Iterate over each advertised transaction hash and check our pool and our requested tracker.
+    bool req_removed = false;
+    for (const auto &tx_hash : arg.t)
+    {
+      // Do not reveal privately held transactions by declining to request them.
+      // Warning: the db read can potentially be expensive if someone is sending us many txs already in the db.
+      // We can mitigate by keeping tack of how many chain txs someone sends us, and dropping after exceeding a threshold.
+      if (m_core.pool_has_tx(tx_hash, relay_category::broadcasted) || m_core.get_blockchain_storage().have_tx(tx_hash))
+      {
+        // Remove it if it's in the request queue already since we already have it
+        req_removed = m_request_manager.remove_request(tx_hash) || req_removed;
+        continue;
+      }
+      missing_tx_hashes.push_back(tx_hash);
+    }
+
+    // Queue missing hashes and request them when the connection is ready.
+    auto txs_req = m_request_manager.enqueue_requests(missing_tx_hashes, context.m_connection_id,
+        context.m_state == cryptonote_connection_context::state_normal);
+    this->send_txs_request(context, std::move(txs_req));
+    if (req_removed)
+      this->fly_available_requests_in_queue();
+
+    return 1;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  int t_cryptonote_protocol_handler<t_core>::handle_request_tx_pool_txs(int command, NOTIFY_REQUEST_TX_POOL_TXS::request& arg, cryptonote_connection_context& context)
+  {
+    MLOG_P2P_MESSAGE("Received NOTIFY_REQUEST_TX_POOL_TXS (" << arg.t.size() << " txes)");
+
+    if (context.m_state == cryptonote_connection_context::state_before_handshake)
+      return 1;
+
+    std::vector<blobdata> txs;
+
+    if (arg.t.size() > max_n_txs_per_packet())
+    {
+      LOG_ERROR_CCONTEXT("Too many txs, cannot accept request to send " << arg.t.size() << " txs to " << context.m_connection_id);
+      return 1;
+    }
+
+    std::unordered_set<crypto::hash> seen;
+    for (const auto &tx_hash : arg.t)
+    {
+      if (!seen.insert(tx_hash).second)
+        continue;
+
+      // Attempt to get the transaction blob from the mempool;
+      cryptonote::blobdata tx_blob;
+      if (m_core.get_pool_transaction(tx_hash, tx_blob, cryptonote::relay_category::broadcasted))
+      {
+        txs.push_back(std::move(tx_blob));
+      }
+      else
+      {
+        // If tx is not in the pool, then ignore it (do not penalize peer)
+        MLOG_P2P_MESSAGE("Requested tx " << tx_hash << " not found in pool");
+      }
+    }
+
+    MLOG_P2P_MESSAGE("Sending " << txs.size() << " back to peer (nonce=" << arg.n << ")");
+
+    // Send response including the nonce that was requested, even if no txs included in resp
+    NOTIFY_NEW_TRANSACTIONS::request request = {};
+    request.txs = std::move(txs);
+    request.dandelionpp_fluff = true;
+    request.nonce = arg.n;
+    pad_tx_request(request);
+    post_notify<NOTIFY_NEW_TRANSACTIONS>(request, context);
+
     return 1;
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -894,22 +1043,29 @@ namespace cryptonote
       return 1;
     }
 
-    std::unordered_set<crypto::hash> seen;
-    seen.reserve(arg.txs.size());
+    const bool processing = m_request_manager.start_processing_txs(context.m_connection_id, arg.nonce, arg.txs.size());
+    bool req_removed = false;
+    epee::unique_scope_guard finish_processing = [&] {
+      if (processing && m_request_manager.finish_processing_txs(context.m_connection_id, arg.nonce))
+        req_removed = true;
+      if (req_removed && !m_stopping)
+        this->fly_available_requests_in_queue();
+    };
 
-    for (const auto &blob: arg.txs)
     {
-      MLOGIF_P2P_MESSAGE(cryptonote::transaction tx; crypto::hash hash; bool ret = cryptonote::parse_and_validate_tx_from_blob(blob, tx, hash, true);, ret, "Including transaction " << hash);
-
-      crypto::hash digest{};
-      if (!blob.empty())
-        tools::sha256sum(reinterpret_cast<const uint8_t*>(blob.data()), blob.size(), digest);
-
-      if (!seen.insert(digest).second)
+      std::unordered_set<crypto::hash> seen;
+      seen.reserve(arg.txs.size());
+      for (const auto& tx_blob : arg.txs)
       {
-        LOG_PRINT_CCONTEXT_L1("Duplicate transaction in notification, dropping connection");
-        drop_connection(context, false, false);
-        return LEVIN_ERROR_CONNECTION;
+        crypto::hash digest{};
+        if (!tx_blob.empty())
+          tools::sha256sum(reinterpret_cast<const uint8_t*>(tx_blob.data()), tx_blob.size(), digest);
+        if (!seen.insert(digest).second)
+        {
+          LOG_PRINT_CCONTEXT_L1("Duplicate transaction in notification, dropping connection");
+          drop_connection(context, false, false);
+          return LEVIN_ERROR_CONNECTION;
+        }
       }
     }
 
@@ -923,11 +1079,14 @@ namespace cryptonote
        sybil spy will be unable to link an IP to an i2p/tor connection). */
 
     const epee::net_utils::zone zone = context.m_remote_address.get_zone();
+    const bool public_fluff = zone == epee::net_utils::zone::public_ && arg.dandelionpp_fluff;
     relay_method tx_relay = zone == epee::net_utils::zone::public_ ?
       relay_method::stem : relay_method::forward;
 
     std::vector<blobdata> stem_txs{};
     std::vector<blobdata> fluff_txs{};
+    std::vector<crypto::hash> stem_hashes{};
+    std::vector<crypto::hash> fluff_hashes{};
     if (arg.dandelionpp_fluff)
     {
       tx_relay = relay_method::fluff;
@@ -936,25 +1095,46 @@ namespace cryptonote
     else
       stem_txs.reserve(arg.txs.size());
 
-    for (auto& tx : arg.txs)
+    bool valid = true;
+    // Bound decoded memory by validating each transaction before parsing the next.
+    for (auto& tx_blob : arg.txs)
     {
+      cryptonote::transaction tx;
+      crypto::hash tx_hash;
+      if (!cryptonote::parse_and_validate_tx_from_blob(tx_blob, tx, tx_hash, true))
+      {
+        LOG_PRINT_CCONTEXT_L1("Failed to parse incoming tx, dropping connection");
+        drop_connection(context, false, false);
+        valid = false;
+        break;
+      }
+      MLOG_P2P_MESSAGE("Including tx " << tx_hash);
+
       tx_verification_context tvc{};
-      if (!m_core.handle_incoming_tx(tx, tvc, tx_relay, true) && !tvc.m_no_drop_offense)
+      const bool accepted = m_core.handle_incoming_tx(tx_blob, tx, tx_hash, tvc, tx_relay, true);
+      if (!accepted && !tvc.m_no_drop_offense)
       {
         LOG_PRINT_CCONTEXT_L1("Tx verification failed, dropping connection");
         drop_connection(context, false, false);
-        return LEVIN_ERROR_CONNECTION;
+        valid = false;
+        break;
       }
+
+      // A private delivery must not cancel requests from peers that announced the hash publicly.
+      if (accepted && (public_fluff || tvc.m_relay == relay_method::fluff) && m_request_manager.remove_request(tx_hash))
+        req_removed = true;
 
       switch (tvc.m_relay)
       {
         case relay_method::local:
         case relay_method::stem:
-          stem_txs.push_back(std::move(tx));
+          stem_txs.push_back(std::move(tx_blob));
+          stem_hashes.push_back(std::move(tx_hash));
           break;
         case relay_method::block:
         case relay_method::fluff:
-          fluff_txs.push_back(std::move(tx));
+          fluff_txs.push_back(std::move(tx_blob));
+          fluff_hashes.push_back(std::move(tx_hash));
           break;
         default:
         case relay_method::forward: // not supposed to happen here
@@ -963,20 +1143,26 @@ namespace cryptonote
       }
     }
 
+    finish_processing.reset();
+
     if (!stem_txs.empty())
     {
       //TODO: add announce usage here
       arg.dandelionpp_fluff = false;
       arg.txs = std::move(stem_txs);
-      relay_transactions(arg, context.m_connection_id, context.m_remote_address.get_zone(), relay_method::stem);
+      relay_transactions(arg, std::move(stem_hashes), context.m_connection_id, context.m_remote_address.get_zone(), relay_method::stem);
     }
     if (!fluff_txs.empty())
     {
       //TODO: add announce usage here
       arg.dandelionpp_fluff = true;
       arg.txs = std::move(fluff_txs);
-      relay_transactions(arg, context.m_connection_id, context.m_remote_address.get_zone(), relay_method::fluff);
+      relay_transactions(arg, std::move(fluff_hashes), context.m_connection_id, context.m_remote_address.get_zone(), relay_method::fluff);
     }
+
+    if (!valid)
+      return LEVIN_ERROR_CONNECTION;
+
     return 1;
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -1419,7 +1605,7 @@ namespace cryptonote
             if (confirmed_height != std::numeric_limits<std::uint64_t>::max() && confirmed_height + 1 != start_height)
             {
               MERROR(context << "Found incorrect height for " << new_block.prev_id << " provided by " << span_connection_id);
-              drop_connection(span_connection_id);
+              drop_connection(span_connection_id, true);
               return 1;
             }
 
@@ -1579,6 +1765,29 @@ namespace cryptonote
 
               return 1;
             }
+            // No transaction requests are queued before initial synchronization.
+            else if (bvc.m_added_to_main_chain && m_synchronized)
+            {
+              block tmp;
+              const std::vector<crypto::hash>* tx_hashes_ptr = nullptr;
+              if (!pblocks.empty())
+              {
+                tx_hashes_ptr = &pblocks[blockidx].tx_hashes;
+              }
+              else
+              {
+                if (parse_and_validate_block_from_blob(block_entry.block, tmp))
+                  tx_hashes_ptr = &tmp.tx_hashes;
+              }
+              if (tx_hashes_ptr)
+              {
+                bool req_removed = false;
+                for (const auto &h : *tx_hashes_ptr)
+                  req_removed = m_request_manager.remove_request(h) || req_removed;
+                if (req_removed)
+                  this->fly_available_requests_in_queue();
+              }
+            }
 
             TIME_MEASURE_FINISH(block_process_time);
             block_process_time_full += block_process_time;
@@ -1697,6 +1906,7 @@ skip:
     m_idle_peer_kicker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::kick_idle_peers, this));
     m_standby_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::check_standby_peers, this));
     m_sync_search_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::update_sync_search, this));
+    m_peer_tx_request_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::check_tx_request_queue, this));
     return m_core.on_idle();
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -1781,6 +1991,74 @@ skip:
     }
 
     return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::send_txs_request(cryptonote_connection_context& context, request_manager::tx_request_t &&tx_req)
+  {
+    auto &&tx_hashes = std::move(tx_req.tx_hashes);
+    if (tx_hashes.empty())
+      return;
+
+    // We *never* expect to call this with more txs than can be sent in a packet
+    CHECK_AND_ASSERT_MES(tx_hashes.size() <= max_n_txs_per_packet(),, "Too many txs in NOTIFY_REQUEST_TX_POOL_TXS");
+
+    NOTIFY_REQUEST_TX_POOL_TXS::request req;
+    req.n = tx_req.nonce;
+    req.t = std::move(tx_hashes);
+    MLOG_P2P_MESSAGE("Requesting " << req.t.size() << " transactions via NOTIFY_REQUEST_TX_POOL_TXS (nonce=" << req.n << ")");
+    post_notify<NOTIFY_REQUEST_TX_POOL_TXS>(req, context);
+  }
+  //-----------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::check_tx_request_queue()
+  {
+    // If we're not synchronized, we shouldn't be requesting any txs. Syncing might end up removing many tx requests
+    // because the txs enter the chain.
+    if (!is_synchronized())
+    {
+      MDEBUG("Skipping tx request queue check, not yet synced");
+      return true;
+    }
+
+    MCTRACE("net.p2p.msg", "on_idle :: check_tx_request_queue, starting ...");
+
+    // We drop connections that exceed the threshold for allowed missed txs
+    const auto drop_peers = m_request_manager.remove_stale_requests();
+    for (const auto &peer_id : drop_peers)
+    {
+      MCINFO("net.p2p.msg", "Missed tx request more than threshold of the time, dropping peer : " << epee::string_tools::pod_to_hex(peer_id));
+      // Don't want to ban peers at least for now, since we've observed honest peers get banned due to long response
+      // times on stressnet. We can revisit this decision if we observe close to zero honest dropped conns under stress.
+      drop_connection(peer_id, false);
+    }
+
+    this->fly_available_requests_in_queue(drop_peers);
+    return true;
+  }
+  //-----------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::fly_available_requests_in_queue(const std::unordered_set<boost::uuids::uuid> &ignore_peers)
+  {
+    // Wake each connection's strand to check for queued requests. Reading its
+    // state and activating requests here would race sync cancellation.
+    m_p2p->for_each_connection([&](cryptonote_connection_context& context, nodetool::peerid_type _unused, uint32_t _unused2)->bool
+    {
+      if (ignore_peers.count(context.m_connection_id))
+      {
+        MDEBUG(context << "connection is set to be dropped, not sending more tx requests");
+        return true;
+      }
+
+      uint32_t notified = 0;
+      if (context.m_tx_request_notification.compare_exchange_strong(notified, 1))
+      {
+        ++context.m_callback_request_count;
+        m_p2p->request_callback(context);
+      }
+
+      return true;
+    });
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2008,9 +2286,9 @@ skip:
     const uint32_t local_stripe = tools::get_pruning_stripe(m_core.get_blockchain_pruning_seed());
     if (local_stripe == 0)
       return false;
-    // don't request pre-bulletproof pruned blocks, we can't reconstruct their weight (yet)
-    static const uint64_t bp_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_SMALLER_BP + 1);
-    if (first_block_height < bp_fork_height)
+    // v1 txes are sent in full, so pruned sync is only useful once RingCT txes can occur
+    static const uint64_t rct_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_DYNAMIC_FEE);
+    if (first_block_height < rct_fork_height)
       return false;
     // assumes the span size is less or equal to the stripe size
     bool full_data_needed = tools::get_pruning_stripe(first_block_height, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES) == local_stripe
@@ -2058,6 +2336,10 @@ skip:
       CHECK_AND_ASSERT_MES(!r.block_ids.empty(), false, "Short chain history is empty");
 
       // Continue from this peer's last known block, which may still be queued.
+      // One in our main chain is already covered by the chain history.
+      int where;
+      if (context.m_last_known_hash != crypto::null_hash && m_core.have_block_unlocked(context.m_last_known_hash, &where) && where == HAVE_BLOCK_MAIN_CHAIN)
+        context.m_last_known_hash = crypto::null_hash;
       if (context.m_last_known_hash != crypto::null_hash && r.block_ids.front() != context.m_last_known_hash)
       {
         context.m_expect_height = std::numeric_limits<uint64_t>::max();
@@ -2073,6 +2355,31 @@ skip:
       post_notify<NOTIFY_REQUEST_CHAIN>(r, context);
       MLOG_PEER_STATE("requesting chain");
       return true;
+    };
+
+    // a span this peer reserved but did not deliver, as after an idle kick
+    const auto holds_span = [this, &context]() {
+      bool holds = false;
+      m_block_queue.foreach([&context, &holds](const block_queue::span &s) {
+        holds = s.connection_id == context.m_connection_id && s.blocks.empty();
+        return !holds;
+      });
+      return holds;
+    };
+
+    // other connections may have queued or added this peer's whole chain entry
+    const auto chain_entry_known = [this, &context, &holds_span]() {
+      const uint64_t first_height = context.m_expected_heights_start;
+      const uint64_t last_height = context.m_last_response_height;
+      const auto known_at_height = [this](const crypto::hash &hash, uint64_t height) {
+        return m_block_queue.have_height(hash) == height || m_core.get_block_id_by_height(height) == hash;
+      };
+      // a full entry from where we asked, with both ends at the given heights
+      return context.m_chain_entry_from_requested_hash
+        && context.m_expected_heights.size() + HASH_OF_HASHES_STEP > BLOCKS_IDS_SYNCHRONIZING_DEFAULT_COUNT
+        && known_at_height(context.m_expected_heights.front(), first_height)
+        && known_at_height(context.m_last_known_hash, last_height)
+        && !holds_span();
     };
 
     // if we don't need to get next span, and the block queue is full enough, wait a bit
@@ -2105,6 +2412,12 @@ skip:
         {
           if (context.m_remote_blockchain_height > m_block_queue.get_next_needed_height(bc_height))
           {
+            if (chain_entry_known())
+            {
+              MDEBUG(context << "All hashes up to " << context.m_last_response_height << " are known, asking for the next chain entry");
+              check_span_lock.unlock();
+              return request_chain(false);
+            }
             MERROR(context << "Nothing we can request from this peer, and we did not request anything previously");
             return false;
           }
@@ -2181,7 +2494,7 @@ skip:
           {
             LOG_DEBUG_CC(context, "No other thread is adding blocks, and next span needed is ready, resuming");
             MLOG_PEER_STATE("resuming");
-            context.m_state = cryptonote_connection_context::state_standby;
+            set_sync_state(context, cryptonote_connection_context::state_standby);
             ++context.m_callback_request_count;
             check_span_lock.unlock();
             m_p2p->request_callback(context);
@@ -2212,13 +2525,13 @@ skip:
             LOG_DEBUG_CC(context, "Block queue is " << nspans << " and " << size << ", pausing");
           else if (!stripe_proceed_main && !stripe_proceed_secondary)
             LOG_DEBUG_CC(context, "We do not have the stripe required to download another block, pausing");
-          context.m_state = cryptonote_connection_context::state_standby;
+          set_sync_state(context, cryptonote_connection_context::state_standby);
           MLOG_PEER_STATE("pausing");
         }
 
         return true;
       } while(0);
-      context.m_state = cryptonote_connection_context::state_synchronizing;
+      set_sync_state(context, cryptonote_connection_context::state_synchronizing);
     }
 
     MDEBUG(context << " request_missing_objects: check " << check_having_blocks << ", force_next_span " << force_next_span
@@ -2252,7 +2565,7 @@ skip:
               {
                 MDEBUG(context << "Peer cannot serve the full span " << span.first << " - "
                     << (span.first + span.second - 1) << ", going to standby");
-                context.m_state = cryptonote_connection_context::state_standby;
+                set_sync_state(context, cryptonote_connection_context::state_standby);
                 return true;
               }
               MDEBUG(context << "Missing peer history for span " << span.first << " - " << (span.first + span.second - 1) << ", refreshing chain");
@@ -2261,7 +2574,7 @@ skip:
             if (match == span_match::different_chain)
             {
               MDEBUG(context << "Span " << span.first << " - " << (span.first + span.second - 1) << " does not match peer history, going to standby");
-              context.m_state = cryptonote_connection_context::state_standby;
+              set_sync_state(context, cryptonote_connection_context::state_standby);
               return true;
             }
             is_next = true;
@@ -2289,6 +2602,11 @@ skip:
         {
           if (context.m_remote_blockchain_height > m_block_queue.get_next_needed_height(m_core.get_current_blockchain_height()))
           {
+            if (chain_entry_known())
+            {
+              MDEBUG(context << "All hashes up to " << context.m_last_response_height << " are known, asking for the next chain entry");
+              return request_chain(false);
+            }
             MERROR(context << "Nothing we can request from this peer, and we did not request anything previously");
             return false;
           }
@@ -2300,8 +2618,8 @@ skip:
         }
 
         const uint64_t first_block_height = context.m_last_response_height - context.m_needed_objects.size() + 1;
-        static const uint64_t bp_fork_height = m_core.get_earliest_ideal_height_for_version(8);
-        bool sync_pruned_blocks = m_sync_pruned_blocks && first_block_height >= bp_fork_height && m_core.get_blockchain_pruning_seed();
+        static const uint64_t rct_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_DYNAMIC_FEE);
+        bool sync_pruned_blocks = m_sync_pruned_blocks && first_block_height >= rct_fork_height && m_core.get_blockchain_pruning_seed();
         span = m_block_queue.reserve_span(first_block_height, context.m_last_response_height, l_m_bss, context.m_connection_id, context.m_remote_address, sync_pruned_blocks, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height, context.m_needed_objects);
         MDEBUG(context << " span from " << first_block_height << ": " << span.first << "/" << span.second);
         if (span.second > 0)
@@ -2334,7 +2652,7 @@ skip:
             {
               MDEBUG(context << "Peer cannot serve the full span " << span.first << " - "
                   << (span.first + span.second - 1) << ", going to standby");
-              context.m_state = cryptonote_connection_context::state_standby;
+              set_sync_state(context, cryptonote_connection_context::state_standby);
               return true;
             }
             MDEBUG(context << "Missing peer history for span " << span.first << " - " << (span.first + span.second - 1) << ", refreshing chain");
@@ -2343,7 +2661,7 @@ skip:
           if (match == span_match::different_chain)
           {
             MDEBUG(context << "Span " << span.first << " - " << (span.first + span.second - 1) << " does not match peer history, going to standby");
-            context.m_state = cryptonote_connection_context::state_standby;
+            set_sync_state(context, cryptonote_connection_context::state_standby);
             return true;
           }
           is_next = true;
@@ -2431,6 +2749,14 @@ skip:
         MLOG_PEER_STATE("Nothing to do for now, switching to normal state");
         return true;
       }
+      // other connections are still downloading the rest of this peer's chain entry, wait for them
+      if (!context.m_needed_objects.empty() && !holds_span() && std::all_of(context.m_needed_objects.begin(), context.m_needed_objects.end(),
+          [this](const std::pair<crypto::hash, uint64_t> &o) { return m_block_queue.requested(o.first); }))
+      {
+        set_sync_state(context, cryptonote_connection_context::state_standby);
+        MLOG_PEER_STATE("Rest of the chain entry is requested from other peers, waiting");
+        return true;
+      }
       MLOG_PEER_STATE("We can download nothing from this peer, dropping");
       return false;
     }
@@ -2454,7 +2780,7 @@ skip:
         {
           LOG_DEBUG_CC(context, "No other thread is adding blocks, resuming");
           MLOG_PEER_STATE("will try to add blocks next");
-          context.m_state = cryptonote_connection_context::state_standby;
+          set_sync_state(context, cryptonote_connection_context::state_standby);
           ++context.m_callback_request_count;
           m_p2p->request_callback(context);
           return true;
@@ -2542,9 +2868,12 @@ skip:
     val_expected = true;
     if (m_ask_for_txpool_complement.compare_exchange_strong(val_expected, false))
     {
+      bool requested = false;
       m_p2p->for_each_connection([&](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t support_flags)->bool
       {
-        if(context.m_state < cryptonote_connection_context::state_synchronizing)
+        if (requested)
+          return false;
+        if(context.m_state != cryptonote_connection_context::state_normal)
         {
           MDEBUG(context << "not ready, ignoring");
           return true;
@@ -2554,8 +2883,11 @@ skip:
           MERROR(context << "Failed to request txpool complement");
           return true;
         }
+        requested = true;
         return false;
       });
+      if (!requested)
+        m_ask_for_txpool_complement = true;
     }
 
     return true;
@@ -2641,6 +2973,10 @@ skip:
     }
 
     context.m_expected_heights_start = arg.start_height;
+    // we asked from the last known hash, or from our top block when there is none
+    context.m_chain_entry_from_requested_hash = context.m_last_known_hash == crypto::null_hash
+      ? arg.start_height + 1 == context.m_expect_height
+      : arg.m_block_ids.front() == context.m_last_known_hash;
 
     context.m_expected_heights.clear();
     context.m_expected_heights.reserve(arg.m_block_ids.size());
@@ -2773,14 +3109,14 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
-  bool t_cryptonote_protocol_handler<t_core>::relay_transactions(NOTIFY_NEW_TRANSACTIONS::request& arg, const boost::uuids::uuid& source, epee::net_utils::zone zone, relay_method tx_relay)
+  bool t_cryptonote_protocol_handler<t_core>::relay_transactions(NOTIFY_NEW_TRANSACTIONS::request& arg, std::vector<crypto::hash> &&tx_hashes, const boost::uuids::uuid& source, epee::net_utils::zone zone, relay_method tx_relay)
   {
     /* Push all outgoing transactions to this function. The behavior needs to
        identify how the transaction is going to be relayed, and then update the
        local mempool before doing the relay. The code was already updating the
        DB twice on received transactions - it is difficult to workaround this
        due to the internal design. */
-    return m_p2p->send_txs(std::move(arg.txs), zone, source, tx_relay) != epee::net_utils::zone::invalid;
+    return m_p2p->send_txs(std::move(arg.txs), std::move(tx_hashes), zone, source, tx_relay) != epee::net_utils::zone::invalid;
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2792,10 +3128,13 @@ skip:
       MERROR("Failed to get txpool hashes");
       return false;
     }
+
+    shrink_to_fit_hashes_container(r.hashes, NOTIFY_GET_TXPOOL_COMPLEMENT::ID);
+
     MLOG_P2P_MESSAGE("-->>NOTIFY_GET_TXPOOL_COMPLEMENT: hashes.size()=" << r.hashes.size() );
-    post_notify<NOTIFY_GET_TXPOOL_COMPLEMENT>(r, context);
+    const bool sent = post_notify<NOTIFY_GET_TXPOOL_COMPLEMENT>(r, context);
     MLOG_PEER_STATE("requesting txpool complement");
-    return true;
+    return sent;
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2916,12 +3255,12 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
-  void t_cryptonote_protocol_handler<t_core>::drop_connection(const boost::uuids::uuid& id)
+  void t_cryptonote_protocol_handler<t_core>::drop_connection(const boost::uuids::uuid& id, bool add_fail)
   {
     m_block_queue.flush_spans(id, true);
-    m_p2p->for_connection(id, [this](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t f)->bool{
+    m_p2p->for_connection(id, [this, add_fail](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t f)->bool{
       // This _could be_ outside of strand, so careful on actions
-      drop_connection(context, true, false);
+      drop_connection(context, add_fail, false);
       return true;
     });
   }
@@ -2980,6 +3319,8 @@ skip:
       m_core.safesyncmode(true);
 
     m_block_queue.flush_spans(context.m_connection_id, false);
+    if (m_request_manager.remove_peer(context.m_connection_id) && !m_stopping)
+      this->fly_available_requests_in_queue();
     MLOG_PEER_STATE("closed");
   }
 

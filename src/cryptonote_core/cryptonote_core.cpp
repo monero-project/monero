@@ -680,22 +680,6 @@ namespace cryptonote
     r = m_mempool.init(max_txpool_weight, m_nettype == FAKECHAIN);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize memory pool");
 
-    uint64_t session_start_height = m_blockchain_storage.get_current_blockchain_height() - 1; // use top block's height
-    uint8_t hardfork_version_start = m_blockchain_storage.get_hard_fork_version(session_start_height);
-    uint8_t hardfork_version_current = m_blockchain_storage.get_current_hard_fork_version();
-    MDEBUG("Current height: " << session_start_height);
-    MDEBUG("Start hardfork version: " << (int) hardfork_version_start);
-    MDEBUG("Current hardfork version: " << (int) hardfork_version_current);
-    
-    // now that we have a valid m_blockchain_storage, we can clean out any
-    // transactions in the pool that do not conform to the current fork
-    if(hardfork_version_start != hardfork_version_current) {
-      m_mempool.validate(hardfork_version_current);
-    }
-    else {
-      MDEBUG("Not validating the txpool, no hardfork detected.");
-    }
-
     bool show_time_stats = command_line::get_arg(vm, arg_show_time_stats) != 0;
     m_blockchain_storage.set_show_time_stats(show_time_stats);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize blockchain storage");
@@ -781,7 +765,7 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::handle_incoming_tx(const blobdata& tx_blob, tx_verification_context& tvc, relay_method tx_relay, bool relayed)
+  bool core::handle_incoming_tx(const blobdata& tx_blob, transaction& tx, const crypto::hash& txid, tx_verification_context& tvc, relay_method tx_relay, bool relayed)
   {
     tvc = {};
 
@@ -794,15 +778,6 @@ namespace cryptonote
       LOG_PRINT_L1("WRONG TRANSACTION BLOB, too big size " << tx_blob.size() << ", rejected");
       tvc.m_verifivation_failed = true;
       tvc.m_too_big = true;
-      return false;
-    }
-
-    transaction tx;
-    crypto::hash txid;
-    if (!parse_and_validate_tx_from_blob(tx_blob, tx, txid, true))
-    {
-      LOG_PRINT_L1("Incoming transactions failed to parse, rejected");
-      tvc.m_verifivation_failed = true;
       return false;
     }
 
@@ -1020,13 +995,14 @@ namespace cryptonote
       const uint64_t end = start_offset + count - 1;
       m_blockchain_storage.for_blocks_range(start_offset, end,
         [this, &emission_amount, &total_fee_amount](uint64_t, const crypto::hash& hash, const block& b){
-      std::vector<transaction> txs;
-      std::vector<crypto::hash> missed_txs;
       uint64_t coinbase_amount = get_outs_money_amount(b.miner_tx);
-      this->get_transactions(b.tx_hashes, txs, missed_txs, true);
       uint64_t tx_fee_amount = 0;
-      for(const auto& tx: txs)
+      for (const auto& tx_hash : b.tx_hashes)
       {
+        blobdata tx_blob;
+        CHECK_AND_ASSERT_THROW_MES(m_blockchain_storage.get_db().get_pruned_tx_blob(tx_hash, tx_blob), "Transaction not found: " << tx_hash);
+        transaction tx;
+        CHECK_AND_ASSERT_THROW_MES(parse_and_validate_tx_base_from_blob(tx_blob, tx), "Invalid transaction: " << tx_hash);
         tx_fee_amount += get_tx_fee(tx);
       }
       
@@ -1134,6 +1110,9 @@ namespace cryptonote
       NOTIFY_NEW_TRANSACTIONS::request public_req{};
       NOTIFY_NEW_TRANSACTIONS::request private_req{};
       NOTIFY_NEW_TRANSACTIONS::request stem_req{};
+      std::vector<crypto::hash> public_tx_hashes{};
+      std::vector<crypto::hash> private_tx_hashes{};
+      std::vector<crypto::hash> stem_tx_hashes{};
       for (auto& tx : txs)
       {
         switch (std::get<2>(tx))
@@ -1143,14 +1122,17 @@ namespace cryptonote
             break;
           case relay_method::local:
             private_req.txs.push_back(std::move(std::get<1>(tx)));
+            private_tx_hashes.push_back(std::move(std::get<0>(tx)));
             break;
           case relay_method::forward:
             stem_req.txs.push_back(std::move(std::get<1>(tx)));
+            stem_tx_hashes.push_back(std::move(std::get<0>(tx)));
             break;
           case relay_method::block:
           case relay_method::fluff:
           case relay_method::stem:
             public_req.txs.push_back(std::move(std::get<1>(tx)));
+            public_tx_hashes.push_back(std::move(std::get<0>(tx)));
             break;
         }
       }
@@ -1161,11 +1143,11 @@ namespace cryptonote
          re-relaying public and private _should_ be acceptable here. */
       const boost::uuids::uuid source = boost::uuids::nil_uuid();
       if (!public_req.txs.empty())
-        get_protocol()->relay_transactions(public_req, source, epee::net_utils::zone::public_, relay_method::fluff);
+        get_protocol()->relay_transactions(public_req, std::move(public_tx_hashes), source, epee::net_utils::zone::public_, relay_method::fluff);
       if (!private_req.txs.empty())
-        get_protocol()->relay_transactions(private_req, source, epee::net_utils::zone::invalid, relay_method::local);
+        get_protocol()->relay_transactions(private_req, std::move(private_tx_hashes), source, epee::net_utils::zone::invalid, relay_method::local);
       if (!stem_req.txs.empty())
-        get_protocol()->relay_transactions(stem_req, source, epee::net_utils::zone::public_, relay_method::stem);
+        get_protocol()->relay_transactions(stem_req, std::move(stem_tx_hashes), source, epee::net_utils::zone::public_, relay_method::stem);
     }
     return true;
   }
@@ -1542,9 +1524,9 @@ namespace cryptonote
     return m_mempool.get_transaction(id, tx, tx_category);
   }  
   //-----------------------------------------------------------------------------------------------
-  bool core::pool_has_tx(const crypto::hash &id) const
+  bool core::pool_has_tx(const crypto::hash &id, relay_category tx_category) const
   {
-    return m_mempool.have_tx(id, relay_category::legacy);
+    return m_mempool.have_tx(id, tx_category);
   }
   //-----------------------------------------------------------------------------------------------
   bool core::get_pool_transactions_and_spent_keys_info(std::vector<tx_info>& tx_infos, std::vector<spent_key_image_info>& key_image_infos) const
@@ -1864,9 +1846,9 @@ namespace cryptonote
     m_blockchain_storage.flush_invalid_blocks();
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::get_txpool_complement(std::vector<crypto::hash> hashes, std::vector<cryptonote::blobdata> &txes)
+  bool core::get_txpool_complement(std::vector<crypto::hash> hashes, std::vector<crypto::hash> &inv_txes)
   {
-    return m_mempool.get_complement(std::move(hashes), txes);
+    return m_mempool.get_complement(std::move(hashes), inv_txes);
   }
   //-----------------------------------------------------------------------------------------------
   bool core::update_blockchain_pruning()

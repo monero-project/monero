@@ -36,7 +36,6 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/placeholders.hpp>
 #include <boost/asio/ip/v6_only.hpp>
-#include <boost/foreach.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/chrono.hpp>
@@ -625,19 +624,22 @@ namespace net_utils
         boost::asio::bind_executor(m_strand, on_write)
       );
     else
+    {
+      const auto buf = boost::asio::buffer(
+        m_state.data.write.queue.back().data(),
+        m_state.data.write.queue.back().size()
+      );
       boost::asio::post(
         m_strand,
-        [this, self, on_write]{
+        [this, self, on_write, buf]{
           boost::asio::async_write(
             connection_basic::socket_,
-            boost::asio::buffer(
-              m_state.data.write.queue.back().data(),
-              m_state.data.write.queue.back().size()
-            ),
+            buf,
             boost::asio::bind_executor(m_strand, on_write)
           );
         }
       );
+    }
   }
 
   template<typename T>
@@ -1542,7 +1544,7 @@ namespace net_utils
   {
     TRY_ENTRY();
     CRITICAL_REGION_LOCAL(m_threads_lock);
-    BOOST_FOREACH(boost::shared_ptr<boost::thread>& thp,  m_threads)
+    for (const boost::shared_ptr<boost::thread>& thp :  m_threads)
     {
       if(thp->get_id() == boost::this_thread::get_id())
         return true;
@@ -1666,7 +1668,7 @@ namespace net_utils
         MDEBUG("New server for RPC connections, SSL " << ssl_message);
         (*current_new_connection)->setRpcStation(); // hopefully this is not needed actually
       }
-      connection_ptr conn(std::move((*current_new_connection)));
+      connection_ptr conn(*current_new_connection);
       (*current_new_connection).reset(new connection<t_protocol_handler>(io_context_, m_state, m_connection_type, conn->get_ssl_support()));
       current_acceptor->async_accept((*current_new_connection)->socket(),
           boost::bind(accept_function_pointer, this,
@@ -1962,7 +1964,7 @@ namespace net_utils
   }
   //---------------------------------------------------------------------------------
   template<class t_protocol_handler> template<class t_callback>
-  bool boosted_tcp_server<t_protocol_handler>::connect_async(const std::string& adr, const std::string& port, const std::chrono::milliseconds conn_timeout, const t_callback &cb, const std::string& bind_ip, epee::net_utils::ssl_support_t ssl_support, t_connection_context&& initial)
+  bool boosted_tcp_server<t_protocol_handler>::connect_async(const std::string& adr, const std::string& port, const std::chrono::milliseconds conn_timeout, t_callback &&cb, const std::string& bind_ip, epee::net_utils::ssl_support_t ssl_support, t_connection_context&& initial)
   {
     TRY_ENTRY();    
     connection_ptr new_connection_l(new connection<t_protocol_handler>(io_context_, m_state, m_connection_type, ssl_support, std::move(initial)) );
@@ -2056,7 +2058,7 @@ namespace net_utils
           }
       });
     //start async connect
-    sock_.async_connect(remote_endpoint, [=](const boost::system::error_code& ec_)
+    sock_.async_connect(remote_endpoint, [=, cb = std::forward<t_callback>(cb)](const boost::system::error_code& ec_) mutable
       {
         t_connection_context conn_context = AUTO_VAL_INIT(conn_context);
         boost::system::error_code ignored_ec;

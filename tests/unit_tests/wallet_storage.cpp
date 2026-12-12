@@ -39,6 +39,7 @@
 #include "serialization/binary_utils.h"
 #include "wallet/wallet2.h"
 #include "common/util.h"
+#include "scope_guard.h"
 
 using namespace boost::filesystem;
 using namespace epee::file_io_utils;
@@ -48,6 +49,29 @@ static constexpr const char WALLET_00fd416a_PRIMARY_ADDRESS[] =
 
 // https://github.com/monero-project/monero/blob/67d190ce7c33602b6a3b804f633ee1ddb7fbb4a1/src/wallet/wallet2.cpp#L156
 static constexpr const char WALLET2_ASCII_OUTPUT_MAGIC[] = "MoneroAsciiDataV1";
+
+TEST(wallet_restore_date, validates_calendar_date)
+{
+    EXPECT_TRUE(tools::wallet2::is_valid_restore_date(2024, 2, 29));
+    EXPECT_FALSE(tools::wallet2::is_valid_restore_date(2025, 2, 29));
+    EXPECT_FALSE(tools::wallet2::is_valid_restore_date(2026, 2, 31));
+    EXPECT_FALSE(tools::wallet2::is_valid_restore_date(2026, 4, 31));
+    EXPECT_TRUE(tools::wallet2::is_valid_restore_date(2026, 4, 30));
+    EXPECT_TRUE(tools::wallet2::is_valid_restore_date(2000, 2, 29));
+    EXPECT_FALSE(tools::wallet2::is_valid_restore_date(1900, 2, 29));
+    EXPECT_FALSE(tools::wallet2::is_valid_restore_date(0, 1, 1));
+
+    tools::wallet2 wallet;
+    try
+    {
+        wallet.get_blockchain_height_by_date(2026, 2, 31);
+        FAIL() << "invalid date was accepted";
+    }
+    catch (const std::runtime_error &e)
+    {
+        EXPECT_STREQ("invalid restore date", e.what());
+    }
+}
 
 class wallet_accessor_test
 {
@@ -109,6 +133,8 @@ public:
         add_transfer(0, 0, 5);
         add_transfer(0, 0, 500);
         add_transfer(1, 1, 70, false, 0, false, wallet.get_blockchain_current_height());
+        add_transfer(2, 1, 5);
+        add_transfer(2, 2, 15, false, 0, true);
 
         tools::wallet2::unconfirmed_transfer_details pending{};
         pending.m_subaddr_account = 1;
@@ -181,6 +207,38 @@ TEST(wallet_balance, batched_account_balances_match_individual_balances)
         EXPECT_EQ(wallet.unlocked_balance(1, strict), filtered[1].unlocked_balance);
         EXPECT_EQ(0, filtered[2].balance);
     }
+}
+
+TEST(wallet_sign, requires_the_selected_private_key)
+{
+    const epee::wipeable_string password("test-password");
+    const std::string message("message to sign");
+    const cryptonote::subaddress_index subaddress{0, 1};
+
+    tools::wallet2 full(cryptonote::MAINNET, 1, true);
+    full.generate("", password);
+    tools::wallet2 view_only(cryptonote::MAINNET, 1, true);
+    view_only.generate("", password, full.get_address(), full.get_account().get_keys().m_view_secret_key);
+    ASSERT_TRUE(view_only.watch_only());
+
+    for (const auto index : {cryptonote::subaddress_index{0, 0}, subaddress})
+    {
+        for (const auto type : {tools::wallet2::sign_with_spend_key, tools::wallet2::sign_with_view_key})
+        {
+            const std::string signature = full.sign(message, type, index);
+            const auto result = full.verify(message, full.get_subaddress(index), signature);
+            EXPECT_TRUE(result.valid);
+            EXPECT_EQ(type, result.type);
+        }
+    }
+
+    const std::string view_signature = view_only.sign(message, tools::wallet2::sign_with_view_key);
+    const auto view_result = full.verify(message, full.get_address(), view_signature);
+    EXPECT_TRUE(view_result.valid);
+    EXPECT_EQ(tools::wallet2::sign_with_view_key, view_result.type);
+    EXPECT_THROW(view_only.sign(message, tools::wallet2::sign_with_spend_key), std::runtime_error);
+    EXPECT_THROW(view_only.sign(message, tools::wallet2::sign_with_spend_key, subaddress), std::runtime_error);
+    EXPECT_THROW(view_only.sign(message, tools::wallet2::sign_with_view_key, subaddress), std::runtime_error);
 }
 
 TEST(wallet_storage, upgrade_legacy_unencrypted_keys)
@@ -269,6 +327,62 @@ TEST(wallet_storage, upgrade_legacy_unencrypted_keys)
     }
 }
 
+TEST(wallet_balance, batched_subaddress_balances_match_individual_balances)
+{
+    const path wallet_file = unit_test::data_dir / "wallet_9svHk1";
+    tools::wallet2 wallet(cryptonote::TESTNET);
+    wallet.load(wallet_file.string(), epee::wipeable_string("test"));
+    wallet.set_subaddress_lookahead(1, 1);
+    wallet.add_subaddress_account("second");
+    wallet.add_subaddress_account("third");
+    wallet.ignore_outputs_below(10);
+    wallet.ignore_outputs_above(200);
+    wallet_accessor_test::set_balance_test_data(wallet);
+    tools::wallet2::transfer_container transfers;
+    wallet.get_transfers(transfers);
+
+    for (bool strict: {false, true})
+    {
+        const auto batched = wallet.balances_per_subaddress_all(strict);
+        ASSERT_EQ(wallet.get_num_subaddress_accounts(), batched.size());
+        uint64_t total_balance = 0, total_unlocked_balance = 0;
+        uint64_t blocks_to_unlock = 0, time_to_unlock = 0;
+        for (uint32_t major = 0; major < batched.size(); ++major)
+        {
+            const auto balances = wallet.balance_per_subaddress(major, strict);
+            const auto unlocked = wallet.unlocked_balance_per_subaddress(major, strict);
+            std::vector<uint32_t> emitted_indices;
+            for (const auto& entry: batched[major])
+            {
+                emitted_indices.push_back(entry.first);
+                const auto found = balances.find(entry.first);
+                ASSERT_NE(balances.end(), found);
+                EXPECT_EQ(found->second, entry.second.balance);
+                const auto unlocked_entry = unlocked.find(entry.first);
+                EXPECT_EQ(unlocked_entry == unlocked.end() ? 0 : unlocked_entry->second.first, entry.second.unlocked_balance);
+                EXPECT_EQ(unlocked_entry == unlocked.end() ? 0 : unlocked_entry->second.second.first, entry.second.blocks_to_unlock);
+                EXPECT_EQ(unlocked_entry == unlocked.end() ? 0 : unlocked_entry->second.second.second, entry.second.time_to_unlock);
+                EXPECT_EQ(std::count_if(transfers.begin(), transfers.end(), [&](const tools::wallet2::transfer_details& td) {
+                    return !td.m_spent && td.m_subaddr_index.major == major && td.m_subaddr_index.minor == entry.first;
+                }), entry.second.num_unspent_outputs);
+                total_balance += entry.second.balance;
+                total_unlocked_balance += entry.second.unlocked_balance;
+                blocks_to_unlock = std::max(blocks_to_unlock, entry.second.blocks_to_unlock);
+                time_to_unlock = std::max(time_to_unlock, entry.second.time_to_unlock);
+            }
+            std::vector<uint32_t> expected_indices;
+            for (const auto& entry: balances)
+                expected_indices.push_back(entry.first);
+            EXPECT_EQ(expected_indices, emitted_indices);
+        }
+        EXPECT_EQ(wallet.balance_all(strict), total_balance);
+        uint64_t expected_blocks = 0, expected_time = 0;
+        EXPECT_EQ(wallet.unlocked_balance_all(strict, &expected_blocks, &expected_time), total_unlocked_balance);
+        EXPECT_EQ(expected_blocks, blocks_to_unlock);
+        EXPECT_EQ(expected_time, time_to_unlock);
+    }
+}
+
 TEST(wallet_storage, store_to_file2file)
 {
     const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
@@ -322,6 +436,229 @@ TEST(wallet_storage, store_to_file2file)
     }
 
     files_are_expected();
+}
+
+TEST(wallet_storage, store_to_keys_filename)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-store-keys-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    const epee::wipeable_string password("test");
+    std::string address;
+    {
+        tools::wallet2 w(cryptonote::MAINNET);
+        w.generate("", password);
+        address = w.get_address_as_str();
+        w.store_to(wallet_file.string() + ".keys", password);
+        EXPECT_EQ(w.path(), wallet_file.string());
+        ASSERT_TRUE(exists(wallet_file));
+        ASSERT_TRUE(exists(wallet_file.string() + ".keys"));
+    }
+
+    tools::wallet2 loaded(cryptonote::MAINNET);
+    loaded.load(wallet_file.string() + ".keys", password);
+    EXPECT_EQ(loaded.get_address_as_str(), address);
+}
+
+TEST(wallet_storage, store_to_current_keys_filename)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-store-current-keys-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet";
+    const epee::wipeable_string password("test");
+    std::string address;
+    {
+        tools::wallet2 w(cryptonote::MAINNET);
+        w.generate(wallet_file.string(), password);
+        address = w.get_address_as_str();
+        w.store_to(wallet_file.string() + ".keys", password);
+        ASSERT_TRUE(exists(wallet_file));
+        ASSERT_TRUE(exists(wallet_file.string() + ".keys"));
+    }
+
+    tools::wallet2 loaded(cryptonote::MAINNET);
+    loaded.load(wallet_file.string(), password);
+    EXPECT_EQ(loaded.get_address_as_str(), address);
+}
+
+TEST(wallet_storage, change_password_cache_filename_ending_in_keys)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-store-cache-keys-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path wallet_file = dir / "wallet.keys";
+    const path keys_file = dir / "wallet.keys.keys";
+    const epee::wipeable_string password("test");
+    const epee::wipeable_string new_password("new test");
+    std::string address;
+    {
+        tools::wallet2 w(cryptonote::MAINNET);
+        w.generate(keys_file.string(), password);
+        address = w.get_address_as_str();
+        ASSERT_EQ(w.path(), wallet_file.string());
+        w.change_password(w.path(), password, new_password);
+        ASSERT_TRUE(exists(wallet_file));
+        ASSERT_TRUE(exists(keys_file));
+    }
+
+    tools::wallet2 loaded(cryptonote::MAINNET);
+    loaded.load(keys_file.string(), new_password);
+    EXPECT_EQ(loaded.get_address_as_str(), address);
+}
+
+TEST(wallet_storage, store_to_rejects_keys_overlapping_cache)
+{
+    const path fixture = unit_test::data_dir / "wallet_00fd416a";
+    const epee::wipeable_string password("beepbeep");
+    const path dir = temp_directory_path() / unique_path("wallet-store-overlap-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    for (int i = 0; i != 3; ++i)
+    {
+        SCOPED_TRACE(i);
+        const path target = dir / ("wallet-" + std::to_string(i));
+        const std::string source = target.string() + ".keys";
+        const std::string source_keys = source + ".keys";
+        const path store_path = i == 1 ? dir / "missing" / ".." / target.filename() : target;
+        if (i != 2)
+            tools::copy_file(fixture.string(), source);
+        tools::copy_file(fixture.string() + ".keys", source_keys);
+
+        std::string cache_before, keys_before;
+        if (i != 2)
+        {
+            ASSERT_TRUE(load_file_to_string(source, cache_before));
+        }
+        ASSERT_TRUE(load_file_to_string(source_keys, keys_before));
+        {
+            tools::wallet2 w;
+            w.load(source_keys, password);
+            if (i == 2)
+            {
+                ASSERT_FALSE(exists(source));
+            }
+            EXPECT_THROW(w.store_to(store_path.string(), password), tools::error::wallet_internal_error);
+        }
+        std::string cache_after, keys_after;
+        if (i != 2)
+        {
+            ASSERT_TRUE(load_file_to_string(source, cache_after));
+            EXPECT_EQ(cache_before, cache_after);
+        }
+        else
+        {
+            EXPECT_FALSE(exists(source));
+        }
+        ASSERT_TRUE(exists(source_keys));
+        ASSERT_TRUE(load_file_to_string(source_keys, keys_after));
+        EXPECT_EQ(keys_before, keys_after);
+        EXPECT_FALSE(exists(target));
+        tools::wallet2 loaded;
+        loaded.load(source_keys, password);
+        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, loaded.get_address_as_str());
+        if (i == 2)
+        {
+            loaded.store_to("", password);
+            EXPECT_TRUE(exists(source));
+        }
+    }
+}
+
+#ifndef WIN32
+TEST(wallet_storage, store_to_rejects_cache_symlink_target)
+{
+    const path fixture = unit_test::data_dir / "wallet_00fd416a";
+    const epee::wipeable_string password("beepbeep");
+    const path dir = temp_directory_path() / unique_path("wallet-store-alias-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path cache = dir / "realwallet";
+    const path link = dir / "link";
+    const path keys = path(link.string() + ".keys");
+    tools::copy_file(fixture.string(), cache.string());
+    tools::copy_file(fixture.string() + ".keys", keys.string());
+    create_symlink(cache, link);
+
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(cache.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(keys.string(), keys_before));
+    {
+        tools::wallet2 w;
+        w.load(link.string(), password);
+        EXPECT_THROW(w.store_to(cache.string(), password), tools::error::wallet_internal_error);
+    }
+    std::string cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(cache.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(keys.string(), keys_after));
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    EXPECT_TRUE(is_symlink(link));
+    EXPECT_FALSE(exists(cache.string() + ".keys"));
+    tools::wallet2 loaded;
+    loaded.load(link.string(), password);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, loaded.get_address_as_str());
+}
+
+TEST(wallet_storage, store_to_accepts_directory_symlink_alias)
+{
+    const path fixture = unit_test::data_dir / "wallet_00fd416a";
+    const epee::wipeable_string password("beepbeep");
+    const path dir = temp_directory_path() / unique_path("wallet-store-dir-alias-%%%%-%%%%");
+    create_directories(dir / "actual");
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "actual" / "wallet";
+    const path alias = dir / "alias";
+    tools::copy_file(fixture.string(), source.string());
+    tools::copy_file(fixture.string() + ".keys", source.string() + ".keys");
+    create_directory_symlink(dir / "actual", alias);
+    {
+        tools::wallet2 w;
+        w.load(source.string(), password);
+        w.store_to((alias / "wallet").string(), password);
+    }
+    tools::wallet2 loaded;
+    loaded.load((alias / "wallet").string(), password);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, loaded.get_address_as_str());
+}
+#endif
+
+TEST(wallet_storage, store_to_rejects_ambiguous_keys_cache_alias)
+{
+    const path fixture = unit_test::data_dir / "wallet_00fd416a";
+    const epee::wipeable_string password("beepbeep");
+    const path dir = temp_directory_path() / unique_path("wallet-store-keys-alias-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path cache = dir / "A.keys";
+    const path keys = path(cache.string() + ".keys");
+    const path alias = dir / "." / "A.keys";
+    tools::copy_file(fixture.string(), cache.string());
+    tools::copy_file(fixture.string() + ".keys", keys.string());
+    std::string cache_before, keys_before;
+    ASSERT_TRUE(load_file_to_string(cache.string(), cache_before));
+    ASSERT_TRUE(load_file_to_string(keys.string(), keys_before));
+    {
+        tools::wallet2 w;
+        w.load(keys.string(), password);
+        EXPECT_THROW(w.store_to(alias.string(), password), tools::error::wallet_internal_error);
+    }
+    std::string cache_after, keys_after;
+    ASSERT_TRUE(load_file_to_string(cache.string(), cache_after));
+    ASSERT_TRUE(load_file_to_string(keys.string(), keys_after));
+    EXPECT_EQ(cache_before, cache_after);
+    EXPECT_EQ(keys_before, keys_after);
+    tools::wallet2 loaded;
+    loaded.load(keys.string(), password);
+    EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, loaded.get_address_as_str());
 }
 
 TEST(wallet_storage, store_to_mem2file)
@@ -750,6 +1087,7 @@ TEST(wallet_storage, change_export_format)
         {
             std::string key_file_contents;
             ASSERT_TRUE(w.unlock_keys_file());
+            ASSERT_FALSE(w.is_keys_file_locked());
             const bool loaded = epee::file_io_utils::load_file_to_string(target_wallet_file.string() + ".keys", key_file_contents);
             ASSERT_TRUE(w.lock_keys_file());
             ASSERT_TRUE(w.is_keys_file_locked());

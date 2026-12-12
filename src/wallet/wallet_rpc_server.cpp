@@ -76,6 +76,18 @@
     } \
   } while(0)
 
+#define CHECK_MULTISIG_READY() \
+  do \
+  { \
+    const auto ms_status = m_wallet->get_multisig_status(); \
+    if (ms_status.multisig_is_active && !ms_status.is_ready) \
+    { \
+      er.code = WALLET_RPC_ERROR_CODE_NOT_MULTISIG; \
+      er.message = "This wallet is multisig, but not yet finalized"; \
+      return false; \
+    } \
+  } while(0)
+
 #define CHECK_IF_BACKGROUND_SYNCING() \
     CHECK_IF_RESTRICTED_BACKGROUND_SYNCING_BASE(false)
 
@@ -184,6 +196,21 @@ namespace
       if (unlock_time > now)
         entry.suggested_confirmations_threshold = std::max(entry.suggested_confirmations_threshold, (unlock_time - now + DIFFICULTY_TARGET_V2 - 1) / DIFFICULTY_TARGET_V2);
     }
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  bool is_valid_wallet_filename(const std::string &filename, epee::json_rpc::error& er)
+  {
+    bool invalid = filename == "." || filename == ".." || filename.find('\0') != std::string::npos || filename.find('/') != std::string::npos;
+#ifdef _WIN32
+    invalid = invalid || filename.find_first_of("\\:") != std::string::npos;
+#endif
+    if (invalid)
+    {
+      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
+      er.message = "Invalid filename";
+      return false;
+    }
+    return true;
   }
 }
 
@@ -454,6 +481,12 @@ namespace tools
     // Background mining can be toggled from the main wallet
     if (m_wallet->is_background_wallet() || m_wallet->is_background_syncing())
       return;
+    const auto ms_status = m_wallet->get_multisig_status();
+    if (ms_status.multisig_is_active && !ms_status.is_ready)
+    {
+      MDEBUG("Multisig wallet is not yet finalized, skipping background mining check");
+      return;
+    }
 
     tools::wallet2::BackgroundMiningSetupType setup = m_wallet->setup_background_mining();
     if (setup == tools::wallet2::BackgroundMiningNo)
@@ -511,6 +544,14 @@ namespace tools
       return false;
   }
   //------------------------------------------------------------------------------------------------------------------------------
+  std::string wallet_rpc_server::get_address_if_ready(const cryptonote::subaddress_index &index) const
+  {
+    const auto ms_status = m_wallet->get_multisig_status();
+    if (ms_status.multisig_is_active && !ms_status.is_ready)
+      return "";
+    return m_wallet->get_subaddress_as_str(index);
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
   void wallet_rpc_server::fill_transfer_entry(tools::wallet_rpc::transfer_entry &entry, const crypto::hash &txid, const crypto::hash &payment_id, const tools::wallet2::payment_details &pd) const
   {
     entry.txid = string_tools::pod_to_hex(pd.m_tx_hash);
@@ -528,7 +569,7 @@ namespace tools
     entry.type = pd.m_coinbase ? "block" : "in";
     entry.subaddr_index = pd.m_subaddr_index;
     entry.subaddr_indices.push_back(pd.m_subaddr_index);
-    entry.address = m_wallet->get_subaddress_as_str(pd.m_subaddr_index);
+    entry.address = get_address_if_ready(pd.m_subaddr_index);
     set_confirmations(entry, m_wallet->get_blockchain_current_height(), pd.m_unlock_time);
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -558,7 +599,7 @@ namespace tools
     entry.subaddr_index = { pd.m_subaddr_account, 0 };
     for (uint32_t i: pd.m_subaddr_indices)
       entry.subaddr_indices.push_back({pd.m_subaddr_account, i});
-    entry.address = m_wallet->get_subaddress_as_str({pd.m_subaddr_account, 0});
+    entry.address = get_address_if_ready({pd.m_subaddr_account, 0});
     set_confirmations(entry, m_wallet->get_blockchain_current_height(), pd.m_unlock_time);
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -588,7 +629,7 @@ namespace tools
     entry.subaddr_index = { pd.m_subaddr_account, 0 };
     for (uint32_t i: pd.m_subaddr_indices)
       entry.subaddr_indices.push_back({pd.m_subaddr_account, i});
-    entry.address = m_wallet->get_subaddress_as_str({pd.m_subaddr_account, 0});
+    entry.address = get_address_if_ready({pd.m_subaddr_account, 0});
     set_confirmations(entry, m_wallet->get_blockchain_current_height(), pd.m_tx.unlock_time);
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -611,7 +652,7 @@ namespace tools
     entry.type = "pool";
     entry.subaddr_index = pd.m_subaddr_index;
     entry.subaddr_indices.push_back(pd.m_subaddr_index);
-    entry.address = m_wallet->get_subaddress_as_str(pd.m_subaddr_index);
+    entry.address = get_address_if_ready(pd.m_subaddr_index);
     set_confirmations(entry, m_wallet->get_blockchain_current_height(), pd.m_unlock_time);
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -626,14 +667,18 @@ namespace tools
     if (!m_wallet) return not_open(er);
     res.filename = m_wallet->get_wallet_file();
     res.description = m_wallet->get_description();
-    res.address = m_wallet->get_subaddress_as_str({0,0});
+    res.address = get_address_if_ready({0,0});
     const auto ms_status{m_wallet->get_multisig_status()};
     if (m_wallet->watch_only())
       res.wallet_type = "Watch only";
     else if (ms_status.multisig_is_active)
       res.wallet_type = (boost::format("%u/%u multisig%s") % ms_status.threshold % ms_status.total % (ms_status.is_ready ? "" : " (not yet finalized)")).str();
     else if (m_wallet->is_background_wallet())
-      res.wallet_type = "Background wallet";
+      res.wallet_type = "Background";
+    else if (m_wallet->key_on_device())
+      res.wallet_type = "Hardware";
+    else if (!m_wallet->is_deterministic())
+      res.wallet_type = "Non-deterministic";
     else
       res.wallet_type = "Normal";
     res.network_type = m_wallet->nettype() == cryptonote::TESTNET ? "Testnet"
@@ -655,11 +700,13 @@ namespace tools
     }
 
     if (ms_status.multisig_is_active)
-      res.seed_type = tr("Multisig");
+      res.seed_type = "Multisig";
     else if (m_wallet->is_polyseed())
-      res.seed_type = tr("Polyseed");
+      res.seed_type = "Polyseed";
+    else if (!m_wallet->is_deterministic())
+      res.seed_type = "None";
     else
-      res.seed_type = tr("Legacy");
+      res.seed_type = "Legacy";
 
     return true;
   }
@@ -669,24 +716,48 @@ namespace tools
     if (!m_wallet) return not_open(er);
     try
     {
-      res.balance = req.all_accounts ? m_wallet->balance_all(req.strict) : m_wallet->balance(req.account_index, req.strict);
-      res.unlocked_balance = req.all_accounts ? m_wallet->unlocked_balance_all(req.strict, &res.blocks_to_unlock, &res.time_to_unlock) : m_wallet->unlocked_balance(req.account_index, req.strict, &res.blocks_to_unlock, &res.time_to_unlock);
+      if (req.all_accounts)
+      {
+        res.balance = 0;
+        res.unlocked_balance = 0;
+        res.blocks_to_unlock = 0;
+        res.time_to_unlock = 0;
+        res.multisig_import_needed = m_wallet->get_multisig_status().multisig_is_active && m_wallet->has_multisig_partial_key_images();
+        const auto balances = m_wallet->balances_per_subaddress_all(req.strict);
+        for (uint32_t account_index = 0; account_index < balances.size(); ++account_index)
+        {
+          for (const auto& entry: balances[account_index])
+          {
+            const auto& subaddress = entry.second;
+            res.balance += subaddress.balance;
+            res.unlocked_balance += subaddress.unlocked_balance;
+            res.blocks_to_unlock = std::max(res.blocks_to_unlock, subaddress.blocks_to_unlock);
+            res.time_to_unlock = std::max(res.time_to_unlock, subaddress.time_to_unlock);
+
+            wallet_rpc::COMMAND_RPC_GET_BALANCE::per_subaddress_info info;
+            info.account_index = account_index;
+            info.address_index = entry.first;
+            const cryptonote::subaddress_index index = {account_index, entry.first};
+            info.address = get_address_if_ready(index);
+            info.balance = subaddress.balance;
+            info.unlocked_balance = subaddress.unlocked_balance;
+            info.blocks_to_unlock = subaddress.blocks_to_unlock;
+            info.time_to_unlock = subaddress.time_to_unlock;
+            info.label = m_wallet->get_subaddress_label(index);
+            info.num_unspent_outputs = subaddress.num_unspent_outputs;
+            res.per_subaddress.emplace_back(std::move(info));
+          }
+        }
+        return true;
+      }
+
+      res.balance = m_wallet->balance(req.account_index, req.strict);
+      res.unlocked_balance = m_wallet->unlocked_balance(req.account_index, req.strict, &res.blocks_to_unlock, &res.time_to_unlock);
       res.multisig_import_needed = m_wallet->get_multisig_status().multisig_is_active && m_wallet->has_multisig_partial_key_images();
       std::map<uint32_t, std::map<uint32_t, uint64_t>> balance_per_subaddress_per_account;
       std::map<uint32_t, std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>>> unlocked_balance_per_subaddress_per_account;
-      if (req.all_accounts)
-      {
-        for (uint32_t account_index = 0; account_index < m_wallet->get_num_subaddress_accounts(); ++account_index)
-        {
-          balance_per_subaddress_per_account[account_index] = m_wallet->balance_per_subaddress(account_index, req.strict);
-          unlocked_balance_per_subaddress_per_account[account_index] = m_wallet->unlocked_balance_per_subaddress(account_index, req.strict);
-        }
-      }
-      else
-      {
-        balance_per_subaddress_per_account[req.account_index] = m_wallet->balance_per_subaddress(req.account_index, req.strict);
-        unlocked_balance_per_subaddress_per_account[req.account_index] = m_wallet->unlocked_balance_per_subaddress(req.account_index, req.strict);
-      }
+      balance_per_subaddress_per_account[req.account_index] = m_wallet->balance_per_subaddress(req.account_index, req.strict);
+      unlocked_balance_per_subaddress_per_account[req.account_index] = m_wallet->unlocked_balance_per_subaddress(req.account_index, req.strict);
       std::vector<tools::wallet2::transfer_details> transfers;
       m_wallet->get_transfers(transfers);
       for (const auto& p : balance_per_subaddress_per_account)
@@ -695,7 +766,7 @@ namespace tools
         std::map<uint32_t, uint64_t> balance_per_subaddress = p.second;
         std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> unlocked_balance_per_subaddress = unlocked_balance_per_subaddress_per_account[account_index];
         std::set<uint32_t> address_indices;
-        if (!req.all_accounts && !req.address_indices.empty())
+        if (!req.address_indices.empty())
         {
           address_indices = req.address_indices;
         }
@@ -704,19 +775,31 @@ namespace tools
           for (const auto& i : balance_per_subaddress)
             address_indices.insert(i.first);
         }
+        std::map<uint32_t, uint64_t> unspent_counts;
+        if (address_indices.size() > 1)
+          for (const auto& td : transfers)
+            if (!td.m_spent && td.m_subaddr_index.major == account_index &&
+                address_indices.count(td.m_subaddr_index.minor) != 0)
+              ++unspent_counts[td.m_subaddr_index.minor];
         for (uint32_t i : address_indices)
         {
           wallet_rpc::COMMAND_RPC_GET_BALANCE::per_subaddress_info info;
           info.account_index = account_index;
           info.address_index = i;
           cryptonote::subaddress_index index = {info.account_index, info.address_index};
-          info.address = m_wallet->get_subaddress_as_str(index);
+          info.address = get_address_if_ready(index);
           info.balance = balance_per_subaddress[i];
           info.unlocked_balance = unlocked_balance_per_subaddress[i].first;
           info.blocks_to_unlock = unlocked_balance_per_subaddress[i].second.first;
           info.time_to_unlock = unlocked_balance_per_subaddress[i].second.second;
           info.label = m_wallet->get_subaddress_label(index);
-          info.num_unspent_outputs = std::count_if(transfers.begin(), transfers.end(), [&](const tools::wallet2::transfer_details& td) { return !td.m_spent && td.m_subaddr_index == index; });
+          if (address_indices.size() == 1)
+            info.num_unspent_outputs = std::count_if(transfers.begin(), transfers.end(), [&](const tools::wallet2::transfer_details& td) { return !td.m_spent && td.m_subaddr_index == index; });
+          else
+          {
+            const auto count = unspent_counts.find(i);
+            info.num_unspent_outputs = count == unspent_counts.end() ? 0 : count->second;
+          }
           res.per_subaddress.emplace_back(std::move(info));
         }
       }
@@ -732,6 +815,7 @@ namespace tools
   bool wallet_rpc_server::on_getaddress(const wallet_rpc::COMMAND_RPC_GET_ADDRESS::request& req, wallet_rpc::COMMAND_RPC_GET_ADDRESS::response& res, epee::json_rpc::error& er, const connection_context *ctx)
   {
     if (!m_wallet) return not_open(er);
+    CHECK_MULTISIG_READY();
     try
     {
       const size_t account_count = m_wallet->get_num_subaddress_accounts();
@@ -757,6 +841,23 @@ namespace tools
         else
           address_indices = req.address_index;
 
+        std::vector<bool> used_subaddresses;
+        if (!req.all_accounts && req.address_index.empty() && address_indices.size() > 1)
+        {
+          used_subaddresses.resize(address_indices.size());
+          size_t remaining = address_indices.size();
+          for (const auto& td : transfers)
+          {
+            const auto minor = td.m_subaddr_index.minor;
+            if (td.m_subaddr_index.major == account && minor < used_subaddresses.size() && !used_subaddresses[minor])
+            {
+              used_subaddresses[minor] = true;
+              if (--remaining == 0)
+                break;
+            }
+          }
+        }
+
         for (uint32_t i : address_indices)
         {
           THROW_WALLET_EXCEPTION_IF(i >= m_wallet->get_num_subaddresses(account), error::address_index_outofbound);
@@ -767,8 +868,12 @@ namespace tools
           info.label = m_wallet->get_subaddress_label(index);
           info.account_index = index.major;
           info.address_index = index.minor;
-          info.used = req.all_accounts ? used_addresses.count(index) != 0 :
-            std::find_if(transfers.begin(), transfers.end(), [&](const tools::wallet2::transfer_details& td) { return td.m_subaddr_index == index; }) != transfers.end();
+          if (req.all_accounts)
+            info.used = used_addresses.count(index) != 0;
+          else if (!used_subaddresses.empty())
+            info.used = used_subaddresses[i];
+          else
+            info.used = std::find_if(transfers.begin(), transfers.end(), [&](const tools::wallet2::transfer_details& td) { return td.m_subaddr_index == index; }) != transfers.end();
         }
       }
       res.address = m_wallet->get_subaddress_as_str({req.all_accounts ? 0 : req.account_index, 0});
@@ -829,6 +934,7 @@ namespace tools
   bool wallet_rpc_server::on_create_address(const wallet_rpc::COMMAND_RPC_CREATE_ADDRESS::request& req, wallet_rpc::COMMAND_RPC_CREATE_ADDRESS::response& res, epee::json_rpc::error& er, const connection_context *ctx)
   {
     CHECK_IF_RESTRICTED_BACKGROUND_SYNCING();
+    CHECK_MULTISIG_READY();
     try
     {
       if (req.count < 1 || req.count > 65536) {
@@ -881,6 +987,7 @@ namespace tools
   bool wallet_rpc_server::on_get_accounts(const wallet_rpc::COMMAND_RPC_GET_ACCOUNTS::request& req, wallet_rpc::COMMAND_RPC_GET_ACCOUNTS::response& res, epee::json_rpc::error& er, const connection_context *ctx)
   {
     if (!m_wallet) return not_open(er);
+    CHECK_MULTISIG_READY();
     try
     {
       res.total_balance = 0;
@@ -936,6 +1043,7 @@ namespace tools
   bool wallet_rpc_server::on_create_account(const wallet_rpc::COMMAND_RPC_CREATE_ACCOUNT::request& req, wallet_rpc::COMMAND_RPC_CREATE_ACCOUNT::response& res, epee::json_rpc::error& er, const connection_context *ctx)
   {
     CHECK_IF_RESTRICTED_BACKGROUND_SYNCING();
+    CHECK_MULTISIG_READY();
     try
     {
       m_wallet->add_subaddress_account(req.label);
@@ -2097,6 +2205,7 @@ namespace tools
 
       if (req.standard_address.empty())
       {
+        CHECK_MULTISIG_READY();
         res.integrated_address = m_wallet->get_integrated_address_as_str(payment_id);
       }
       else
@@ -2229,7 +2338,7 @@ namespace tools
       rpc_payment.unlock_time  = payment.m_unlock_time;
       rpc_payment.locked       = !m_wallet->is_transfer_unlocked(payment.m_unlock_time, payment.m_block_height);
       rpc_payment.subaddr_index = payment.m_subaddr_index;
-      rpc_payment.address      = m_wallet->get_subaddress_as_str(payment.m_subaddr_index);
+      rpc_payment.address      = get_address_if_ready(payment.m_subaddr_index);
       res.payments.push_back(rpc_payment);
     }
 
@@ -2256,7 +2365,7 @@ namespace tools
         rpc_payment.block_height = payment.second.m_block_height;
         rpc_payment.unlock_time  = payment.second.m_unlock_time;
         rpc_payment.subaddr_index = payment.second.m_subaddr_index;
-        rpc_payment.address      = m_wallet->get_subaddress_as_str(payment.second.m_subaddr_index);
+        rpc_payment.address      = get_address_if_ready(payment.second.m_subaddr_index);
         rpc_payment.locked       = !m_wallet->is_transfer_unlocked(payment.second.m_unlock_time, payment.second.m_block_height);
         res.payments.push_back(std::move(rpc_payment));
       }
@@ -2311,7 +2420,7 @@ namespace tools
         rpc_payment.block_height = payment.m_block_height;
         rpc_payment.unlock_time  = payment.m_unlock_time;
         rpc_payment.subaddr_index = payment.m_subaddr_index;
-        rpc_payment.address      = m_wallet->get_subaddress_as_str(payment.m_subaddr_index);
+        rpc_payment.address      = get_address_if_ready(payment.m_subaddr_index);
         rpc_payment.locked       = !m_wallet->is_transfer_unlocked(payment.m_unlock_time, payment.m_block_height);
         res.payments.push_back(std::move(rpc_payment));
       }
@@ -2639,7 +2748,15 @@ namespace tools
       er.message = "Invalid signature type requested";
       return false;
     }
-    res.signature = m_wallet->sign(req.data, signature_type, {req.account_index, req.address_index});
+    try
+    {
+      res.signature = m_wallet->sign(req.data, signature_type, {req.account_index, req.address_index});
+    }
+    catch (...)
+    {
+      handle_rpc_exception(std::current_exception(), er, WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR);
+      return false;
+    }
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -3680,6 +3797,7 @@ namespace tools
       return false;
     }
     if (!m_wallet) return not_open(er);
+    CHECK_MULTISIG_READY();
     if (!m_wallet->is_trusted_daemon())
     {
       er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
@@ -3757,19 +3875,8 @@ namespace tools
 
     namespace po = boost::program_options;
     po::variables_map vm2;
-    const char *ptr = strchr(req.filename.c_str(), '/');
-#ifdef _WIN32
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), '\\');
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), ':');
-#endif
-    if (ptr)
-    {
-      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
-      er.message = "Invalid filename";
+    if (!is_valid_wallet_filename(req.filename, er))
       return false;
-    }
     std::string wallet_file = req.filename.empty() ? "" : (m_wallet_dir + "/" + req.filename);
     {
       if (!crypto::ElectrumWords::is_valid_language(req.language, req.polyseed))
@@ -3867,19 +3974,8 @@ namespace tools
 
     namespace po = boost::program_options;
     po::variables_map vm2;
-    const char *ptr = strchr(req.filename.c_str(), '/');
-#ifdef _WIN32
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), '\\');
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), ':');
-#endif
-    if (ptr)
-    {
-      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
-      er.message = "Invalid filename";
+    if (!is_valid_wallet_filename(req.filename, er))
       return false;
-    }
     if (m_wallet && req.autosave_current)
     {
       try
@@ -3922,6 +4018,33 @@ namespace tools
     }
 
     set_wallet(wal.release());
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  bool wallet_rpc_server::on_wallet_exists(const wallet_rpc::COMMAND_RPC_WALLET_EXISTS::request& req, wallet_rpc::COMMAND_RPC_WALLET_EXISTS::response& res, epee::json_rpc::error& er, const connection_context *ctx)
+  {
+    if (m_restricted)
+    {
+      er.code = WALLET_RPC_ERROR_CODE_DENIED;
+      er.message = "Command unavailable in restricted mode.";
+      return false;
+    }
+    if (m_wallet_dir.empty())
+    {
+      er.code = WALLET_RPC_ERROR_CODE_NO_WALLET_DIR;
+      er.message = "No wallet dir configured.";
+      return false;
+    }
+    if (!tools::wallet2::wallet_valid_path_format(req.filename))
+    {
+      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
+      er.message = "Filename is required.";
+      return false;
+    }
+    if (!is_valid_wallet_filename(req.filename, er))
+      return false;
+    std::string wallet_file = m_wallet_dir + "/" + req.filename;
+    tools::wallet2::wallet_exists(wallet_file, res.keys_file_exists, res.wallet_file_exists);
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------------
@@ -4093,19 +4216,8 @@ namespace tools
 
     namespace po = boost::program_options;
     po::variables_map vm2;
-    const char *ptr = strchr(req.filename.c_str(), '/');
-  #ifdef _WIN32
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), '\\');
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), ':');
-  #endif
-    if (ptr)
-    {
-      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
-      er.message = "Invalid filename";
+    if (!is_valid_wallet_filename(req.filename, er))
       return false;
-    }
     std::string wallet_file = req.filename.empty() ? "" : (m_wallet_dir + "/" + req.filename);
     // check if wallet file already exists
     if (!wallet_file.empty())
@@ -4282,19 +4394,8 @@ namespace tools
 
     namespace po = boost::program_options;
     po::variables_map vm2;
-    const char *ptr = strchr(req.filename.c_str(), '/');
-  #ifdef _WIN32
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), '\\');
-    if (!ptr)
-      ptr = strchr(req.filename.c_str(), ':');
-  #endif
-    if (ptr)
-    {
-      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
-      er.message = "Invalid filename";
+    if (!is_valid_wallet_filename(req.filename, er))
       return false;
-    }
     std::string wallet_file = req.filename.empty() ? "" : (m_wallet_dir + "/" + req.filename);
     // check if wallet file already exists
     if (!wallet_file.empty())
@@ -4588,8 +4689,22 @@ namespace tools
 
     try
     {
-      res.multisig_info = m_wallet->make_multisig(req.password, req.multisig_info, req.threshold);
-      res.address = m_wallet->get_account().get_public_address_str(m_wallet->nettype());
+      if (req.nofn_fast_noninteractive_setup)
+      {
+        if (req.threshold != req.multisig_info.size())
+        {
+          er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
+          er.message = "N-of-N fast setup requires the threshold to equal the number of signers";
+          return false;
+        }
+        res.multisig_info = m_wallet->multisig_nofn_fast_noninteractive_setup(req.password, req.multisig_info);
+      }
+      else
+        res.multisig_info = m_wallet->make_multisig(req.password, req.multisig_info, req.threshold);
+      if (m_wallet->get_multisig_status().is_ready)
+      {
+        res.address = m_wallet->get_account().get_public_address_str(m_wallet->nettype());
+      }
     }
     catch (const std::exception &e)
     {
@@ -4945,6 +5060,8 @@ namespace tools
   bool wallet_rpc_server::on_validate_address(const wallet_rpc::COMMAND_RPC_VALIDATE_ADDRESS::request& req, wallet_rpc::COMMAND_RPC_VALIDATE_ADDRESS::response& res, epee::json_rpc::error& er, const connection_context *ctx)
   {
     cryptonote::address_parse_info info;
+    const bool allow_dns = m_wallet ? m_wallet->is_dns_enabled()
+      : wallet2::has_dns_option(*m_vm) && !wallet2::has_offline_option(*m_vm);
     static const struct { cryptonote::network_type type; const char *stype; } net_types[] = {
       { cryptonote::MAINNET, "mainnet" },
       { cryptonote::TESTNET, "testnet" },
@@ -4958,7 +5075,7 @@ namespace tools
       if (req.allow_openalias)
       {
         std::string address;
-        res.valid = get_account_address_from_str_or_url(info, net_type.type, req.address, !m_wallet || m_wallet->is_dns_enabled(),
+        res.valid = get_account_address_from_str_or_url(info, net_type.type, req.address, allow_dns,
           [&er, &address](const std::string &url, const std::vector<std::string> &addresses, bool dnssec_valid)->std::string {
             if (!dnssec_valid)
             {

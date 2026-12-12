@@ -64,8 +64,9 @@ namespace
   void verify_zmq_rpc_bind(const boost::program_options::variables_map& vm)
   {
     std::string bind_ip = command_line::get_arg(vm, daemon_args::arg_zmq_rpc_bind_ip);
+    // init_rpc binds an empty address to every interface.
     if (bind_ip.empty())
-      return;
+      bind_ip = "0.0.0.0";
 
     // ZMQ bind input already accepts bracketed IPv6 literals, but
     // boost::asio::ip::make_address does not.
@@ -81,7 +82,8 @@ namespace
     {
       throw std::runtime_error{
         std::string{"--"} + daemon_args::arg_zmq_rpc_bind_ip.name +
-        " permits inbound unencrypted external connections. Consider SSH tunnel or SSL proxy instead. Override with --" +
+        " permits inbound unencrypted external connections. Exposing ZMQ RPC to untrusted clients is unsafe, "
+        "even in restricted mode. Limit access to trusted clients, for example with an SSH tunnel. Override with --" +
         daemon_args::arg_confirm_zmq_rpc_external_bind.name
       };
     }

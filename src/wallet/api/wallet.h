@@ -117,6 +117,7 @@ public:
     void setRingDatabase(const std::string &path) override;
     bool connectToDaemon() override;
     ConnectionStatus connected() const override;
+    bool daemonNettype(NetworkType &nettype) const override;
     void setTrustedDaemon(bool arg) override;
     bool trustedDaemon() const override;
     bool setProxy(const std::string &address) override;
@@ -156,6 +157,7 @@ public:
     MultisigState multisig() const override;
     std::string getMultisigInfo() const override;
     std::string makeMultisig(const std::vector<std::string>& info, uint32_t threshold) override;
+    std::string makeMultisigNofNFastNoninteractive(const std::vector<std::string>& info) override;
     std::string exchangeMultisigKeys(const std::vector<std::string> &info, const bool force_update_use_with_caution = false) override;
     std::string getMultisigKeyExchangeBooster(const std::vector<std::string> &info, const uint32_t threshold, const uint32_t num_signers) override;
     bool exportMultisigImages(std::string& images) override;

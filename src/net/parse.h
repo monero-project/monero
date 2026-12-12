@@ -32,6 +32,7 @@
 #include <boost/utility/string_ref.hpp>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "common/expect.h"
 #include "net/fwd.h"
@@ -138,6 +139,9 @@ namespace net
     expect<epee::net_utils::ipv4_network_subnet>
         get_ipv4_subnet_address(boost::string_ref address, bool allow_implicit_32 = false);
 
+    expect<epee::net_utils::ipv6_network_subnet>
+        get_ipv6_subnet_address(boost::string_ref address, bool allow_implicit_128 = false);
+
     expect<boost::asio::ip::tcp::endpoint> get_tcp_endpoint(const boost::string_ref address);
 
     namespace socks
@@ -149,9 +153,11 @@ namespace net
             explicit endpoint(const boost::asio::ip::tcp::endpoint& address);
 
             //! \param uri with optional scheme, optional userinfo, and host+port.
-            static expect<endpoint> get(boost::string_ref uri);
+            //! \param resolve_host whether to resolve a proxy hostname with local DNS.
+            static expect<endpoint> get(boost::string_ref uri, bool resolve_host = false);
 
             boost::asio::ip::tcp::endpoint address;
+            std::vector<boost::asio::ip::tcp::endpoint> resolved_addresses;
             user_and_pass userinfo;
             version ver;
         };

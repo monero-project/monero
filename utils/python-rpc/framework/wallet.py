@@ -372,6 +372,17 @@ class Wallet(object):
         }
         return self.rpc.send_json_rpc_request(open_wallet)
 
+    def wallet_exists(self, filename):
+        wallet_exists = {
+            'method': 'wallet_exists',
+            'params' : {
+                'filename': filename,
+            },
+            'jsonrpc': '2.0',
+            'id': '0'
+        }
+        return self.rpc.send_json_rpc_request(wallet_exists)
+
     def close_wallet(self, autosave_current = True):
         close_wallet = {
             'method': 'close_wallet',
@@ -534,13 +545,14 @@ class Wallet(object):
         }
         return self.rpc.send_json_rpc_request(prepare_multisig)
 
-    def make_multisig(self, multisig_info, threshold, password = ''):
+    def make_multisig(self, multisig_info, threshold, password = '', nofn_fast_noninteractive_setup = False):
         make_multisig = {
             'method': 'make_multisig',
             'params' : {
                 'multisig_info': multisig_info,
                 'threshold': threshold,
                 'password': password,
+                'nofn_fast_noninteractive_setup': nofn_fast_noninteractive_setup,
             },
             'jsonrpc': '2.0', 
             'id': '0'

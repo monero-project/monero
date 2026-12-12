@@ -47,7 +47,7 @@
 // advance which version they will stop working with
 // Don't go over 32767 for any of these
 #define WALLET_RPC_VERSION_MAJOR 1
-#define WALLET_RPC_VERSION_MINOR 38
+#define WALLET_RPC_VERSION_MINOR 39
 #define MAKE_WALLET_RPC_VERSION(major,minor) (((major)<<16)|(minor))
 #define WALLET_RPC_VERSION MAKE_WALLET_RPC_VERSION(WALLET_RPC_VERSION_MAJOR, WALLET_RPC_VERSION_MINOR)
 namespace tools
@@ -2297,6 +2297,31 @@ namespace wallet_rpc
     typedef epee::misc_utils::struct_init<response_t> response;
   };
 
+  struct COMMAND_RPC_WALLET_EXISTS
+  {
+    struct request_t
+    {
+      std::string filename;
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE(filename)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<request_t> request;
+
+    struct response_t
+    {
+      bool keys_file_exists;
+      bool wallet_file_exists;
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE(keys_file_exists)
+        KV_SERIALIZE(wallet_file_exists)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<response_t> response;
+  };
+
   struct COMMAND_RPC_CLOSE_WALLET
   {
     struct request_t
@@ -2477,11 +2502,13 @@ namespace wallet_rpc
       std::vector<std::string> multisig_info;
       uint32_t threshold;
       std::string password;
+      bool nofn_fast_noninteractive_setup;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(multisig_info)
         KV_SERIALIZE(threshold)
         KV_SERIALIZE(password)
+        KV_SERIALIZE_OPT(nofn_fast_noninteractive_setup, false)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;

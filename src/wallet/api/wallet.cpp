@@ -47,7 +47,7 @@
 #include <sstream>
 #include <unordered_map>
 
-#ifdef WIN32
+#ifdef _WIN32
 #include <boost/locale.hpp>
 #endif
 
@@ -402,7 +402,7 @@ uint64_t Wallet::maximumAllowedAmount()
 }
 
 void Wallet::init(const char *argv0, const char *default_log_base_name, const std::string &log_path, bool console) {
-#ifdef WIN32
+#ifdef _WIN32
     // Activate UTF-8 support for Boost filesystem classes on Windows
     std::locale::global(boost::locale::generator().generate(""));
     boost::filesystem::path::imbue(std::locale());
@@ -517,6 +517,12 @@ bool WalletImpl::create(const std::string &path, const std::string &password, co
 bool WalletImpl::createWatchOnly(const std::string &path, const std::string &password, const std::string &language) const
 {
     clearStatus();
+    const auto ms_status = m_wallet->get_multisig_status();
+    if (ms_status.multisig_is_active && !ms_status.is_ready) {
+        setStatusError(tr("This multisig wallet is not yet finalized"));
+        return false;
+    }
+
     std::unique_ptr<tools::wallet2> view_wallet(new tools::wallet2(m_wallet->nettype()));
 
     // Store same refresh height as original wallet
@@ -985,11 +991,17 @@ bool WalletImpl::setDevicePassphrase(const std::string &passphrase)
 
 std::string WalletImpl::address(uint32_t accountIndex, uint32_t addressIndex) const
 {
+    const auto ms_status = m_wallet->get_multisig_status();
+    if (ms_status.multisig_is_active && !ms_status.is_ready)
+        return "";
     return m_wallet->get_subaddress_as_str({accountIndex, addressIndex});
 }
 
 std::string WalletImpl::integratedAddress(const std::string &payment_id) const
 {
+    const auto ms_status = m_wallet->get_multisig_status();
+    if (ms_status.multisig_is_active && !ms_status.is_ready)
+        return "";
     crypto::hash8 pid;
     if (!tools::wallet2::parse_short_payment_id(payment_id, pid)) {
         return "";
@@ -1599,6 +1611,25 @@ string WalletImpl::makeMultisig(const vector<string>& info, const uint32_t thres
         return m_wallet->make_multisig(epee::wipeable_string(m_password), info, threshold);
     } catch (const exception& e) {
         LOG_ERROR("Error on making multisig wallet: " << e.what());
+        setStatusError(string(tr("Failed to make multisig: ")) + e.what());
+    }
+
+    return string();
+}
+
+string WalletImpl::makeMultisigNofNFastNoninteractive(const vector<string>& info) {
+    if (checkBackgroundSync("cannot make multisig"))
+        return string();
+    try {
+        clearStatus();
+
+        if (m_wallet->get_multisig_status().multisig_is_active) {
+            throw runtime_error("Wallet is already multisig");
+        }
+
+        return m_wallet->multisig_nofn_fast_noninteractive_setup(epee::wipeable_string(m_password), info);
+    } catch (const exception& e) {
+        LOG_ERROR("Error on making N-of-N multisig wallet (fast setup): " << e.what());
         setStatusError(string(tr("Failed to make multisig: ")) + e.what());
     }
 
@@ -2340,22 +2371,37 @@ std::string WalletImpl::signMessage(const std::string &message, const std::strin
     if (checkBackgroundSync("cannot sign message"))
         return "";
 
-    if (address.empty()) {
-        return m_wallet->sign(message, tools::wallet2::sign_with_spend_key);
-    }
+    try
+    {
+        clearStatus();
+        if (address.empty()) {
+            return m_wallet->sign(message, tools::wallet2::sign_with_spend_key);
+        }
 
-    cryptonote::address_parse_info info;
-    if (!cryptonote::get_account_address_from_str(info, m_wallet->nettype(), address)) {
-        setStatusError(tr("Failed to parse address"));
+        cryptonote::address_parse_info info;
+        if (!cryptonote::get_account_address_from_str(info, m_wallet->nettype(), address)) {
+            setStatusError(tr("Failed to parse address"));
+            return "";
+        }
+        auto index = m_wallet->get_subaddress_index(info.address);
+        if (!index) {
+            setStatusError(tr("Address doesn't belong to the wallet"));
+            return "";
+        }
+        const cryptonote::account_public_address wallet_address = index->is_zero()
+            ? m_wallet->get_account().get_keys().m_account_address : m_wallet->get_subaddress(*index);
+        if (wallet_address != info.address) {
+            setStatusError(tr("Address doesn't belong to the wallet"));
+            return "";
+        }
+
+        return m_wallet->sign(message, tools::wallet2::sign_with_spend_key, *index);
+    }
+    catch (const std::exception &e)
+    {
+        setStatusError(e.what());
         return "";
     }
-    auto index = m_wallet->get_subaddress_index(info.address);
-    if (!index) {
-        setStatusError(tr("Address doesn't belong to the wallet"));
-        return "";
-    }
-
-    return m_wallet->sign(message, tools::wallet2::sign_with_spend_key, *index);
 }
 
 bool WalletImpl::verifySignedMessage(const std::string &message, const std::string &address, const std::string &signature) const
@@ -2452,6 +2498,21 @@ Wallet::ConnectionStatus WalletImpl::connected() const
     if ((version >> 16) != CORE_RPC_VERSION_MAJOR)
         return Wallet::ConnectionStatus_WrongVersion;
     return Wallet::ConnectionStatus_Connected;
+}
+
+bool WalletImpl::daemonNettype(NetworkType &nettype) const
+{
+    const cryptonote::network_type daemon_nettype = m_wallet->get_daemon_nettype();
+    switch (daemon_nettype)
+    {
+    case cryptonote::MAINNET:
+    case cryptonote::TESTNET:
+    case cryptonote::STAGENET:
+        nettype = static_cast<NetworkType>(daemon_nettype);
+        return true;
+    default:
+        return false;
+    }
 }
 
 void WalletImpl::setTrustedDaemon(bool arg)

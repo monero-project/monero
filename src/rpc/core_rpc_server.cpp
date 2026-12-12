@@ -72,6 +72,7 @@ using namespace epee;
 #define RESTRICTED_TRANSACTIONS_COUNT 100
 #define RESTRICTED_SPENT_KEY_IMAGES_COUNT 5000
 #define RESTRICTED_BLOCK_COUNT 1000
+#define RESTRICTED_OUTPUT_HISTOGRAM_AMOUNTS_COUNT 100
 
 static constexpr size_t GET_BLOCKS_BIN_MAX_ADDED_POOL_TX_BODIES = 20000;
 
@@ -1107,8 +1108,17 @@ namespace cryptonote
     }
     res.sanity_check_failed = false;
 
+    transaction tx{};
+    crypto::hash txid{};
+    if (!parse_and_validate_tx_from_blob(tx_blob, tx, txid, true))
+    {
+      res.status = "Failed";
+      res.reason = "Failed to parse tx";
+      return true;
+    }
+
     tx_verification_context tvc{};
-    if(!m_core.handle_incoming_tx(tx_blob, tvc, (req.do_not_relay ? relay_method::none : relay_method::local), false) || tvc.m_verifivation_failed)
+    if(!m_core.handle_incoming_tx(tx_blob, tx, txid, tvc, (req.do_not_relay ? relay_method::none : relay_method::local), false) || tvc.m_verifivation_failed)
     {
       res.status = "Failed";
       std::string reason = "";
@@ -1152,10 +1162,9 @@ namespace cryptonote
       res.status = CORE_RPC_STATUS_OK;
       return true;
     }
-
     NOTIFY_NEW_TRANSACTIONS::request r;
     r.txs.push_back(std::move(tx_blob));
-    m_core.get_protocol()->relay_transactions(r, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, relay_method::local);
+    m_core.get_protocol()->relay_transactions(r, {txid}, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, relay_method::local);
     //TODO: make sure that tx has reached other nodes here, probably wait to receive reflections from other nodes
     res.status = CORE_RPC_STATUS_OK;
     return true;
@@ -2407,6 +2416,17 @@ namespace cryptonote
         res.bans.push_back(b);
       }
     }
+    std::map<epee::net_utils::ipv6_network_subnet, time_t> blocked_ipv6_subnets = m_p2p.get_blocked_ipv6_subnets();
+    for (std::map<epee::net_utils::ipv6_network_subnet, time_t>::const_iterator i = blocked_ipv6_subnets.begin(); i != blocked_ipv6_subnets.end(); ++i)
+    {
+      if (i->second > now) {
+        COMMAND_RPC_GETBANS::ban b;
+        b.host = i->first.host_str();
+        b.ip = 0;
+        b.seconds = i->second - now;
+        res.bans.push_back(b);
+      }
+    }
 
     res.status = CORE_RPC_STATUS_OK;
     return true;
@@ -2449,6 +2469,12 @@ namespace cryptonote
     {
       epee::net_utils::network_address na;
 
+      if (!i->ban && i->host == "all")
+      {
+        m_p2p.clear_bans();
+        continue;
+      }
+
       // try subnet first
       if (!i->host.empty())
       {
@@ -2459,6 +2485,15 @@ namespace cryptonote
             m_p2p.block_subnet(*ns_parsed, i->seconds);
           else
             m_p2p.unblock_subnet(*ns_parsed);
+          continue;
+        }
+        auto ipv6_ns_parsed = net::get_ipv6_subnet_address(i->host);
+        if (ipv6_ns_parsed)
+        {
+          if (i->ban)
+            m_p2p.block_subnet(*ipv6_ns_parsed, i->seconds);
+          else
+            m_p2p.unblock_subnet(*ipv6_ns_parsed);
           continue;
         }
       }
@@ -2558,6 +2593,11 @@ namespace cryptonote
     if (restricted && amounts == 0)
     {
       res.status = "Restricted RPC will not serve histograms on the whole blockchain. Use your own node.";
+      return true;
+    }
+    if (restricted && amounts > RESTRICTED_OUTPUT_HISTOGRAM_AMOUNTS_COUNT)
+    {
+      res.status = "Too many amounts requested in restricted mode";
       return true;
     }
 
@@ -2811,20 +2851,30 @@ namespace cryptonote
     crypto::hash file_hash;
     if (!tools::sha256sum(path.string(), file_hash) || (hash != epee::string_tools::pod_to_hex(file_hash)))
     {
+      if (boost::filesystem::exists(boost::filesystem::symlink_status(path)))
+      {
+        MERROR("Refusing to overwrite existing update destination " << path);
+        res.status = "Update destination already exists and is not the expected update";
+        return true;
+      }
+
       MDEBUG("We don't have that file already, downloading");
       if (!tools::download(path.string(), res.auto_uri))
       {
         MERROR("Failed to download " << res.auto_uri);
+        res.status = "Failed to download the update";
         return true;
       }
       if (!tools::sha256sum(path.string(), file_hash))
       {
         MERROR("Failed to hash " << path);
+        res.status = "Failed to hash the downloaded update";
         return true;
       }
       if (hash != epee::string_tools::pod_to_hex(file_hash))
       {
         MERROR("Download from " << res.auto_uri << " does not match the expected hash");
+        res.status = "Downloaded update does not match the expected hash";
         return true;
       }
       MINFO("New version downloaded to " << path);
@@ -2863,6 +2913,8 @@ namespace cryptonote
 
     const bool restricted = m_restricted && ctx;
 
+    const uint8_t curr_hf_version = m_core.get_blockchain_storage().get_current_hard_fork_version();
+
     bool failed = false;
     res.status = "";
     for (const auto &str: req.txids)
@@ -2879,22 +2931,39 @@ namespace cryptonote
       //TODO: The get_pool_transaction could have an optional meta parameter
       bool broadcasted = false;
       cryptonote::blobdata txblob;
-      if ((broadcasted = m_core.get_pool_transaction(txid, txblob, relay_category::broadcasted)) || (!restricted && m_core.get_pool_transaction(txid, txblob, relay_category::all)))
-      {
-        // The settings below always choose i2p/tor if enabled. Otherwise, do fluff iff previously relayed else dandelion++ stem.
-        NOTIFY_NEW_TRANSACTIONS::request r;
-        r.txs.push_back(std::move(txblob));
-        const auto tx_relay = broadcasted ? relay_method::fluff : relay_method::local;
-        m_core.get_protocol()->relay_transactions(r, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, tx_relay);
-        //TODO: make sure that tx has reached other nodes here, probably wait to receive reflections from other nodes
-      }
-      else
+      const bool has_tx = (broadcasted = m_core.get_pool_transaction(txid, txblob, relay_category::broadcasted))
+        || (!restricted && m_core.get_pool_transaction(txid, txblob, relay_category::all));
+      if (!has_tx)
       {
         if (!res.status.empty()) res.status += ", ";
         res.status += std::string("transaction not found in pool: ") + str;
         failed = true;
         continue;
       }
+
+      txpool_tx_meta_t meta{};
+      if (!m_core.get_blockchain_storage().get_txpool_tx_meta(txid, meta))
+      {
+        if (!res.status.empty()) res.status += ", ";
+        res.status += std::string("couldn't get metadata for transaction in pool: ") + str;
+        failed = true;
+        continue;
+      }
+
+      if (meta.nic_verified_hf_version != curr_hf_version)
+      {
+        if (!res.status.empty()) res.status += ", ";
+        res.status += std::string("transaction isn't verified for the current HF version: ") + str;
+        failed = true;
+        continue;
+      }
+
+      // The settings below always choose i2p/tor if enabled. Otherwise, do fluff iff previously relayed else dandelion++ stem.
+      NOTIFY_NEW_TRANSACTIONS::request r;
+      r.txs.push_back(std::move(txblob));
+      const auto tx_relay = broadcasted ? relay_method::fluff : relay_method::local;
+      m_core.get_protocol()->relay_transactions(r, {txid}, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, tx_relay);
+      //TODO: make sure that tx has reached other nodes here, probably wait to receive reflections from other nodes
     }
 
     if (failed)

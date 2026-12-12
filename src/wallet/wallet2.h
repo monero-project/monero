@@ -220,6 +220,8 @@ private:
     static bool has_testnet_option(const boost::program_options::variables_map& vm);
     static bool has_stagenet_option(const boost::program_options::variables_map& vm);
     static bool has_password_option(const boost::program_options::variables_map& vm);
+    static bool has_offline_option(const boost::program_options::variables_map& vm);
+    static bool has_dns_option(const boost::program_options::variables_map& vm);
     static std::string device_name_option(const boost::program_options::variables_map& vm);
     static std::string device_derivation_path_option(const boost::program_options::variables_map &vm);
     static void init_options(boost::program_options::options_description& desc_params);
@@ -264,7 +266,7 @@ private:
 
     struct tx_scan_info_t
     {
-      cryptonote::keypair in_ephemeral;
+      crypto::public_key output_public_key;
       crypto::key_image ki;
       rct::key mask;
       uint64_t amount;
@@ -637,7 +639,7 @@ private:
      * \param  wallet_              Name of wallet file
      * \param  password             Password of wallet file
      * \param  multisig_data        The multisig restore info and keys
-     * \param  create_address_file  Whether to create an address file
+     * \param  create_address_file  Whether to create an address file (ignored for multisig wallets)
      */
     void generate(const std::string& wallet_, const epee::wipeable_string& password,
       const epee::wipeable_string& multisig_data, bool create_address_file = false);
@@ -731,6 +733,19 @@ private:
     std::string exchange_multisig_keys(const epee::wipeable_string &password,
       const std::vector<std::string> &kex_messages,
       const bool force_update_use_with_caution = false);
+    /*!
+     * \brief Creates and finalizes an N-of-N multisig wallet in one step, without waiting for the post-KEX verification round
+     *        - Calls make_multisig() with threshold = number of signers, then force-updates the post-KEX verification
+     *          round using only the local signer's post-KEX message.
+     *        - WARNING: This skips the interactive post-KEX round, which acts as a liveness check on other signers. A
+     *          completed wallet does NOT prove that other signers are alive or have completed their accounts. If any other
+     *          signer can't complete their account, then funds sent to the multisig address will be inaccessible.
+     * \param password - wallet password
+     * \param initial_kex_msgs - first round KEX msgs from all signers (including the local signer)
+     * \return post-KEX verification message (other signers that do the normal setup can use it to finalize their accounts)
+     */
+    std::string multisig_nofn_fast_noninteractive_setup(const epee::wipeable_string &password,
+      const std::vector<std::string> &initial_kex_msgs);
     /*!
      * \brief Get initial message to start multisig key exchange (before 'make_multisig()' is called)
      * \return string to send to other participants
@@ -901,6 +916,9 @@ private:
     RefreshType get_refresh_type() const { return m_refresh_type; }
 
     cryptonote::network_type nettype() const { return m_nettype; }
+    // Network type reported by the daemon's get_version. Populated by check_connection();
+    // UNDEFINED until then, after a daemon change or reconnect, or when offline.
+    cryptonote::network_type get_daemon_nettype() const { return m_node_rpc_proxy.get_daemon_nettype(); }
     bool watch_only() const { return m_watch_only; }
     bool is_background_wallet() const { return m_is_background_wallet; }
     multisig::multisig_account_status get_multisig_status() const;
@@ -920,6 +938,15 @@ private:
       uint64_t unlocked_balance = 0;
     };
     std::vector<account_balance> balances_per_account(const std::vector<uint32_t>& account_indices, bool strict);
+    struct subaddress_balance
+    {
+      uint64_t balance = 0;
+      uint64_t unlocked_balance = 0;
+      uint64_t blocks_to_unlock = 0;
+      uint64_t time_to_unlock = 0;
+      uint64_t num_unspent_outputs = 0;
+    };
+    std::vector<std::map<uint32_t, subaddress_balance>> balances_per_subaddress_all(bool strict);
     // locked & unlocked balance per subaddress of given or current subaddress account
     std::map<uint32_t, uint64_t> balance_per_subaddress(uint32_t subaddr_index_major, bool strict) const;
     std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> unlocked_balance_per_subaddress(uint32_t subaddr_index_major, bool strict);
@@ -1258,6 +1285,7 @@ private:
     void check_tx_key(const crypto::hash &txid, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
     void check_tx_key_helper(const crypto::hash &txid, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received, bool &in_pool, uint64_t &confirmations);
     void check_tx_key_helper(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, uint64_t &received) const;
+    uint64_t check_tx_key_helper_at(const cryptonote::transaction &tx, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const cryptonote::account_public_address &address, size_t n) const;
     bool is_out_to_acc(const cryptonote::account_public_address &address, const crypto::public_key& out_key, const crypto::key_derivation &derivation, const std::vector<crypto::key_derivation> &additional_derivations, const size_t output_index, const boost::optional<crypto::view_tag> &view_tag_opt, crypto::key_derivation &found_derivation) const;
     std::string get_tx_proof(const crypto::hash &txid, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message);
     std::string get_tx_proof(const cryptonote::transaction &tx, const crypto::secret_key &tx_key, const std::vector<crypto::secret_key> &additional_tx_keys, const cryptonote::account_public_address &address, bool is_subaddress, const std::string &message) const;
@@ -1411,7 +1439,8 @@ private:
     bool parse_uri(const std::string &uri, std::string &address, std::string &payment_id, uint64_t &amount, std::string &tx_description, std::string &recipient_name, std::vector<std::string> &unknown_parameters, std::string &error);
     static bool parse_uri_impl(const std::string &uri, const cryptonote::network_type, std::string &address, std::string &payment_id, uint64_t &amount, std::string &tx_description, std::string &recipient_name, std::vector<std::string> &unknown_parameters, std::string &error);
 
-    uint64_t get_blockchain_height_by_date(uint16_t year, uint8_t month, uint8_t day);    // 1<=month<=12, 1<=day<=31
+    static bool is_valid_restore_date(uint16_t year, uint8_t month, uint8_t day);
+    uint64_t get_blockchain_height_by_date(uint16_t year, uint8_t month, uint8_t day);
     uint64_t get_blockchain_height_by_timestamp(uint64_t timestamp);
 
     bool is_synced();
@@ -1575,7 +1604,8 @@ private:
     void handle_reorg(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL);
     void get_short_chain_history(std::list<crypto::hash>& ids, uint64_t granularity = 1) const;
     bool clear();
-    cryptonote::COMMAND_RPC_GET_TRANSACTIONS::entry get_tx_for_proof(const crypto::hash &txid, cryptonote::transaction &tx);
+    cryptonote::COMMAND_RPC_GET_TRANSACTIONS::entry get_tx_for_proof(const crypto::hash &txid, cryptonote::transaction &tx,
+      std::chrono::milliseconds timeout = std::chrono::seconds(15));
     void clear_soft(bool keep_key_images=false);
     /*
      * clear_user_data clears data created by the user, which is mostly data
@@ -1672,6 +1702,7 @@ private:
 
     void init_type(hw::device::device_type device_type);
     void setup_new_blockchain();
+    void remove_address_files(const std::string &wallet_file) const;
     void create_keys_file(const std::string &wallet_, bool watch_only, const epee::wipeable_string &password, bool create_address_file);
 
     wallet_device_callback * get_device_callback();

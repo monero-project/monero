@@ -34,13 +34,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/thread.hpp>
-#include <boost/optional/optional_fwd.hpp>
+#include <boost/optional/optional.hpp>
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/variables_map.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <chrono>
 #include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cryptonote_config.h"
@@ -109,6 +114,8 @@ namespace nodetool
   template<class base_type>
   struct p2p_connection_context_t: base_type //t_payload_net_handler::connection_context //public net_utils::connection_context_base
   {
+    static constexpr bool is_ping_command(int command) noexcept { return command == COMMAND_PING::ID; }
+
     explicit p2p_connection_context_t(bool is_ping = false)
       : peer_id(0),
         support_flags(0),
@@ -121,6 +128,36 @@ namespace nodetool
     bool m_in_timedsync;
     bool is_ping;
     std::set<epee::net_utils::network_address> sent_addresses;
+  };
+
+  // IPv4 /24 or native IPv6 /32 used for peer diversity.
+  using peer_group = std::variant<uint32_t, std::array<unsigned char, 4>>;
+
+  class pending_pingbacks
+  {
+  public:
+    class slot
+    {
+      friend class pending_pingbacks;
+      const epee::net_utils::network_address m_host;
+      const boost::optional<peer_group> m_group;
+      std::atomic<bool> m_active{true};
+
+    public:
+      slot(const epee::net_utils::network_address& host, const boost::optional<peer_group>& group)
+        : m_host(host), m_group(group) {}
+      void release() noexcept { m_active = false; }
+    };
+
+    std::shared_ptr<slot> reserve(const epee::net_utils::network_address& host);
+    void stop();
+
+  private:
+    static constexpr std::size_t max_per_group = 4;
+    epee::critical_section m_lock;
+    // Callbacks own the slots and can outlive the node during shutdown.
+    std::array<std::weak_ptr<slot>, 64> m_slots;
+    bool m_stopped = false;
   };
 
   template<class t_payload_net_handler>
@@ -171,13 +208,12 @@ namespace nodetool
           m_notifier(),
           m_our_address(),
           m_peerlist(),
+          m_saved_anchors(),
           m_config{},
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -193,13 +229,12 @@ namespace nodetool
           m_notifier(),
           m_our_address(),
           m_peerlist(),
+          m_saved_anchors(),
           m_config{},
           m_proxy_address(),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
-          m_seed_nodes_lock(),
-          m_can_pingback(false),
-          m_seed_nodes_initialized(false)
+          m_can_pingback(false)
       {
         set_config_defaults();
       }
@@ -214,13 +249,12 @@ namespace nodetool
       cryptonote::levin::notify m_notifier;
       epee::net_utils::network_address m_our_address; // in anonymity networks
       peerlist_manager m_peerlist;
+      std::vector<anchor_peerlist_entry> m_saved_anchors;
       config m_config;
       net::socks::endpoint m_proxy_address;
       std::atomic<unsigned int> m_current_number_of_out_peers;
       std::atomic<unsigned int> m_current_number_of_in_peers;
-      boost::shared_mutex m_seed_nodes_lock;
       bool m_can_pingback;
-      bool m_seed_nodes_initialized;
 
     private:
       void set_config_defaults() noexcept
@@ -249,7 +283,6 @@ namespace nodetool
         m_offline(false),
         is_closing(false),
         m_network_id(),
-        m_enable_dns_seed_nodes(true),
         max_connections(1)
     {}
     virtual ~node_server();
@@ -282,23 +315,25 @@ namespace nodetool
     uint32_t get_max_in_public_peers() const;
     virtual bool block_host(epee::net_utils::network_address address, time_t seconds = P2P_IP_BLOCKTIME, bool add_only = false);
     virtual bool unblock_host(const epee::net_utils::network_address &address);
-    virtual bool block_subnet(const epee::net_utils::ipv4_network_subnet &subnet, time_t seconds = P2P_IP_BLOCKTIME);
+    virtual bool block_subnet(const epee::net_utils::ipv4_network_subnet &subnet, time_t seconds = P2P_IP_BLOCKTIME, bool add_only = false);
     virtual bool unblock_subnet(const epee::net_utils::ipv4_network_subnet &subnet);
+    virtual bool block_subnet(const epee::net_utils::ipv6_network_subnet &subnet, time_t seconds = P2P_IP_BLOCKTIME, bool add_only = false);
+    virtual bool unblock_subnet(const epee::net_utils::ipv6_network_subnet &subnet);
+    virtual bool clear_bans();
     virtual bool is_host_blocked(const epee::net_utils::network_address &address, time_t *seconds) { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return !is_remote_host_allowed(address, seconds); }
     virtual std::map<std::string, time_t> get_blocked_hosts() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_hosts; }
     virtual std::map<epee::net_utils::ipv4_network_subnet, time_t> get_blocked_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_subnets; }
+    virtual std::map<epee::net_utils::ipv6_network_subnet, time_t> get_blocked_ipv6_subnets() { CRITICAL_REGION_LOCAL(m_blocked_hosts_lock); return m_blocked_ipv6_subnets; }
 
     virtual void add_used_stripe_peer(const typename t_payload_net_handler::connection_context &context);
     virtual void remove_used_stripe_peer(const typename t_payload_net_handler::connection_context &context);
     virtual void clear_used_stripe_peers();
 
   private:
-    const std::vector<std::string> m_seed_nodes_list =
-    { "seeds.moneroseeds.se"
-    , "seeds.moneroseeds.ae.org"
-    , "seeds.moneroseeds.ch"
-    , "seeds.moneroseeds.li"
-    };
+    template<typename Subnet>
+    bool block_subnet_impl(std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet, time_t seconds, bool add_only);
+    template<typename Subnet>
+    bool unblock_subnet_impl(std::map<Subnet, time_t> &blocked_subnets, const Subnet &subnet);
 
     bool islimitup=false;
     bool islimitdown=false;
@@ -336,7 +371,7 @@ namespace nodetool
     virtual void callback(p2p_connection_context& context);
     //----------------- i_p2p_endpoint -------------------------------------------------------------
     virtual bool relay_notify_to_list(int command, epee::levin::message_writer message, std::vector<std::pair<epee::net_utils::zone, boost::uuids::uuid>> connections) final;
-    virtual epee::net_utils::zone send_txs(std::vector<cryptonote::blobdata> txs, const epee::net_utils::zone origin, const boost::uuids::uuid& source, cryptonote::relay_method tx_relay);
+    virtual epee::net_utils::zone send_txs(std::vector<cryptonote::blobdata> txs, std::vector<crypto::hash> &&tx_hashes, const epee::net_utils::zone origin, const boost::uuids::uuid& source, cryptonote::relay_method tx_relay);
     virtual bool invoke_notify_to_peer(int command, epee::levin::message_writer message, const epee::net_utils::connection_context_base& context) final;
     virtual bool drop_connection(const epee::net_utils::connection_context_base& context);
     virtual void request_callback(const epee::net_utils::connection_context_base& context);
@@ -361,12 +396,13 @@ namespace nodetool
     bool sanitize_peerlist(std::vector<peerlist_entry>& local_peerlist);
 
     bool connections_maker();
-    bool peer_sync_idle_maker();
+    bool peer_sync_idle_maker(network_zone& zone);
+    void schedule_anonymous_peer_sync(network_zone& zone);
     bool do_handshake_with_peer(peerid_type& pi, p2p_connection_context& context, bool just_take_peerlist = false);
     bool do_peer_timed_sync(const epee::net_utils::connection_context_base& context, peerid_type peer_id);
     bool update_dns_blocklist();
 
-    bool make_new_connection_from_anchor_peerlist(const std::vector<anchor_peerlist_entry>& anchor_peerlist);
+    bool make_new_connection_from_anchor_peerlist(network_zone& zone);
     bool make_new_connection_from_peerlist(network_zone& zone, bool use_white_list);
     bool try_to_connect_and_handshake_with_new_peer(const epee::net_utils::network_address& na, bool just_take_peerlist = false, uint64_t last_seen_stamp = 0, PeerType peer_type = white, uint64_t first_seen_stamp = 0);
     size_t get_random_index_with_fixed_probability(size_t max_index);
@@ -374,16 +410,15 @@ namespace nodetool
     bool is_peer_used(const anchor_peerlist_entry& peer);
     bool is_addr_connected(const epee::net_utils::network_address& peer);
     template<class t_callback>
-    bool try_ping(basic_node_data& node_data, p2p_connection_context& context, const t_callback &cb);
+    bool try_ping(basic_node_data& node_data, p2p_connection_context& context, t_callback &&cb);
     bool try_get_support_flags(const p2p_connection_context& context, std::function<void(p2p_connection_context&, const uint32_t&)> f);
     bool make_expected_connections_count(network_zone& zone, PeerType peer_type, size_t expected_connections);
     void record_addr_failed(const epee::net_utils::network_address& addr);
-    bool is_addr_recently_failed(const epee::net_utils::network_address& addr);
+    bool is_addr_recently_failed(const epee::net_utils::network_address& addr, time_t forget_seconds = P2P_FAILED_ADDR_FORGET_SECONDS);
     bool is_priority_node(const epee::net_utils::network_address& na);
     std::set<std::string> get_ip_seed_nodes() const;
-    std::set<std::string> get_dns_seed_nodes();
-    std::set<std::string> get_seed_nodes(epee::net_utils::zone);
-    bool connect_to_seed(epee::net_utils::zone);
+    std::set<std::string> get_seed_nodes(epee::net_utils::zone) const;
+    bool connect_to_seed(const network_zone& zone);
 
     template <class Container>
     bool connect_to_peerlist(const Container& peers);
@@ -466,7 +501,6 @@ namespace nodetool
 
     std::list<epee::net_utils::network_address>   m_priority_peers;
     std::vector<epee::net_utils::network_address> m_exclusive_peers;
-    std::atomic_flag m_fallback_seed_nodes_added = ATOMIC_FLAG_INIT;
     std::vector<nodetool::peerlist_entry> m_command_line_peers;
     uint64_t m_peer_livetime;
     //keep connections to initiate some interactions
@@ -483,6 +517,7 @@ namespace nodetool
     added. `std::map::operator[]` WILL insert! */
     std::map<epee::net_utils::zone, network_zone> m_network_zones;
 
+    pending_pingbacks m_pending_pingbacks;
 
     std::map<std::string, time_t> m_conn_fails_cache;
     epee::critical_section m_conn_fails_cache_lock;
@@ -490,6 +525,7 @@ namespace nodetool
     epee::critical_section m_blocked_hosts_lock; // for both hosts and subnets
     std::map<std::string, time_t> m_blocked_hosts;
     std::map<epee::net_utils::ipv4_network_subnet, time_t> m_blocked_subnets;
+    std::map<epee::net_utils::ipv6_network_subnet, time_t> m_blocked_ipv6_subnets;
 
     epee::critical_section m_host_fails_score_lock;
     std::map<std::string, uint64_t> m_host_fails_score;
@@ -502,7 +538,6 @@ namespace nodetool
 
     epee::net_utils::ssl_support_t m_ssl_support;
 
-    bool m_enable_dns_seed_nodes;
     bool m_enable_dns_blocklist;
 
     uint32_t max_connections;

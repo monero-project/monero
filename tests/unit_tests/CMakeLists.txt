@@ -77,6 +77,7 @@ set(unit_tests_sources
   parse_amount.cpp
   pruning.cpp
   random.cpp
+  request_manager.cpp
   rolling_median.cpp
   scaling_2021.cpp
   serialization.cpp
@@ -135,6 +136,9 @@ target_link_libraries(unit_tests
     ${CMAKE_THREAD_LIBS_INIT}
     ${EXTRA_LIBRARIES}
     PkgConfig::libzmq)
+if (EPEE_READLINE)
+  target_link_libraries(unit_tests PRIVATE epee_readline)
+endif()
 set_property(TARGET unit_tests
   PROPERTY
     FOLDER "tests")

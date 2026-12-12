@@ -1733,6 +1733,43 @@ TEST(get_network_address, ipv4subnet)
     EXPECT_FALSE(address->matches(epee::net_utils::ipv4_network_address{MAKE_IP(172,32,0,0), 0}));
 }
 
+TEST(get_network_address, ipv6subnet)
+{
+    expect<epee::net_utils::ipv6_network_subnet> address = net::get_ipv6_subnet_address("::1", true);
+    ASSERT_TRUE(bool(address));
+    EXPECT_STREQ("::1/128", address->str().c_str());
+
+    address = net::get_ipv6_subnet_address("::1");
+    EXPECT_TRUE(!address);
+
+    address = net::get_ipv6_subnet_address("::/0");
+    ASSERT_TRUE(bool(address));
+    EXPECT_STREQ("::/0", address->str().c_str());
+
+    address = net::get_ipv6_subnet_address("2001:db8:abcd:1234::1/32");
+    ASSERT_TRUE(bool(address));
+    EXPECT_STREQ("2001:db8::/32", address->str().c_str());
+    EXPECT_TRUE(address->matches(epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("2001:db8::1"), 0}));
+    EXPECT_TRUE(address->matches(epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("2001:db8:ffff:ffff::1"), 0}));
+    EXPECT_FALSE(address->matches(epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("2001:db9::1"), 0}));
+
+    address = net::get_ipv6_subnet_address("[2001:db8:abcd:1234::1]/64");
+    ASSERT_TRUE(bool(address));
+    EXPECT_STREQ("2001:db8:abcd:1234::/64", address->str().c_str());
+
+    address = net::get_ipv6_subnet_address("2001:db8::/129");
+    EXPECT_EQ(net::error::invalid_mask, address);
+
+    address = net::get_ipv6_subnet_address("[2001:db8::1/64");
+    EXPECT_EQ(net::error::invalid_host, address);
+
+    address = net::get_ipv6_subnet_address("::ffff:192.0.2.0/120");
+    EXPECT_EQ(net::error::unsupported_address, address);
+
+    address = net::get_ipv6_subnet_address("::192.0.2.0/120");
+    EXPECT_EQ(net::error::unsupported_address, address);
+}
+
 namespace
 {
     void na_host_and_port_test(std::string addr, std::string exp_host, std::string exp_port)
@@ -1939,6 +1976,7 @@ TEST(socks_endpoint, get)
         {
             EXPECT_EQ(actual->address.address(), address);
             EXPECT_EQ(actual->address.port(), port);
+            EXPECT_TRUE(actual->resolved_addresses.empty());
             EXPECT_EQ(actual->userinfo.user, user);
             EXPECT_EQ(actual->userinfo.pass, pass);
             EXPECT_EQ(actual->ver, ver);
@@ -1962,7 +2000,7 @@ TEST(socks_endpoint, get)
     check(net::socks::endpoint::get("192.168.0.1/path"));
     check(net::socks::endpoint::get("::ffff"));
 
-    // invalid for socks - hostnames not allowed
+    // hostnames are rejected unless explicitly requested
     check(net::socks::endpoint::get("socks://host:/path"));
     check(net::socks::endpoint::get("socks://host:1"));
     check(net::socks::endpoint::get("socks://@host:1"));
@@ -1990,6 +2028,49 @@ TEST(socks_endpoint, get)
 
     // user+pass requires socks5
     check(net::socks::endpoint::get("socks://user:pass@[::ffff]:8080"));
+}
+
+TEST(socks_endpoint, resolve_proxy_hostname)
+{
+    const auto proxy = net::socks::endpoint::get("socks5://user:pass@localhost:9050", true);
+    ASSERT_TRUE(proxy) << proxy.error().message();
+    ASSERT_FALSE(proxy->resolved_addresses.empty());
+    EXPECT_EQ(proxy->address, proxy->resolved_addresses.front());
+    EXPECT_EQ(proxy->userinfo.user, "user");
+    EXPECT_EQ(proxy->userinfo.pass, "pass");
+    EXPECT_EQ(proxy->ver, net::socks::version::v5);
+    for (const auto& address : proxy->resolved_addresses)
+    {
+        EXPECT_TRUE(address.address().is_loopback());
+        EXPECT_EQ(address.port(), 9050);
+    }
+
+    EXPECT_FALSE(net::socks::endpoint::get("localhost:9050"));
+    EXPECT_FALSE(net::socks::endpoint::get("localhost:0", true));
+    EXPECT_FALSE(net::socks::endpoint::get("localhost:bad", true));
+    const auto check_hidden_service = [](const std::string& host)
+    {
+        const auto endpoint = net::socks::endpoint::get(host + ":9050", true);
+        ASSERT_FALSE(endpoint);
+        EXPECT_EQ(endpoint.error(), make_error_code(net::error::invalid_host));
+    };
+    check_hidden_service(v3_onion);
+    check_hidden_service(v3_onion_upper);
+    check_hidden_service(std::string{v3_onion} + ".");
+    check_hidden_service(b32_i2p);
+    check_hidden_service(b32_i2p_upper);
+    check_hidden_service(std::string{b32_i2p} + ".");
+
+    const auto check_repeated_dot = [](const boost::string_ref host)
+    {
+        const auto endpoint = net::socks::endpoint::get(host, true);
+        ASSERT_FALSE(endpoint);
+        EXPECT_EQ(endpoint.error(), make_error_code(net::error::invalid_host));
+    };
+    check_repeated_dot("localhost..:9050");
+    check_repeated_dot("example.onion..:9050");
+    check_repeated_dot("example.i2p..:9050");
+    check_repeated_dot("example..com:9050");
 }
 
 namespace

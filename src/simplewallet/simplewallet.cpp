@@ -70,7 +70,7 @@
 #include "wallet/message_store.h"
 #include "QrCode.hpp"
 
-#ifdef WIN32
+#ifdef _WIN32
 #include <boost/locale.hpp>
 #include <fcntl.h>
 #endif
@@ -175,12 +175,12 @@ namespace
   const command_line::arg_descriptor<uint64_t> arg_restore_height = {"restore-height", sw::tr("Restore from specific blockchain height"), 0};
   const command_line::arg_descriptor<std::string> arg_restore_date = {"restore-date", sw::tr("Restore from estimated blockchain height on specified date"), ""};
   const command_line::arg_descriptor<bool> arg_do_not_relay = {"do-not-relay", sw::tr("The newly created transaction will not be relayed to the monero network"), false};
-  const command_line::arg_descriptor<bool> arg_create_address_file = {"create-address-file", sw::tr("Create an address file for new wallets"), false};
+  const command_line::arg_descriptor<bool> arg_create_address_file = {"create-address-file", sw::tr("Create a main address file for new wallets (does not work with multisig wallets)"), false};
   const command_line::arg_descriptor<std::string> arg_subaddress_lookahead = {"subaddress-lookahead", tools::wallet2::tr("Set subaddress lookahead sizes to <major>:<minor>"), ""};
   const command_line::arg_descriptor<bool> arg_use_english_language_names = {"use-english-language-names", sw::tr("Display English language names"), false};
   const command_line::arg_descriptor<bool> arg_use_legacy_seed = {"use-legacy-seed", sw::tr("Use 25 word legacy seed instead of Polyseed"), false};
 
-  const command_line::arg_descriptor< std::vector<std::string> > arg_command = {"command", ""};
+  const command_line::arg_descriptor< std::vector<std::string> > arg_command = {"command", sw::tr("Run built-in wallet command and exit")};
 
   void wipe_seed_from_argv(int argc, char *argv[], const po::options_description& options)
   {
@@ -266,7 +266,7 @@ namespace
   const char* USAGE_EXPORT_OUTPUTS("export_outputs [all] <filename>");
   const char* USAGE_IMPORT_OUTPUTS("import_outputs <filename>");
   const char* USAGE_SHOW_TRANSFER("show_transfer <txid>");
-  const char* USAGE_MAKE_MULTISIG("make_multisig <threshold> <string1> [<string>...]");
+  const char* USAGE_MAKE_MULTISIG("make_multisig [nofn-fast-noninteractive-setup] <threshold> <string1> [<string>...]");
   const char* USAGE_EXCHANGE_MULTISIG_KEYS("exchange_multisig_keys [force-update-use-with-caution] <string> [<string>...]");
   const char* USAGE_EXPORT_MULTISIG_INFO("export_multisig_info <filename>");
   const char* USAGE_IMPORT_MULTISIG_INFO("import_multisig_info <filename> [<filename>...]");
@@ -1195,7 +1195,7 @@ bool simple_wallet::prepare_multisig_main(const std::vector<std::string> &args, 
   SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
 
   std::string multisig_info = m_wallet->get_multisig_first_kex_msg();
-  success_msg_writer() << multisig_info;
+  tools::unlogged_success_msg_writer(false) << multisig_info;
   success_msg_writer() << tr("Send this multisig info to all other participants, then use make_multisig <threshold> <info1> [<info2>...] with others' multisig info");
   success_msg_writer() << tr("This includes the PRIVATE view key, so needs to be disclosed only to that multisig wallet's participants ");
 
@@ -1210,11 +1210,22 @@ bool simple_wallet::prepare_multisig_main(const std::vector<std::string> &args, 
 bool simple_wallet::make_multisig(const std::vector<std::string> &args)
 {
   CHECK_MULTISIG_ENABLED();
-  make_multisig_main(args, false);
+  bool nofn_fast_noninteractive_setup = false;
+
+  auto local_args = args;
+  if (args.size() >= 1 && local_args[0] == "nofn-fast-noninteractive-setup")
+  {
+    nofn_fast_noninteractive_setup = true;
+    local_args.erase(local_args.begin());
+  }
+
+  make_multisig_main(local_args, false, nofn_fast_noninteractive_setup);
   return true;
 }
 
-bool simple_wallet::make_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
+bool simple_wallet::make_multisig_main(const std::vector<std::string> &args,
+  bool called_by_mms,
+  const bool nofn_fast_noninteractive_setup /*= false*/)
 {
   CHECK_MULTISIG_ENABLED();
   if (m_wallet->key_on_device())
@@ -1253,6 +1264,27 @@ bool simple_wallet::make_multisig_main(const std::vector<std::string> &args, boo
     return false;
   }
 
+  if (nofn_fast_noninteractive_setup)
+  {
+    if (called_by_mms)
+    {
+      fail_msg_writer() << tr("N-of-N fast setup is not supported by the MMS");
+      return false;
+    }
+    const size_t num_signers = args.size() - 1; // threshold | {kex msgs per signer}
+    if (threshold != num_signers)
+    {
+      fail_msg_writer() << tr("N-of-N fast setup requires the threshold to be equal to the number of signers");
+      return false;
+    }
+
+    message_writer(console_color_red, true) << tr("WARNING: N-of-N fast setup skips the post-KEX verification round. "
+      "This means that there is no check to see whether the other signers are alive or have finished setting up their wallets. "
+      "If any other signer can't complete their wallet setup, funds sent to this multisig address will be inaccessible.");
+    if (!command_line::is_yes(input_line(tr("Is this okay?"), true)))
+      return false;
+  }
+
   const auto orig_pwd_container = get_and_verify_password();
   if(orig_pwd_container == boost::none)
   {
@@ -1266,17 +1298,28 @@ bool simple_wallet::make_multisig_main(const std::vector<std::string> &args, boo
   {
     auto local_args = args;
     local_args.erase(local_args.begin());
-    std::string multisig_extra_info = m_wallet->make_multisig(orig_pwd_container->password(), local_args, threshold);
-    if (!m_wallet->get_multisig_status().is_ready)
+
+    if (nofn_fast_noninteractive_setup)
     {
-      success_msg_writer() << tr("Another step is needed");
-      success_msg_writer() << multisig_extra_info;
-      success_msg_writer() << tr("Send this multisig info to all other participants, then use exchange_multisig_keys <info1> [<info2>...] with others' multisig info");
-      if (called_by_mms)
+      const std::string post_kex_msg = m_wallet->multisig_nofn_fast_noninteractive_setup(orig_pwd_container->password(), local_args);
+      success_msg_writer() << tr("Multisig wallet has been created without the post-KEX verification round.");
+      success_msg_writer() << tr("Other participants that are not using the fast setup need this to complete their wallets with exchange_multisig_keys:");
+      success_msg_writer() << post_kex_msg;
+    }
+    else
+    {
+      std::string multisig_extra_info = m_wallet->make_multisig(orig_pwd_container->password(), local_args, threshold);
+      if (!m_wallet->get_multisig_status().is_ready)
       {
-        get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::additional_key_set, multisig_extra_info);
+        success_msg_writer() << tr("Another step is needed");
+        success_msg_writer() << multisig_extra_info;
+        success_msg_writer() << tr("Send this multisig info to all other participants, then use exchange_multisig_keys <info1> [<info2>...] with others' multisig info");
+        if (called_by_mms)
+        {
+          get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::additional_key_set, multisig_extra_info);
+        }
+        return true;
       }
-      return true;
     }
   }
   catch (const std::exception &e)
@@ -2269,6 +2312,9 @@ bool simple_wallet::cold_sign_tx(const std::vector<tools::wallet2::pending_tx>& 
 
 bool simple_wallet::show_qr_code(const std::vector<std::string> &args)
 {
+  if (!check_multisig_ready())
+    return true;
+
   uint32_t subaddress_index = 0;
   if (args.size() >= 1)
   {
@@ -3354,7 +3400,7 @@ simple_wallet::simple_wallet()
                               "** Set of address indices used as inputs in this transfer."));
   m_cmd_binder.set_handler("export_transfers",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_transfers, _1),
-                           tr("export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<filepath>] [option=<with_keys>]"),
+                           tr("export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<filepath>] [option=with_keys]"),
                            tr("Export to CSV the incoming/outgoing transfers within an optional height range.\n"
                               "The running balance includes all confirmed transfers in the current account, even when filters hide transfer rows."));
   m_cmd_binder.set_handler("unspent_outputs",
@@ -3947,6 +3993,11 @@ static bool datestr_to_int(const std::string &heightstr, uint16_t &year, uint8_t
   catch (const boost::bad_lexical_cast &)
   {
     fail_msg_writer() << tr("bad height parameter: ") << heightstr;
+    return false;
+  }
+  if (!tools::wallet2::is_valid_restore_date(year, month, day))
+  {
+    fail_msg_writer() << tr("invalid restore date: ") << heightstr;
     return false;
   }
   return true;
@@ -4543,7 +4594,7 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
           try
           {
             if (!datestr_to_int(heightstr, year, month, day))
-              return false;
+              continue;
             m_restore_height = m_wallet->get_blockchain_height_by_date(year, month, day);
             success_msg_writer() << tr("Restore height is: ") << m_restore_height;
             std::string confirm = input_line(tr("Is this okay?"), true);
@@ -5109,8 +5160,9 @@ boost::optional<epee::wipeable_string> simple_wallet::open_wallet(const boost::p
       prefix = tr("Opened background wallet");
     else
       prefix = tr("Opened wallet");
-    message_writer(console_color_white, true) <<
-      prefix << ": " << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
+    if (!ms_status.multisig_is_active || ms_status.is_ready)
+      prefix += ": " + m_wallet->get_account().get_public_address_str(m_wallet->nettype());
+    message_writer(console_color_white, true) << prefix;
     if (m_wallet->get_account().get_device()) {
        message_writer(console_color_white, true) << "Wallet is on device: " << m_wallet->get_account().get_device().get_name();
     }
@@ -5308,6 +5360,9 @@ bool simple_wallet::save_watch_only(const std::vector<std::string> &args/* = std
 //----------------------------------------------------------------------------------------------------
 void simple_wallet::start_background_mining()
 {
+  if (!check_multisig_ready())
+    return;
+
   COMMAND_RPC_MINING_STATUS::request reqq;
   COMMAND_RPC_MINING_STATUS::response resq;
   bool r = m_wallet->invoke_http_json("/mining_status", reqq, resq);
@@ -5439,6 +5494,9 @@ bool simple_wallet::start_mining(const std::vector<std::string>& args)
     fail_msg_writer() << tr("wallet is null");
     return true;
   }
+
+  if (!check_multisig_ready())
+    return true;
 
   if (!m_wallet->is_trusted_daemon())
   {
@@ -7106,7 +7164,7 @@ bool simple_wallet::sweep_main(uint32_t account, uint64_t below, const std::vect
   {
     if (local_args[0] == "index=all")
     {
-      for (uint32_t i = 0; i < m_wallet->get_num_subaddresses(m_current_subaddress_account); ++i)
+      for (uint32_t i = 0; i < m_wallet->get_num_subaddresses(account); ++i)
         subaddr_indices.insert(i);
     }
     else if (!parse_subaddress_indices(local_args[0], subaddr_indices))
@@ -8003,7 +8061,7 @@ bool simple_wallet::get_tx_key(const std::vector<std::string> &args_)
   if (found_tx_key)
   {
     std::string stream = get_tx_key_stream(tx_key, additional_tx_keys);
-    success_msg_writer() << tr("Tx key: ") << stream;
+    tools::unlogged_success_msg_writer(false) << tr("Tx key: ") << stream;
     return true;
   }
   else
@@ -8838,7 +8896,7 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
   std::vector<std::string> local_args = args_;
 
   if(local_args.size() > 6) {
-    fail_msg_writer() << tr("usage: export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<path>] [option=<with_keys>]");
+    fail_msg_writer() << tr("usage: export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<path>] [option=with_keys]");
     return true;
   }
 
@@ -8883,12 +8941,12 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
 
   // header
   file <<
-      boost::format("%8.8s,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,%s,%s,%s") %
-      tr("block") % tr("direction") % tr("unlocked") % tr("timestamp") % tr("transaction amount") % tr("running balance") % tr("hash") % tr("payment ID") % tr("fee") % tr("destination") % tr("destination amount") % tr("index") % tr("note") % tr("tx key")
+      boost::format("%8.8s,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,%s,%s,%s,%20.20s") %
+      tr("block") % tr("direction") % tr("unlocked") % tr("timestamp") % tr("transaction amount") % tr("running balance") % tr("hash") % tr("payment ID") % tr("fee") % tr("destination") % tr("destination amount") % tr("index") % tr("note") % tr("tx key") % tr("total")
       << std::endl;
 
   uint64_t running_balance = 0;
-  auto formatter = boost::format("%8.8llu,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,\"%s\",%s,%s");
+  auto formatter = boost::format("%8.8llu,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,\"%s\",\"%s\",%s,%20.20s");
 
   for (const auto& transfer : all_transfers)
   {
@@ -8913,6 +8971,9 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
         key_string = get_tx_key_stream(tx_key, additional_tx_keys);
     }
 
+    std::string note = transfer.note;
+    boost::replace_all(note, "\"", "\"\"");
+
     file << formatter
       % transfer.block
       % transfer.direction
@@ -8926,8 +8987,9 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
       % (transfer.outputs.size() ? transfer.outputs[0].first : "-")
       % (transfer.outputs.size() ? print_money(transfer.outputs[0].second) : "")
       % boost::algorithm::join(transfer.index | boost::adaptors::transformed([](uint32_t i) { return std::to_string(i); }), ", ")
-      % transfer.note
+      % note
       % key_string
+      % print_money(transfer.amount + transfer.fee)
       << std::endl;
 
     for (size_t i = 1; i < transfer.outputs.size(); ++i)
@@ -8944,6 +9006,7 @@ bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
         % ""
         % transfer.outputs[i].first
         % print_money(transfer.outputs[i].second)
+        % ""
         % ""
         % ""
         % ""
@@ -9279,8 +9342,10 @@ std::string simple_wallet::get_prompt() const
 {
   if (m_locked)
     return std::string("[") + tr("locked due to inactivity") + "]";
-  std::string addr_start = m_wallet->get_subaddress_as_str({m_current_subaddress_account, 0}).substr(0, 6);
-  std::string prompt = std::string("[") + tr("wallet") + " " + addr_start;
+  const auto ms_status = m_wallet->get_multisig_status();
+  std::string prompt = std::string("[") + tr("wallet");
+  if (!ms_status.multisig_is_active || ms_status.is_ready)
+    prompt += " " + m_wallet->get_subaddress_as_str({m_current_subaddress_account, 0}).substr(0, 6);
   if (!m_wallet->check_connection(NULL))
     prompt += tr(" (no daemon)");
   else if (!m_wallet->is_synced())
@@ -9300,6 +9365,7 @@ bool simple_wallet::run()
   m_idle_thread = boost::thread([&]{wallet_idle_thread();});
 
   message_writer(console_color_green, false) << "Background refresh thread started";
+  m_cmd_binder.set_log_command_arguments(false);
   return m_cmd_binder.run_handling([this](){return get_prompt();}, "");
 }
 //----------------------------------------------------------------------------------------------------
@@ -9318,6 +9384,9 @@ bool simple_wallet::account(const std::vector<std::string> &args/* = std::vector
   //   account tag <tag_name> <account_index_1> [<account_index_2> ...]
   //   account untag <account_index_1> [<account_index_2> ...]
   //   account tag_description <tag_name> <description>
+
+  if (!check_multisig_ready())
+    return true;
 
   if (args.empty())
   {
@@ -9466,37 +9535,69 @@ bool simple_wallet::account(const std::vector<std::string> &args/* = std::vector
 //----------------------------------------------------------------------------------------------------
 void simple_wallet::print_accounts()
 {
+  if (!check_multisig_ready())
+    return;
+
   const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& account_tags = m_wallet->get_account_tags();
+  std::vector<uint32_t> account_indices;
+  account_indices.reserve(m_wallet->get_num_subaddress_accounts());
+  for (uint32_t index = 0; index < m_wallet->get_num_subaddress_accounts(); ++index)
+    account_indices.push_back(index);
+  const auto balances = m_wallet->balances_per_account(account_indices, false);
+
   size_t num_untagged_accounts = m_wallet->get_num_subaddress_accounts();
   for (const std::pair<const std::string, std::string>& p : account_tags.first)
   {
     const std::string& tag = p.first;
-    print_accounts(tag);
+    print_accounts(tag, account_tags, balances);
     num_untagged_accounts -= std::count(account_tags.second.begin(), account_tags.second.end(), tag);
     success_msg_writer() << "";
   }
 
   if (num_untagged_accounts > 0)
-    print_accounts("");
+    print_accounts("", account_tags, balances);
 
   if (num_untagged_accounts < m_wallet->get_num_subaddress_accounts())
-    success_msg_writer() << tr("\nGrand total:\n  Balance: ") << print_money(m_wallet->balance_all(false)) << tr(", unlocked balance: ") << print_money(m_wallet->unlocked_balance_all(false));
+  {
+    uint64_t total_balance = 0, total_unlocked_balance = 0;
+    for (const auto& balance : balances)
+    {
+      total_balance += balance.balance;
+      total_unlocked_balance += balance.unlocked_balance;
+    }
+    success_msg_writer() << tr("\nGrand total:\n  Balance: ") << print_money(total_balance) << tr(", unlocked balance: ") << print_money(total_unlocked_balance);
+  }
 }
 //----------------------------------------------------------------------------------------------------
 void simple_wallet::print_accounts(const std::string& tag)
 {
+  if (!check_multisig_ready())
+    return;
+
   const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& account_tags = m_wallet->get_account_tags();
+  if (!tag.empty() && account_tags.first.count(tag) == 0)
+  {
+    fail_msg_writer() << boost::format(tr("Tag %s is unregistered.")) % tag;
+    return;
+  }
+
+  std::vector<uint32_t> account_indices;
+  for (uint32_t index = 0; index < m_wallet->get_num_subaddress_accounts(); ++index)
+    if (account_tags.second[index] == tag)
+      account_indices.push_back(index);
+  print_accounts(tag, account_tags, m_wallet->balances_per_account(account_indices, false));
+}
+//----------------------------------------------------------------------------------------------------
+void simple_wallet::print_accounts(const std::string& tag,
+    const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& account_tags,
+    const std::vector<tools::wallet2::account_balance>& balances)
+{
   if (tag.empty())
   {
     success_msg_writer() << tr("Untagged accounts:");
   }
   else
   {
-    if (account_tags.first.count(tag) == 0)
-    {
-      fail_msg_writer() << boost::format(tr("Tag %s is unregistered.")) % tag;
-      return;
-    }
     success_msg_writer() << tr("Accounts with tag: ") << tag;
     success_msg_writer() << tr("Tag's description: ") << account_tags.first.find(tag)->second;
   }
@@ -9510,14 +9611,25 @@ void simple_wallet::print_accounts(const std::string& tag)
       % (m_current_subaddress_account == account_index ? '*' : ' ')
       % account_index
       % m_wallet->get_subaddress_as_str({account_index, 0}).substr(0, 6)
-      % print_money(m_wallet->balance(account_index, false))
-      % print_money(m_wallet->unlocked_balance(account_index, false))
+      % print_money(balances[account_index].balance)
+      % print_money(balances[account_index].unlocked_balance)
       % m_wallet->get_subaddress_label({account_index, 0});
-    total_balance += m_wallet->balance(account_index, false);
-    total_unlocked_balance += m_wallet->unlocked_balance(account_index, false);
+    total_balance += balances[account_index].balance;
+    total_unlocked_balance += balances[account_index].unlocked_balance;
   }
   success_msg_writer() << tr("------------------------------------------------------------------------------------");
   success_msg_writer() << boost::format(tr("%15s   %21s %21s")) % "Total" % print_money(total_balance) % print_money(total_unlocked_balance);
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::check_multisig_ready() const
+{
+  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
+  if (ms_status.multisig_is_active && !ms_status.is_ready)
+  {
+    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
+    return false;
+  }
+  return true;
 }
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::print_address(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
@@ -9531,6 +9643,9 @@ bool simple_wallet::print_address(const std::vector<std::string> &args/* = std::
   //  address device [<index>]
 
   LOCK_IDLE_SCOPE();
+  if (!check_multisig_ready())
+    return true;
+
   std::vector<std::string> local_args = args;
   tools::wallet2::transfer_container transfers;
   m_wallet->get_transfers(transfers);
@@ -9705,7 +9820,7 @@ bool simple_wallet::print_integrated_address(const std::vector<std::string> &arg
 
   auto device_show_integrated = [this, display_on_device](crypto::hash8 payment_id)
   {
-    if (display_on_device)
+    if (display_on_device && check_multisig_ready())
     {
       m_wallet->device_show_address(m_current_subaddress_account, 0, payment_id);
     }
@@ -9718,6 +9833,9 @@ bool simple_wallet::print_integrated_address(const std::vector<std::string> &arg
   }
   if (local_args.size() == 0)
   {
+    if (!check_multisig_ready())
+      return true;
+
     if (m_current_subaddress_account != 0)
     {
       fail_msg_writer() << tr("Integrated addresses can only be created for account 0");
@@ -9731,6 +9849,9 @@ bool simple_wallet::print_integrated_address(const std::vector<std::string> &arg
   }
   if(tools::wallet2::parse_short_payment_id(local_args.back(), payment_id))
   {
+    if (!check_multisig_ready())
+      return true;
+
     if (m_current_subaddress_account != 0)
     {
       fail_msg_writer() << tr("Integrated addresses can only be created for account 0");
@@ -9954,17 +10075,23 @@ bool simple_wallet::wallet_info(const std::vector<std::string> &args)
   }
   message_writer() << tr("Filename: ") << m_wallet->get_wallet_file();
   message_writer() << tr("Description: ") << description;
-  message_writer() << tr("Address: ") << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
+  if (!ms_status.multisig_is_active || ms_status.is_ready)
+    message_writer() << tr("Address: ") << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
   std::string type;
   if (m_wallet->watch_only())
     type = tr("Watch only");
   else if (ms_status.multisig_is_active)
     type = (boost::format(tr("%u/%u multisig%s")) % ms_status.threshold % ms_status.total % (ms_status.is_ready ? "" : " (not yet finalized)")).str();
   else if (m_wallet->is_background_wallet())
-    type = tr("Background wallet");
+    type = tr("Background");
+  else if (m_wallet->key_on_device())
+    type = tr("Hardware");
+  // check other wallet types before is_deterministic(), because it also returns false for e.g. watch-only and HW wallets
+  else if (!m_wallet->is_deterministic())
+    type = tr("Non-deterministic");
   else
     type = tr("Normal");
-  message_writer() << tr("Type: ") << type;
+  message_writer() << tr("Wallet Type: ") << type;
   message_writer() << tr("Network type: ") << (
     m_wallet->nettype() == cryptonote::TESTNET ? tr("Testnet") :
     m_wallet->nettype() == cryptonote::STAGENET ? tr("Stagenet") : tr("Mainnet"));
@@ -9977,6 +10104,11 @@ bool simple_wallet::wallet_info(const std::vector<std::string> &args)
   else if (m_wallet->is_polyseed())
   {
     type = tr("Polyseed");
+  }
+  // e.g. watch-only and HW wallets also fall into this category
+  else if (!m_wallet->is_deterministic())
+  {
+    type = tr("None");
   }
   else
   {
@@ -10544,7 +10676,7 @@ int main(int argc, char* argv[])
 {
   TRY_ENTRY();
 
-#ifdef WIN32
+#ifdef _WIN32
   // Activate UTF-8 support for Boost filesystem classes on Windows
   std::locale::global(boost::locale::generator().generate(""));
   boost::filesystem::path::imbue(std::locale());
@@ -10626,7 +10758,7 @@ int main(int argc, char* argv[])
         // must be prompting for password so return and let the signal stop prompt
         return;
       }
-#ifdef WIN32
+#ifdef _WIN32
       if (type == CTRL_C_EVENT)
 #else
       if (type == SIGINT)

@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -114,6 +114,7 @@ int main(int argc, char* argv[])
     GENERATE_AND_PLAY(gen_block_ts_not_checked);
     GENERATE_AND_PLAY(gen_block_ts_in_past);
     GENERATE_AND_PLAY(gen_block_ts_in_future);
+    GENERATE_AND_PLAY(gen_block_ts_alt_chain);
     GENERATE_AND_PLAY(gen_block_invalid_prev_id);
     GENERATE_AND_PLAY(gen_block_invalid_nonce);
     GENERATE_AND_PLAY(gen_block_no_miner_tx);
@@ -162,6 +163,8 @@ int main(int argc, char* argv[])
     // Mempool
     GENERATE_AND_PLAY(txpool_spend_key_public);
     GENERATE_AND_PLAY(txpool_spend_key_all);
+    GENERATE_AND_PLAY(txpool_drops_tx_into_blockchain);
+    GENERATE_AND_PLAY(txpool_cleanup_after_hf);
     GENERATE_AND_PLAY(txpool_future_receive_time);
     GENERATE_AND_PLAY(txpool_double_spend_norelay);
     GENERATE_AND_PLAY(txpool_double_spend_local);
@@ -291,6 +294,9 @@ int main(int argc, char* argv[])
 
     GENERATE_AND_PLAY(gen_block_low_coinbase);
 
+    GENERATE_AND_PLAY(gen_reorg_over_hf_1)
+    GENERATE_AND_PLAY(gen_reorg_over_hf_2)
+
     el::Level level = (failed_tests.empty() ? el::Level::Info : el::Level::Error);
     if (!list_tests)
     {
@@ -301,7 +307,7 @@ int main(int argc, char* argv[])
     if (!failed_tests.empty())
     {
       MLOG(level, "FAILED TESTS:");
-      BOOST_FOREACH(auto test_name, failed_tests)
+      for (const auto &test_name : failed_tests)
       {
         MLOG(level, "  " << test_name);
       }

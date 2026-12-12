@@ -33,7 +33,6 @@
 #include <cstdio>
 #include <iostream>
 #include <vector>
-#include <boost/foreach.hpp>
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "serialization/binary_archive.h"
@@ -61,6 +60,26 @@ TEST(varint, equal)
     ASSERT_EQ (read, bytes);
     ASSERT_TRUE(idx2 == idx);
   }
+}
+
+TEST(varint, truncated)
+{
+  const std::vector<std::string> truncated_varints{
+    std::string{"\x80", 1},
+    std::string{"\x81", 1},
+    std::string{"\xff\xff", 2},
+    std::string(9, '\xff'),
+  };
+
+  for (const std::string &varint : truncated_varints)
+  {
+    std::uint64_t value;
+    ASSERT_EQ(tools::EVARINT_EOF, tools::read_varint(varint.begin(), varint.end(), value));
+  }
+
+  const std::string empty;
+  std::uint64_t value;
+  ASSERT_EQ(0, tools::read_varint(empty.begin(), empty.end(), value));
 }
 
 TEST(varint, max_uint64_t_bytes)

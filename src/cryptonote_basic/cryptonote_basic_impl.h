@@ -76,6 +76,8 @@ namespace cryptonote {
     , const crypto::hash8& payment_id
     );
 
+  bool check_address(const account_public_address& adr);
+
   bool get_account_address_from_str(
       address_parse_info& info
     , network_type nettype
@@ -103,6 +105,13 @@ namespace cryptonote {
    * @return One of ["mainnet", "testnet", "stagenet", "fakechain", "unknown"]
    */
   const char* get_network_type_name(network_type nettype);
+
+  /**
+   * @brief Get network type from human-readable name
+   * @param name One of ["mainnet", "testnet", "stagenet", "fakechain"]
+   * @return Network type, or UNDEFINED if name is not recognized
+   */
+  network_type get_network_type_from_name(const std::string &name);
 
   bool operator ==(const cryptonote::transaction& a, const cryptonote::transaction& b);
   bool operator ==(const cryptonote::block& a, const cryptonote::block& b);

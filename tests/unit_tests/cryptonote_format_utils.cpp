@@ -195,6 +195,23 @@ TEST(cn_format_utils, pruned_transaction_hash_caches_prunable_hash)
     EXPECT_EQ(prunable_hash, cryptonote::get_transaction_prunable_hash(pruned_tx, &pruned_tx_blob_ref));
 }
 
+TEST(cn_format_utils, reject_truncated_final_varint)
+{
+    cryptonote::block original_block;
+    cryptonote::blobdata block_blob = cryptonote::block_to_blob(original_block);
+    ASSERT_FALSE(block_blob.empty());
+    ASSERT_EQ('\0', block_blob.back()); // empty tx_hashes count
+
+    cryptonote::block parsed_block;
+    ASSERT_TRUE(cryptonote::parse_and_validate_block_from_blob(block_blob, parsed_block));
+
+    block_blob.back() = static_cast<char>(0x80);
+    ASSERT_FALSE(cryptonote::parse_and_validate_block_from_blob(block_blob, parsed_block));
+
+    block_blob.pop_back();
+    ASSERT_FALSE(cryptonote::parse_and_validate_block_from_blob(block_blob, parsed_block));
+}
+
 TEST(cn_format_utils, block_longhash_202612_arbitrary_blob)
 {
     const cryptonote::blobdata blob = "not the historical block 202612 hashing blob";
@@ -435,4 +452,101 @@ TEST(cn_format_utils, tx_extra_merge_mining_tag_store_load)
             }
         }
     }
+}
+
+TEST(cn_format_utils, generate_key_image_helper_additional_derivations_stay_aligned)
+{
+    // An additional tx pubkey that is not a valid point makes generate_key_derivation()
+    // fail for that entry. The derivations must stay index-aligned with the pubkeys
+    // anyway, because is_out_to_acc_precomp() indexes them by the output index.
+    cryptonote::account_base acc;
+    acc.generate();
+    const cryptonote::account_keys &keys = acc.get_keys();
+    hw::device &hwdev = hw::get_device("default");
+
+    crypto::public_key tx_pub_key, additional_tx_pub_key;
+    crypto::secret_key tx_sec_key, additional_tx_sec_key;
+    crypto::generate_keys(tx_pub_key, tx_sec_key);
+    crypto::generate_keys(additional_tx_pub_key, additional_tx_sec_key);
+
+    // The output we own sits at index 1, derived from the additional pubkey there.
+    crypto::key_derivation derivation;
+    ASSERT_TRUE(hwdev.generate_key_derivation(additional_tx_pub_key, keys.m_view_secret_key, derivation));
+    crypto::public_key out_key;
+    ASSERT_TRUE(crypto::derive_public_key(derivation, 1, keys.m_account_address.m_spend_public_key, out_key));
+
+    std::unordered_map<crypto::public_key, cryptonote::subaddress_index> subaddresses;
+    subaddresses[keys.m_account_address.m_spend_public_key] = {0, 0};
+
+    crypto::public_key invalid_pub_key = crypto::null_pkey;
+    reinterpret_cast<unsigned char*>(&invalid_pub_key)[31] = 0x7f;
+    crypto::key_derivation unused;
+    ASSERT_FALSE(hwdev.generate_key_derivation(invalid_pub_key, keys.m_view_secret_key, unused));
+
+    const std::vector<crypto::public_key> additional_tx_pub_keys = {invalid_pub_key, additional_tx_pub_key};
+
+    cryptonote::keypair in_ephemeral;
+    crypto::key_image ki;
+    ASSERT_TRUE(cryptonote::generate_key_image_helper(keys, subaddresses, out_key, tx_pub_key,
+        additional_tx_pub_keys, 1, in_ephemeral, ki, hwdev));
+}
+
+namespace
+{
+cryptonote::transaction make_prunable_weight_tx(uint8_t type, size_t inputs, size_t outputs, size_t ring_size)
+{
+    cryptonote::transaction tx;
+    tx.version = 2;
+    tx.unlock_time = 0;
+    tx.vin.resize(inputs, cryptonote::txin_to_key{0, std::vector<uint64_t>(ring_size), crypto::key_image{}});
+    tx.vout.resize(outputs, cryptonote::tx_out{0, cryptonote::txout_to_key{}});
+
+    rct::rctSig &rv = tx.rct_signatures;
+    rv.type = type;
+    rv.ecdhInfo.resize(outputs);
+    rv.outPk.resize(outputs);
+
+    if (rct::is_rct_borromean(type))
+        rv.p.rangeSigs.resize(outputs);
+    else
+    {
+        size_t nrl = 6;
+        for (size_t padded_outputs = 1; padded_outputs < outputs; padded_outputs <<= 1)
+            ++nrl;
+        rv.p.bulletproofs.resize(1);
+        rv.p.bulletproofs[0].V.resize(outputs);
+        rv.p.bulletproofs[0].L.resize(nrl);
+        rv.p.bulletproofs[0].R.resize(nrl);
+        rv.p.pseudoOuts.resize(inputs);
+    }
+
+    if (type == rct::RCTTypeSimple)
+        rv.pseudoOuts.resize(inputs);
+
+    const size_t mg_count = type == rct::RCTTypeFull ? 1 : inputs;
+    rv.p.MGs.resize(mg_count);
+    for (rct::mgSig &mg: rv.p.MGs)
+        mg.ss.resize(ring_size, rct::keyV(type == rct::RCTTypeFull ? inputs + 1 : 2));
+
+    return tx;
+}
+
+void assert_pruned_weight_matches(cryptonote::transaction tx)
+{
+    const cryptonote::blobdata blob = cryptonote::tx_to_blob(tx);
+    ASSERT_FALSE(blob.empty());
+    const uint64_t full_weight = cryptonote::get_transaction_weight(tx, blob.size());
+
+    cryptonote::transaction pruned_tx;
+    ASSERT_TRUE(cryptonote::parse_and_validate_tx_base_from_blob(blob, pruned_tx));
+    ASSERT_TRUE(pruned_tx.pruned);
+    ASSERT_EQ(full_weight, cryptonote::get_pruned_transaction_weight(pruned_tx));
+}
+} // anonymous namespace
+
+TEST(cn_format_utils, pruned_old_rct_weight)
+{
+    assert_pruned_weight_matches(make_prunable_weight_tx(rct::RCTTypeFull, 3, 2, 5));
+    assert_pruned_weight_matches(make_prunable_weight_tx(rct::RCTTypeSimple, 3, 2, 7));
+    assert_pruned_weight_matches(make_prunable_weight_tx(rct::RCTTypeBulletproof, 2, 3, 11));
 }

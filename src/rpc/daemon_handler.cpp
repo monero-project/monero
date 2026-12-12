@@ -52,6 +52,7 @@ constexpr auto restricted_histogram_cutoff = std::chrono::hours{3 * 24};
 constexpr size_t restricted_max_txs = 100;
 constexpr size_t restricted_max_key_images = 5000;
 constexpr size_t restricted_max_block_headers = 1000;
+constexpr size_t restricted_max_histogram_amounts = 100;
 }
 
 namespace cryptonote
@@ -412,9 +413,21 @@ namespace rpc
       return;
     }
 
+    if (tx_blob.size() > get_max_tx_size())
+    {
+      MERROR("[SendRawTx]: tx blob too big: " << tx_blob.size());
+      res.status = Message::STATUS_FAILED;
+      res.error_details = "too big";
+      return;
+    }
+
     tx_verification_context tvc = AUTO_VAL_INIT(tvc);
 
-    if(!m_core.handle_incoming_tx(tx_blob, tvc, (relay ? relay_method::local : relay_method::none), false) || tvc.m_verifivation_failed)
+    cryptonote::transaction tx{};
+    crypto::hash txid;
+    if(!parse_and_validate_tx_from_blob(tx_blob, tx, txid, true)
+      || !m_core.handle_incoming_tx(tx_blob, tx, txid, tvc, (relay ? relay_method::local : relay_method::none), false)
+      || tvc.m_verifivation_failed)
     {
       if (tvc.m_verifivation_failed)
       {
@@ -496,7 +509,7 @@ namespace rpc
 
     NOTIFY_NEW_TRANSACTIONS::request r;
     r.txs.push_back(std::move(tx_blob));
-    m_core.get_protocol()->relay_transactions(r, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, relay_method::local);
+    m_core.get_protocol()->relay_transactions(r, {txid}, boost::uuids::nil_uuid(), epee::net_utils::zone::invalid, relay_method::local);
 
     //TODO: make sure that tx has reached other nodes here, probably wait to receive reflections from other nodes
     res.status = Message::STATUS_OK;
@@ -844,6 +857,12 @@ namespace rpc
     {
       res.status = Message::STATUS_FAILED;
       res.error_details = "Restricted RPC will not serve histograms on the whole blockchain. Use your own node.";
+      return;
+    }
+    if (m_restricted && amounts > restricted_max_histogram_amounts)
+    {
+      res.status = Message::STATUS_FAILED;
+      res.error_details = "Too many amounts requested in restricted mode";
       return;
     }
 
