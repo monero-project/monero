@@ -1069,6 +1069,93 @@ TEST(node_server, peerlist_merge_rejects_forbidden_ipv6_addresses)
   EXPECT_FALSE(contains_address(white, unspecified));
 }
 
+TEST(node_server, anonymous_outbound_timed_sync_reply_omits_sync_data)
+{
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+  server.add_zone(epee::net_utils::zone::tor);
+  server.add_zone(epee::net_utils::zone::i2p);
+
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  using timed_sync = nodetool::COMMAND_TIMED_SYNC_T<cryptonote::CORE_SYNC_DATA>;
+  epee::levin::levin_commands_handler<context_t>& handler = server;
+  const auto reply_height = [&handler](const epee::net_utils::network_address& address, bool inbound) {
+    context_t context;
+    static_cast<epee::net_utils::connection_context_base&>(context) =
+      epee::net_utils::connection_context_base{boost::uuids::uuid{}, address, inbound, false};
+    context.set_state_normal();
+    const timed_sync::request request{};
+    const epee::byte_slice in = epee::serialization::store_t_to_binary(request);
+    epee::byte_stream out;
+    EXPECT_EQ(handler.invoke(timed_sync::ID, {in.data(), in.size()}, out, context), 1);
+    timed_sync::response response{};
+    EXPECT_TRUE(epee::serialization::load_t_from_binary(response, {out.data(), out.size()}));
+    return response.payload_data.current_height;
+  };
+
+  EXPECT_EQ(reply_height(MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 1, 18080), false), 1u);
+  EXPECT_EQ(reply_height(net::tor_address::unknown(), true), 1u);
+  EXPECT_EQ(reply_height(net::tor_address::unknown(), false), 0u);
+  EXPECT_EQ(reply_height(net::i2p_address::unknown(), false), 0u);
+}
+
+TEST(node_server, anonymous_outbound_handshake_omits_sync_data)
+{
+  const path_t dir = create_temp_dir("handshake-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(dir.empty());
+  const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::acceptor onion_peer{io, {boost::asio::ip::address_v4::loopback(), 0}};
+  const std::string onion_address = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:" + std::to_string(onion_peer.local_endpoint().port());
+
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+
+  auto vm = make_regtest_options(dir);
+  vm.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+  vm.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+  vm.find(nodetool::arg_tx_proxy.name)->second = boost::program_options::variable_value(std::vector<std::string>{"tor,127.0.0.1:9050"}, false);
+  vm.find(nodetool::arg_p2p_add_exclusive_node.name)->second = boost::program_options::variable_value(std::vector<std::string>{onion_address}, false);
+  ASSERT_TRUE(server.init(vm));
+
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  server.add_zone(epee::net_utils::zone::tor).m_connect = [](auto& zone, const auto& remote, auto ssl) -> boost::optional<context_t> {
+    boost::asio::ip::tcp::socket socket{zone.m_net_server.get_io_context()};
+    ec_t ec;
+    socket.connect({boost::asio::ip::address_v4::loopback(), remote.port()}, ec);
+    context_t context{};
+    if (ec || !zone.m_net_server.add_connection(context, std::move(socket), remote, ssl))
+      return boost::none;
+    return {std::move(context)};
+  };
+  std::thread worker{[&server]{ server.run(); }};
+
+  boost::asio::ip::tcp::socket socket{io};
+  epee::levin::bucket_head2 head{};
+  std::string body;
+  onion_peer.async_accept(socket, [&](const ec_t&) {
+    boost::asio::async_read(socket, boost::asio::buffer(&head, sizeof(head)), [&](const ec_t&, std::size_t) {
+      body.resize(SWAP64LE(head.m_cb));
+      boost::asio::async_read(socket, boost::asio::buffer(body), [](const ec_t&, std::size_t) {});
+    });
+  });
+  io.run_for(std::chrono::seconds{30});
+  server.send_stop_signal();
+  worker.join();
+  server.deinit();
+
+  using handshake = nodetool::COMMAND_HANDSHAKE_T<cryptonote::CORE_SYNC_DATA>;
+  ASSERT_EQ(SWAP32LE(head.m_command), uint32_t(handshake::ID));
+  handshake::request request{};
+  ASSERT_TRUE(epee::serialization::load_t_from_binary(request, body));
+  EXPECT_EQ(request.payload_data.current_height, 0u);
+}
+
 TEST(ban, add)
 {
   test_core pr_core;

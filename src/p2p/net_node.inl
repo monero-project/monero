@@ -212,6 +212,11 @@ namespace nodetool
     return left.is_same_host(right);
   }
 
+  inline bool is_anonymous_outbound(const epee::net_utils::connection_context_base& context)
+  {
+    return !context.m_is_income && context.m_remote_address.get_zone() != epee::net_utils::zone::public_;
+  }
+
   inline std::shared_ptr<pending_pingbacks::slot> pending_pingbacks::reserve(const epee::net_utils::network_address& host)
   {
     CRITICAL_REGION_LOCAL(m_lock);
@@ -1437,7 +1442,7 @@ namespace nodetool
     typename COMMAND_HANDSHAKE::request arg;
     typename COMMAND_HANDSHAKE::response rsp;
     get_local_node_data(arg.node_data, zone);
-    if (!just_take_peerlist)
+    if (!just_take_peerlist && !is_anonymous_outbound(context_))
       m_payload_handler.get_payload_sync_data(arg.payload_data);
 
     epee::simple_event ev;
@@ -1526,7 +1531,8 @@ namespace nodetool
   bool node_server<t_payload_net_handler>::do_peer_timed_sync(const epee::net_utils::connection_context_base& context_, peerid_type peer_id)
   {
     typename COMMAND_TIMED_SYNC::request arg = AUTO_VAL_INIT(arg);
-    m_payload_handler.get_payload_sync_data(arg.payload_data);
+    if (!is_anonymous_outbound(context_))
+      m_payload_handler.get_payload_sync_data(arg.payload_data);
 
     network_zone& zone = m_network_zones.at(context_.m_remote_address.get_zone());
     bool r = epee::net_utils::async_invoke_remote_command2<typename COMMAND_TIMED_SYNC::response>(context_, COMMAND_TIMED_SYNC::ID, arg, zone.m_net_server.get_config_object(),
@@ -2776,7 +2782,8 @@ namespace nodetool
         continue;
       rsp.local_peerlist_new.push_back(std::move(pe));
     }
-    m_payload_handler.get_payload_sync_data(rsp.payload_data);
+    if (!is_anonymous_outbound(context))
+      m_payload_handler.get_payload_sync_data(rsp.payload_data);
 
     LOG_DEBUG_CC(context, "COMMAND_TIMED_SYNC");
     return 1;
