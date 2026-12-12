@@ -255,7 +255,7 @@ TEST(logging, reopen_after_external_rotation)
 }
 #endif
 
-class LoggingTermSupportsColorSuite : public testing::TestWithParam<std::tuple<std::string, bool>> {};
+class LoggingTermSupportsColorSuite : public testing::TestWithParam<std::tuple<const char*, bool>> {};
 
 TEST_P(LoggingTermSupportsColorSuite, Detection)
 {
