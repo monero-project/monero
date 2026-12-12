@@ -991,6 +991,46 @@ TEST(Serialization, difficulty_type)
   ASSERT_EQ(v_original, v_unserialized);
 }
 
+TEST(Serialization, portable_archive_integer_length)
+{
+  // A well formed archive holding a single 64-bit value, so the last nine bytes
+  // are the value's length byte followed by its eight bytes.
+  std::string buffer;
+  {
+    std::stringstream ss;
+    {
+      boost::archive::portable_binary_oarchive a(ss);
+      const uint64_t value = 0x0102030405060708;
+      a << value;
+    }
+    buffer = ss.str();
+  }
+  ASSERT_LE(9u, buffer.size());
+  const size_t length_pos = buffer.size() - 9;
+  ASSERT_EQ(8, (signed char)buffer[length_pos]);
+
+  {
+    std::stringstream ss(buffer);
+    boost::archive::portable_binary_iarchive a(ss);
+    uint64_t value = 0;
+    a >> value;
+    ASSERT_EQ(uint64_t(0x0102030405060708), value);
+  }
+
+  // 0x80 is the interesting one: negating it in place left it at -128, which is
+  // not greater than maxsize, so it reached load_binary as a length.
+  for (const unsigned length_byte: {0x09u, 0x89u, 0x80u})
+  {
+    SCOPED_TRACE(length_byte);
+    std::string corrupt = buffer;
+    corrupt[length_pos] = (char)length_byte;
+    std::stringstream ss(corrupt);
+    boost::archive::portable_binary_iarchive a(ss);
+    uint64_t value = 0;
+    EXPECT_THROW(a >> value, boost::archive::portable_binary_iarchive_exception);
+  }
+}
+
 TEST(Serialization, adl_free_function)
 {
   std::stringstream ss;
