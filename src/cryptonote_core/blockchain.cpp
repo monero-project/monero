@@ -2759,18 +2759,11 @@ bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, cons
 bool Blockchain::add_block_as_invalid(const block& bl, const crypto::hash& h)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
-  block_extended_info bei = AUTO_VAL_INIT(bei);
-  bei.bl = bl;
-  return add_block_as_invalid(bei, h);
-}
-//------------------------------------------------------------------
-bool Blockchain::add_block_as_invalid(const block_extended_info& bei, const crypto::hash& h)
-{
-  LOG_PRINT_L3("Blockchain::" << __func__);
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
-  auto i_res = m_invalid_blocks.insert(std::map<crypto::hash, block_extended_info>::value_type(h, bei));
+  CRITICAL_REGION_LOCAL1(m_invalid_blocks_lock);
+  const auto i_res = m_invalid_blocks.insert(h);
   CHECK_AND_ASSERT_MES(i_res.second, false, "at insertion invalid by tx returned status existed");
-  MINFO("BLOCK ADDED AS INVALID: " << h << std::endl << ", prev_id=" << bei.bl.prev_id << ", m_invalid_blocks count=" << m_invalid_blocks.size());
+  MINFO("BLOCK ADDED AS INVALID: " << h << std::endl << ", prev_id=" << bl.prev_id << ", m_invalid_blocks count=" << m_invalid_blocks.size());
   return true;
 }
 //------------------------------------------------------------------
@@ -2778,15 +2771,16 @@ void Blockchain::flush_invalid_blocks()
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  CRITICAL_REGION_LOCAL1(m_invalid_blocks_lock);
   m_invalid_blocks.clear();
 }
 //------------------------------------------------------------------
 bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where) const
 {
   // WARNING: this function does not take m_blockchain_lock, and thus should only call read only
-  // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1), as
-  // well as not accessing class members, even read only (ie, m_invalid_blocks). The caller must
-  // lock if it is otherwise needed.
+  // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1)), as
+  // well as not accessing class members, even read only (except m_invalid_blocks, which is
+  // protected by m_invalid_blocks_lock). The caller must lock if it is otherwise needed.
   LOG_PRINT_L3("Blockchain::" << __func__);
 
   if(m_db->block_exists(id))
@@ -2803,6 +2797,7 @@ bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where) const
     return true;
   }
 
+  CRITICAL_REGION_LOCAL(m_invalid_blocks_lock);
   if(m_invalid_blocks.count(id))
   {
     LOG_PRINT_L2("block " << id << " found in m_invalid_blocks");
@@ -4806,6 +4801,7 @@ uint64_t Blockchain::prevalidate_block_hashes(uint64_t height, const std::vector
 
 bool Blockchain::has_block_weights(uint64_t height, uint64_t nblocks) const
 {
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
   CHECK_AND_ASSERT_MES(nblocks > 0, false, "nblocks is 0");
   uint64_t last_block_height = height + nblocks - 1;
   if (last_block_height >= m_blocks_hash_check.size())

@@ -1225,7 +1225,8 @@ namespace cryptonote
     std::unique_ptr<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> m_async_work_idle;
 
     // some invalid blocks
-    blocks_ext_by_hash m_invalid_blocks;     // crypto::hash -> block_extended_info
+    std::unordered_set<crypto::hash> m_invalid_blocks;
+    mutable epee::critical_section m_invalid_blocks_lock;
 
 
     checkpoints m_checkpoints;
@@ -1539,30 +1540,14 @@ namespace cryptonote
     bool is_tx_spendtime_unlocked(uint64_t unlock_time, uint8_t hf_version) const;
 
     /**
-     * @brief stores an invalid block in a separate container
-     *
-     * Storing invalid blocks allows quick dismissal of the same block
-     * if it is seen again.
+     * @brief records an invalid block's hash so it can be dismissed if seen again
      *
      * @param bl the invalid block
      * @param h the block's hash
      *
-     * @return false if the block cannot be stored for some reason, otherwise true
+     * @return true if the hash was inserted, false if it was already recorded
      */
     bool add_block_as_invalid(const block& bl, const crypto::hash& h);
-
-    /**
-     * @brief stores an invalid block in a separate container
-     *
-     * Storing invalid blocks allows quick dismissal of the same block
-     * if it is seen again.
-     *
-     * @param bei the invalid block (see ::block_extended_info)
-     * @param h the block's hash
-     *
-     * @return false if the block cannot be stored for some reason, otherwise true
-     */
-    bool add_block_as_invalid(const block_extended_info& bei, const crypto::hash& h);
 
     /**
      * @brief checks a block's timestamp on top of the main chain
