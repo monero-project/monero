@@ -98,6 +98,7 @@ namespace tools
     //         get_output_distribution
     //         deprecated_rpc_access
     //       wallet_files_doesnt_correspond
+    //       wallet_cache_restore_error
     //       scan_tx_error *
     //         wont_reprocess_recent_txs_via_untrusted_daemon
     //       background_sync_error *
@@ -280,6 +281,16 @@ namespace tools
     typedef file_error_base<file_not_found_message_index>  file_not_found;
     typedef file_error_base<file_read_error_message_index> file_read_error;
     typedef file_error_base<file_save_error_message_index> file_save_error;
+    //----------------------------------------------------------------------------------------------------
+    struct wallet_cache_restore_error : public wallet_logic_error
+    {
+      explicit wallet_cache_restore_error(std::string&& loc, const std::string& file, const std::string& backup, const std::error_code& e)
+        : wallet_logic_error(std::move(loc), "Failed to restore wallet cache \"" + file + "\": " + e.message() +
+            ". The password is unchanged. " + (backup.empty() ? "Move the new cache aside before reopening the wallet."
+            : "The original cache is at \"" + backup + "\"."))
+      {
+      }
+    };
     //----------------------------------------------------------------------------------------------------
     struct invalid_password : public wallet_logic_error
     {

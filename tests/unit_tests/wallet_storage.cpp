@@ -781,6 +781,63 @@ TEST(wallet_storage, change_password_same_file)
     }
 }
 
+TEST(wallet_storage, change_password_same_file_write_failure)
+{
+    const path fixture = unit_test::data_dir / "wallet_00fd416a";
+    const epee::wipeable_string old_password("beepbeep"), new_password("meepmeep");
+    const auto check_failure = [&](const std::string &suffix, bool with_cache)
+    {
+        SCOPED_TRACE(suffix);
+        SCOPED_TRACE(with_cache);
+        const path dir = temp_directory_path() / unique_path("wallet-change-password-%%%%-%%%%");
+        ASSERT_TRUE(create_directories(dir));
+        epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+        const std::string file = (dir / "wallet").string();
+        if (with_cache)
+            tools::copy_file(fixture.string(), file);
+        tools::copy_file(fixture.string() + ".keys", file + ".keys");
+        {
+            tools::wallet2 w;
+            w.load(file, old_password);
+            const auto spend_key = w.get_account().get_keys().m_spend_secret_key;
+            ASSERT_TRUE(create_directory(file + suffix));
+            EXPECT_THROW(w.change_password(file, old_password, new_password), tools::error::file_save_error);
+            ASSERT_TRUE(remove(file + suffix));
+            EXPECT_TRUE(w.is_keys_file_locked());
+            EXPECT_FALSE(exists(file + ".keys.new"));
+            EXPECT_FALSE(exists(file + ".new"));
+            // Check the live wallet too. verify_password() reads the keys file from disk.
+            EXPECT_TRUE(w.get_account().get_keys().m_spend_secret_key == spend_key);
+            EXPECT_TRUE(w.get_keys_file_data(old_password, false));
+            EXPECT_THROW(w.get_keys_file_data(new_password, false), tools::error::invalid_password);
+        }
+        std::string before, after;
+        ASSERT_TRUE(load_file_to_string(fixture.string() + ".keys", before));
+        ASSERT_TRUE(load_file_to_string(file + ".keys", after));
+        EXPECT_EQ(before, after);
+        if (with_cache)
+        {
+            ASSERT_TRUE(load_file_to_string(fixture.string(), before));
+            ASSERT_TRUE(load_file_to_string(file, after));
+            EXPECT_EQ(before, after);
+        }
+        else
+            EXPECT_FALSE(exists(file));
+        {
+            tools::wallet2 reopened;
+            ASSERT_NO_THROW(reopened.load(file, old_password));
+            ASSERT_NO_THROW(reopened.change_password(file, old_password, new_password));
+        }
+        tools::wallet2 changed;
+        ASSERT_NO_THROW(changed.load(file, new_password));
+        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, changed.get_address_as_str());
+    };
+
+    check_failure(".new", true);
+    check_failure(".keys.new", true);
+    check_failure(".keys.new", false);
+}
+
 TEST(wallet_storage, watch_only_wallet_with_distinct_password)
 {
     const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
