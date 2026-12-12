@@ -460,7 +460,7 @@ namespace tools
     HANDLE replacement = ::CreateFileW(
       wide_replacement_name.c_str(), DELETE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 
     if (replacement == INVALID_HANDLE_VALUE)
     {
