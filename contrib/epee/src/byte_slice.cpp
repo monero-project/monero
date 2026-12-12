@@ -166,6 +166,8 @@ namespace epee
 
       for (const auto& source : sources)
       {
+        if (source.empty())
+          continue;
         assert(source.size() <= out.size()); // see check above
         std::memcpy(out.data(), source.data(), source.size());
         out.remove_prefix(source.size());
