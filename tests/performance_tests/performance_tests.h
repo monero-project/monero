@@ -70,7 +70,7 @@ private:
 
 struct Params final
 {
-  TimingsDatabase td;
+  std::shared_ptr<TimingsDatabase> td;
   bool verbose;
   bool stats;
   unsigned loop_multiplier;
@@ -248,9 +248,6 @@ bool run_test(const std::string &filter, ParamsT &params_shuttle, const char* te
     double stddev = runner.get_stddev();
     double npskew = runner.get_non_parametric_skew();
 
-    const TimingsDatabase::instance* prev_instance = params.td.get_most_recent(test_name);
-    params.td.add(test_name, {time(NULL), runner.get_size(), min, max, mean, med, stddev, npskew, quantiles});
-
     std::cout << (params.verbose ? "  time per call: " : " ") << time_per_call << " " << unit << "/call" << (params.verbose ? "\n" : "");
     if (params.stats)
     {
@@ -259,6 +256,7 @@ bool run_test(const std::string &filter, ParamsT &params_shuttle, const char* te
       uint64_t p95s = quantiles[9] / scale;
       uint64_t stddevs = stddev / scale;
       std::string cmp;
+      const auto *prev_instance = params.td ? params.td->get_most_recent(test_name) : nullptr;
       if (prev_instance)
       {
         if (!runner.is_same_distribution(prev_instance->npoints, prev_instance->mean, prev_instance->stddev))
@@ -271,6 +269,8 @@ bool run_test(const std::string &filter, ParamsT &params_shuttle, const char* te
       std::cout << " (min " << mins << " " << unit << ", 90th " << p95s << " " << unit << ", median " << meds << " " << unit << ", std dev " << stddevs << " " << unit << ")" << cmp;
     }
     std::cout << std::endl;
+    if (params.td)
+      params.td->add(test_name, {time(NULL), runner.get_size(), min, max, mean, med, stddev, npskew, quantiles});
   }
   else if (run_result == -1)
   {

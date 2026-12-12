@@ -112,7 +112,7 @@ int main(int argc, char** argv)
   const std::string timings_database = command_line::get_arg(vm, arg_timings_database);
   Params core_params;
   if (!timings_database.empty())
-    core_params.td = TimingsDatabase(timings_database);
+    core_params.td = std::make_shared<TimingsDatabase>(timings_database);
   core_params.verbose = command_line::get_arg(vm, arg_verbose);
   core_params.stats = command_line::get_arg(vm, arg_stats);
   core_params.loop_multiplier = command_line::get_arg(vm, arg_loop_multiplier);
