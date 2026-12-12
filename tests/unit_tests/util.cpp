@@ -26,9 +26,28 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+#include <boost/filesystem.hpp>
+
 #include "gtest/gtest.h"
 
 #include "common/util.h"
+
+TEST(Util, replace_file_renames_directory)
+{
+    const boost::filesystem::path test_dir = boost::filesystem::temp_directory_path() /
+        boost::filesystem::unique_path("monero-replace-file-%%%%-%%%%-%%%%");
+    const boost::filesystem::path source = test_dir / "source";
+    const boost::filesystem::path destination = test_dir / "destination";
+
+    ASSERT_TRUE(boost::filesystem::create_directories(source / "nested"));
+
+    const std::error_code ec = tools::replace_file(source.string(), destination.string());
+    EXPECT_FALSE(ec) << ec.message();
+    EXPECT_FALSE(boost::filesystem::exists(source));
+    EXPECT_TRUE(boost::filesystem::is_directory(destination / "nested"));
+
+    boost::filesystem::remove_all(test_dir);
+}
 
 TEST(LocalAddress, localhost) { ASSERT_TRUE(tools::is_local_address("localhost")); }
 TEST(LocalAddress, localhost_port) { ASSERT_TRUE(tools::is_local_address("localhost:18081")); }

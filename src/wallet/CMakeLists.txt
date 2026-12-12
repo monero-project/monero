@@ -47,6 +47,16 @@ monero_private_headers(wallet
 monero_add_library(wallet
   ${wallet_sources}
   ${wallet_private_headers})
+
+# Compile the wallet failure-injection seam only in unit-test builds.
+if(BUILD_TESTS)
+  target_compile_definitions(obj_wallet PRIVATE MONERO_WALLET_TEST_HOOKS)
+  if(MSVC AND BUILD_SHARED_LIBS)
+    target_compile_definitions(obj_wallet PRIVATE MONERO_WALLET_TEST_HOOKS_EXPORTS)
+    target_compile_definitions(wallet INTERFACE MONERO_WALLET_TEST_HOOKS_IMPORTS)
+  endif()
+endif()
+
 target_link_libraries(wallet
   PUBLIC
     rpc_base

@@ -1542,6 +1542,9 @@ private:
 
     bool save_to_file(const std::string& path_to_file, const std::string& binary, bool is_printable = false) const;
     static bool load_from_file(const std::string& path_to_file, std::string& target_str, size_t max_size = 1000000000);
+#ifdef _WIN32
+    static bool load_from_file(const tools::file_locker& file, std::string& target_str, size_t max_size = 1000000000);
+#endif
 
     uint64_t get_bytes_sent() const;
     uint64_t get_bytes_received() const;
@@ -1845,6 +1848,9 @@ private:
     crypto::secret_key m_original_view_secret_key;
 
     crypto::chacha_key m_cache_key;
+    // Set when a password-change rollback cannot restore both files. Avoid
+    // writing a third state over the retained recovery files.
+    bool m_wallet_files_inconsistent = false;
     boost::optional<crypto::chacha_key> m_custom_background_key = boost::none;
     std::shared_ptr<wallet_keys_unlocker> m_encrypt_keys_after_refresh;
 

@@ -28,6 +28,9 @@
 
 #include <errno.h>
 #include <cstdlib>
+#include <exception>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <sys/types.h>
 #ifdef _WIN32
@@ -119,7 +122,53 @@ int spawn(const char *filename, const std::vector<std::string>& args, bool wait)
   {
     if (!wait)
     {
-      signal(SIGCHLD, SIG_IGN);
+      std::thread reaper;
+      try
+      {
+        reaper = std::thread([pid]()
+        {
+          int status = 0;
+          pid_t waited;
+          do
+          {
+            waited = waitpid(pid, &status, 0);
+          } while (waited < 0 && errno == EINTR);
+
+          if (waited < 0 && errno != ECHILD)
+            MERROR("Error reaping asynchronous child: " << strerror(errno));
+        });
+      }
+      catch (const std::exception &e)
+      {
+        // Avoid leaving an unreaped child if a reaper thread cannot be created.
+        MERROR("Failed to start asynchronous child reaper: " << e.what());
+        int status = 0;
+        pid_t waited;
+        do
+        {
+          waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+
+        if (waited < 0 && errno != ECHILD)
+        {
+          MERROR("Error waiting for asynchronous child: " << strerror(errno));
+          return -1;
+        }
+        return 0;
+      }
+
+      try
+      {
+        reaper.detach();
+      }
+      catch (const std::system_error &e)
+      {
+        // If detaching fails, join the waiter so its thread object is not
+        // destroyed while still joinable.
+        MERROR("Failed to detach asynchronous child reaper: " << e.what());
+        reaper.join();
+      }
+
       return 0;
     }
 

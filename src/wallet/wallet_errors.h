@@ -98,6 +98,7 @@ namespace tools
     //         get_output_distribution
     //         deprecated_rpc_access
     //       wallet_files_doesnt_correspond
+    //       wallet_password_change_error
     //       scan_tx_error *
     //         wont_reprocess_recent_txs_via_untrusted_daemon
     //       background_sync_error *
@@ -280,6 +281,16 @@ namespace tools
     typedef file_error_base<file_not_found_message_index>  file_not_found;
     typedef file_error_base<file_read_error_message_index> file_read_error;
     typedef file_error_base<file_save_error_message_index> file_save_error;
+
+    struct wallet_password_change_error : public wallet_logic_error
+    {
+      explicit wallet_password_change_error(std::string&& loc, const std::string& message)
+        : wallet_logic_error(std::move(loc), message)
+      {
+      }
+
+      std::string to_string() const { return wallet_logic_error::to_string(); }
+    };
     //----------------------------------------------------------------------------------------------------
     struct invalid_password : public wallet_logic_error
     {

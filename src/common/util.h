@@ -104,6 +104,9 @@ namespace tools
     file_locker(const std::string &filename);
     ~file_locker();
     bool locked() const;
+#ifdef _WIN32
+    bool read(std::string &data, size_t max_size) const;
+#endif
   private:
 #ifdef _WIN32
     HANDLE m_fd;

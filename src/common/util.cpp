@@ -29,6 +29,9 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <unistd.h>
+#include <algorithm>
+#include <vector>
+#include <cstddef>
 #include <cstdio>
 #include <wchar.h>
 
@@ -275,7 +278,10 @@ namespace tools
       MERROR("Failed to convert path \"" << filename << "\" to UTF-16: " << e.what());
       return;
     }
-    m_fd = CreateFileW(filename_wide.c_str(), GENERIC_READ, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    // Permit key reads and atomic replacement while the byte-range lock keeps
+    // competing wallet opens and writes exclusive.
+    m_fd = CreateFileW(filename_wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (m_fd != INVALID_HANDLE_VALUE)
     {
       OVERLAPPED ov;
@@ -327,6 +333,39 @@ namespace tools
     return m_fd != -1;
 #endif
   }
+
+#ifdef _WIN32
+  bool file_locker::read(std::string &data, size_t max_size) const
+  {
+    if (!locked())
+      return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(m_fd, &size) || size.QuadPart < 0 ||
+        static_cast<unsigned long long>(size.QuadPart) > max_size ||
+        static_cast<unsigned long long>(size.QuadPart) > data.max_size())
+      return false;
+
+    LARGE_INTEGER offset{};
+    if (!SetFilePointerEx(m_fd, offset, nullptr, FILE_BEGIN))
+      return false;
+
+    data.resize(static_cast<size_t>(size.QuadPart));
+    size_t read = 0;
+    while (read < data.size())
+    {
+      const DWORD chunk_size = static_cast<DWORD>(std::min<size_t>(data.size() - read, MAXDWORD));
+      DWORD bytes_read = 0;
+      if (!ReadFile(m_fd, &data[read], chunk_size, &bytes_read, nullptr) || bytes_read == 0)
+      {
+        data.clear();
+        return false;
+      }
+      read += bytes_read;
+    }
+    return true;
+  }
+#endif
 
 
 #ifdef _WIN32
@@ -418,8 +457,48 @@ namespace tools
       ::SetFileAttributesW(wide_replaced_name.c_str(), attributes & (~FILE_ATTRIBUTE_READONLY));
     }
 
-    bool ok = 0 != ::MoveFileExW(wide_replacement_name.c_str(), wide_replaced_name.c_str(), MOVEFILE_REPLACE_EXISTING);
-    code = ok ? 0 : static_cast<int>(::GetLastError());
+    HANDLE replacement = ::CreateFileW(
+      wide_replacement_name.c_str(), DELETE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+
+    if (replacement == INVALID_HANDLE_VALUE)
+    {
+      code = static_cast<int>(::GetLastError());
+    }
+    else
+    {
+      // FileRenameInfoEx uses this layout. Define it locally so older
+      // Windows SDK headers do not need to expose the newer structure.
+      struct file_rename_info_ex
+      {
+        DWORD flags;
+        HANDLE root_directory;
+        DWORD file_name_length;
+        WCHAR file_name[1];
+      };
+
+      const size_t name_bytes = wide_replaced_name.size() * sizeof(WCHAR);
+      const size_t info_bytes = sizeof(file_rename_info_ex) + name_bytes;
+      std::vector<unsigned char> buffer(info_bytes);
+
+      auto *info = reinterpret_cast<file_rename_info_ex *>(buffer.data());
+      info->flags = 0x00000001 | 0x00000002; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+      info->root_directory = nullptr;
+      info->file_name_length = static_cast<DWORD>(name_bytes);
+      std::copy(wide_replaced_name.begin(), wide_replaced_name.end(), info->file_name);
+
+      const BOOL renamed = ::SetFileInformationByHandle(
+        replacement, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
+        info, static_cast<DWORD>(info_bytes));
+
+      const DWORD rename_error = renamed ? ERROR_SUCCESS : ::GetLastError();
+      ::CloseHandle(replacement);
+
+      // Do not fall back to MoveFileExW: it cannot reliably replace
+      // the destination while the wallet holds its keys-file handle.
+      code = renamed ? 0 : static_cast<int>(rename_error);
+    }
 #else
     bool ok = 0 == std::rename(old_name.c_str(), new_name.c_str());
     code = ok ? 0 : errno;
