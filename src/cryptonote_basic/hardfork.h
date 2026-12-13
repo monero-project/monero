@@ -48,13 +48,15 @@ namespace cryptonote
     static const uint64_t DEFAULT_ORIGINAL_VERSION_TILL_HEIGHT = 0; // <= actual height
     static const time_t DEFAULT_FORKED_TIME = 31557600; // a year in seconds
     static const time_t DEFAULT_UPDATE_TIME = 31557600 / 2;
-    static const uint64_t DEFAULT_WINDOW_SIZE = 10080; // supermajority window check length - a week
+    static const uint64_t DEFAULT_WINDOW_SIZE = 10080; // supermajority window check length - two weeks
     static const uint8_t DEFAULT_THRESHOLD_PERCENT = 80;
 
     /**
      * @brief creates a new HardFork object
      *
+     * @param db the blockchain database to read block versions from
      * @param original_version the block version for blocks 0 through to the first fork
+     * @param original_version_till_height blocks at or below this height are treated as original_version
      * @param forked_time the time in seconds before thinking we're forked
      * @param update_time the time in seconds before thinking we need to update
      * @param window_size the size of the window in blocks to consider for version voting
@@ -195,7 +197,7 @@ namespace cryptonote
     /**
      * @brief returns the next version
      *
-     * This is the version which will we fork to next
+     * This is the version which we will fork to next
      */
     uint8_t get_next_version() const;
 
@@ -225,10 +227,6 @@ namespace cryptonote
      * @param earliest_height earliest height at which the version can take effect
      */
     bool get_voting_info(uint8_t version, uint32_t &window, uint32_t &votes, uint32_t &threshold, uint64_t &earliest_height, uint8_t &voting) const;
-
-    /**
-     * @brief returns the size of the voting window in blocks
-     */
 
     /**
      * @brief returns info for all known hard forks
