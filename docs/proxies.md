@@ -72,6 +72,32 @@ examples and other information on the format. The option can only be specified
 once. The restrictions for MitM attacks apply only to the wallet usage, and not
 to the daemon.
 
+#### `--enforce-tor-stream-isolation`
+When the proxy is a Tor socks port, add `--enforce-tor-stream-isolation` to
+keep `--proxy` traffic on its own Tor circuits, apart from other applications
+using the same Tor instance. `monerod` generates random socks5 credentials at
+startup and Tor isolates the streams that use them:
+
+```
+--enforce-tor-stream-isolation --proxy 127.0.0.1:9050
+--enforce-tor-stream-isolation --proxy socks5://127.0.0.1:9050
+```
+
+The option mandates stream isolation, which requires socks5 without user
+credentials:
+- If the proxy does not support username/password authentication (for example
+  it is configured for no authentication only), connections through it are
+  refused and an error is logged once. `monerod` keeps running, without
+  outgoing connections through that proxy.
+- If `socks4` or `socks4a` is specified, or a username/password is included,
+  `monerod` exits with an error.
+- If the socks version is not specified, `socks5` is used instead of `socks4a`,
+  and a warning is logged.
+
+The option applies the same rules to `--tx-proxy tor` (see
+[Tor stream isolation](#tor-stream-isolation) below). Without the option,
+`--proxy` is not isolated.
+
 > When using `--proxy`, inbound connections will be impossible unless the
 > proxy server is somehow setup to forward connections. This setup is a
 > difficult because each outgoing socks connections can have a unique binding
@@ -164,10 +190,29 @@ The second portion of the option (after the first `,` and _optionally_ ending
 in the next `,`) indicates the location of the socks server. The location
 **must** include an IPv4/IPv6 address or hostname and a port. The location can
 optionally include the socks version: `socks4`, `socks4a`, and `socks5` are
-valid. If the socks version is not specified, `socks4a` is assumed.
+valid. If the socks version is not specified, `socks4a` is assumed for `i2p`.
+For `tor`, `socks5` is used and a warning is logged (see
+[Tor stream isolation](#tor-stream-isolation) below).
 
 An optional username and password can also be included. These fields support
 percent-encoding, see [wallet](#wallet) section for more information.
+
+#### Tor stream isolation
+The `tor` network uses stream isolation when possible: `monerod` generates
+random socks5 credentials at startup, so that Tor keeps `--tx-proxy` traffic
+on its own circuits, apart from other applications and from `--proxy` traffic.
+This requires socks5 without user credentials:
+- `tor,127.0.0.1:9050` and `tor,socks5://127.0.0.1:9050` are isolated.
+- If `socks4` or `socks4a` is specified, or a username/password is included,
+  the proxy is used as given, stream isolation is disabled, and a warning is
+  logged.
+- If the proxy does not ask for the generated credentials, the connection is
+  used without stream isolation, and a warning is logged once.
+
+To mandate stream isolation instead, add
+[`--enforce-tor-stream-isolation`](#--enforce-tor-stream-isolation): the
+second case becomes an error at startup, and in the third case the connection
+is refused.
 
 #### The last portion of the option
 After the `host:port` section two options can be specified: the number of max

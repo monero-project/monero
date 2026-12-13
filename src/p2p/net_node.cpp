@@ -36,11 +36,13 @@
 #include <boost/thread/future.hpp>
 #include <boost/utility/string_ref.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <utility>
 #include <tuple>
 
 #include "common/command_line.h"
+#include "crypto/crypto.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_protocol/cryptonote_protocol_defs.h"
 #include "net_node.h"
@@ -162,6 +164,9 @@ namespace nodetool
                                                                                                   " If this option is given the options add-priority-node and seed-node are ignored"};
     const command_line::arg_descriptor<std::vector<std::string> > arg_p2p_seed_node   = {"seed-node", "Connect to a node to retrieve peer addresses, and disconnect"};
     const command_line::arg_descriptor<std::vector<std::string> > arg_tx_proxy = {"tx-proxy", "Send local txes through proxy: <network-type>,[socks5://[user:pass@]]<socks-host:port>[,max_connections][,disable_noise] i.e. \"tor,127.0.0.1:9050,100,disable_noise\""};
+    const command_line::arg_descriptor<bool> arg_enforce_tor_stream_isolation = {
+      "enforce-tor-stream-isolation", "Mandate working Tor stream isolation for --proxy and --tx-proxy tor. Connections are refused if the SOCKS server does not support username/password authentication (e.g. it is configured for no-auth only). The program will fail to start if the proxy is not socks5 or is given user credentials", false
+    };
     const command_line::arg_descriptor<std::vector<std::string> > arg_anonymous_inbound = {"anonymous-inbound", "<hidden-service-address>,<[bind-ip:]port>[,max_connections] i.e. \"x.onion,127.0.0.1:18083,100\""};
     const command_line::arg_descriptor<std::string> arg_i2p_sam = {"i2p-sam", "Use I2P router's SAM bridge for proxying network traffic: <router-ip:sam-port>[,max_out_connections[,max_in_connections]] i.e. \"127.0.0.1:7656,32,0\" (0 disables that direction). Inbound keeps a persistent I2P key in the data directory, and its address is announced to peers"};
     const command_line::arg_descriptor<std::string> arg_ban_list = {"ban-list", "Specify ban list file, one address or subnet per line"};
@@ -185,6 +190,29 @@ namespace nodetool
       "pad-transactions", "Pad relayed transactions to help defend against traffic volume analysis", false
     };
     const command_line::arg_descriptor<uint32_t> arg_max_connections_per_ip = {"max-connections-per-ip", "Maximum number of inbound p2p connections allowed from the same IPv4 address or shared across a public IPv6 /64 subnet", 1};
+
+    bool set_tor_stream_isolation(net::socks::endpoint& proxy, const boost::string_ref uri, const char* option)
+    {
+        // Without a scheme the socks version was not chosen by the user
+        const bool has_scheme = uri.find("://") != boost::string_ref::npos;
+        if (has_scheme && proxy.ver != net::socks::version::v5)
+            return false;
+        if (!proxy.userinfo.user.empty() || !proxy.userinfo.pass.empty())
+            return false;
+
+        if (!has_scheme)
+        {
+            MCWARNING("global", "No socks version given to --" << option << ", defaulting to socks5 to enable Tor stream isolation");
+            proxy.ver = net::socks::version::v5;
+        }
+
+        // Tor SOCKS authentication extension, format 0: the password is the
+        // isolation token. Reusing it within a zone permits circuit sharing
+        // there, while a different token prevents sharing between zones.
+        proxy.userinfo.user = "<torS0X>0";
+        proxy.userinfo.pass = epee::string_tools::pod_to_hex(crypto::rand<crypto::hash>());
+        return true;
+    }
 
     boost::optional<std::vector<proxy>> get_proxies(boost::program_options::variables_map const& vm)
     {
@@ -254,6 +282,20 @@ namespace nodetool
             {
                 MCERROR("global", "Hostname for --" << arg_tx_proxy.name << " resolves to multiple addresses; use an IP address or a hostname with one address");
                 return boost::none;
+            }
+
+            if (proxies.back().zone == epee::net_utils::zone::tor)
+            {
+                const bool enforce = command_line::get_arg(vm, arg_enforce_tor_stream_isolation);
+                if (set_tor_stream_isolation(*endpoint, proxy, arg_tx_proxy.name))
+                    proxies.back().isolation = enforce ? stream_isolation::enforced : stream_isolation::best_effort;
+                else if (enforce)
+                {
+                    MCERROR("global", "--" << arg_enforce_tor_stream_isolation.name << " requires a socks5 --" << arg_tx_proxy.name << " without user credentials, i.e. --" << arg_tx_proxy.name << " tor,socks5://127.0.0.1:9050");
+                    return boost::none;
+                }
+                else
+                    MCWARNING("global", "Tor stream isolation is disabled for --" << arg_tx_proxy.name << " due to unsupported configuration: it requires a socks5 proxy without user credentials");
             }
 
             proxies.back().address = std::move(*endpoint);
@@ -380,7 +422,7 @@ namespace nodetool
     }
 
     boost::optional<boost::asio::ip::tcp::socket>
-    socks_connect_internal(const std::atomic<bool>& stop_signal, boost::asio::io_context& service, const net::socks::endpoint& proxy, const epee::net_utils::network_address& remote)
+    socks_connect_internal(const std::atomic<bool>& stop_signal, boost::asio::io_context& service, const net::socks::endpoint& proxy, const epee::net_utils::network_address& remote, const stream_isolation isolation)
     {
         if (stop_signal)
             return boost::none;
@@ -408,6 +450,8 @@ namespace nodetool
                 boost::asio::ip::tcp::socket{service}, proxy.ver, notify{std::move(socks_promise)}
              );
             close_client.self = client;
+            if (isolation == stream_isolation::enforced)
+                client->require_userpass();
             if (!start_socks(std::move(client), proxy, remote))
                 return boost::none;
         }
@@ -430,11 +474,23 @@ namespace nodetool
             auto result = socks_result.get();
             if (!result.first)
             {
+                if (isolation == stream_isolation::best_effort && !close_client.self->sent_userpass())
+                {
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true))
+                        MCWARNING("global", "Tor stream isolation is not active: socks proxy " << proxy.address << " did not ask for the generated credentials");
+                }
                 close_client.self.reset();
                 return {std::move(result.second)};
             }
 
             MERROR("Failed to make socks connection to " << remote.str() << " (via " << proxy.address << "): " << result.first.message());
+            if (isolation == stream_isolation::enforced && result.first == net::socks::error::userpass_not_selected)
+            {
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true))
+                    MCERROR("global", "Socks proxy " << proxy.address << " does not support username/password authentication, refusing connections through it because of --" << arg_enforce_tor_stream_isolation.name);
+            }
         }
         catch (boost::broken_promise const&)
         {}

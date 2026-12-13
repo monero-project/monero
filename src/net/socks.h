@@ -85,7 +85,8 @@ namespace socks
         auth_failure = 257,
         bad_read,
         bad_write,
-        unexpected_version
+        unexpected_version,
+        userpass_not_selected
     };
 
     /* boost::system::error_code is extended for easier compatibility with
@@ -110,6 +111,8 @@ namespace socks
         std::array<std::uint16_t, 3> buffer_size_;
         std::uint8_t buffer_[1024];
         socks::version ver_;
+        bool require_userpass_;
+        bool sent_userpass_;
 
         /*!
             Only invoked after `*send(...)` function completes or fails.
@@ -152,6 +155,15 @@ namespace socks
 
         //! \return Socks version.
         socks::version socks_version() const noexcept { return ver_; }
+
+        /*! Offer only user/pass authentication to a socks v5 server, and fail
+            with `error::userpass_not_selected` if it selects another method.
+
+            \note Must be called before the `set_connect_command` calls. */
+        void require_userpass() noexcept { require_userpass_ = true; }
+
+        //! \return True if the server accepted user/pass authentication. Valid once `done` is invoked.
+        bool sent_userpass() const noexcept { return sent_userpass_; }
 
         //! \return Contents of first internal buffer
         epee::span<const std::uint8_t> buffer() const noexcept

@@ -280,6 +280,7 @@ namespace nodetool
     command_line::add_arg(desc, arg_p2p_seed_node);
     command_line::add_arg(desc, arg_tx_proxy);
     command_line::add_arg(desc, arg_i2p_sam);
+    command_line::add_arg(desc, arg_enforce_tor_stream_isolation);
     command_line::add_arg(desc, arg_anonymous_inbound);
     command_line::add_arg(desc, arg_ban_list);
     command_line::add_arg(desc, arg_p2p_hide_my_port);
@@ -957,6 +958,7 @@ namespace nodetool
       }
       zone.m_connect = &socks_connect;
       zone.m_proxy_address = std::move(proxy.address);
+      zone.m_proxy_isolation = proxy.isolation;
 
       if (!set_max_out_peers(zone, proxy.max_connections))
         return false;
@@ -1162,13 +1164,26 @@ namespace nodetool
   {
     bool res = handle_command_line(vm);
     CHECK_AND_ASSERT_MES(res, false, "Failed to handle command line");
+    const bool enforce_isolation = command_line::get_arg(vm, arg_enforce_tor_stream_isolation);
+    if (enforce_isolation && proxy.empty())
+    {
+      const auto tor_zone = m_network_zones.find(epee::net_utils::zone::tor);
+      if (tor_zone == m_network_zones.end() || tor_zone->second.m_proxy_isolation == stream_isolation::none)
+        MCWARNING("global", "--" << arg_enforce_tor_stream_isolation.name << " has no effect without --proxy or --" << arg_tx_proxy.name << " tor");
+    }
     if (proxy.size())
     {
-      const auto endpoint = net::socks::endpoint::get(proxy);
+      auto endpoint = net::socks::endpoint::get(proxy);
       CHECK_AND_ASSERT_MES(endpoint, false, "Failed to parse proxy: " << proxy << " - " << endpoint.error().message());
+      if (enforce_isolation && !set_tor_stream_isolation(*endpoint, proxy, "proxy"))
+      {
+        MCERROR("global", "--" << arg_enforce_tor_stream_isolation.name << " requires a socks5 --proxy without user credentials, i.e. --proxy socks5://127.0.0.1:9050");
+        return false;
+      }
       network_zone& public_zone = m_network_zones[epee::net_utils::zone::public_];
       public_zone.m_connect = &socks_connect;
       public_zone.m_proxy_address = *endpoint;
+      public_zone.m_proxy_isolation = enforce_isolation ? stream_isolation::enforced : stream_isolation::none;
       public_zone.m_can_pingback = false;
       m_enable_dns_blocklist &= proxy_dns_leaks_allowed;
     }
@@ -3246,7 +3261,7 @@ namespace nodetool
   boost::optional<p2p_connection_context_t<typename t_payload_net_handler::connection_context>>
   node_server<t_payload_net_handler>::socks_connect(network_zone& zone, const epee::net_utils::network_address& remote, epee::net_utils::ssl_support_t ssl_support)
   {
-    auto result = socks_connect_internal(zone.m_net_server.get_stop_signal(), zone.m_net_server.get_io_context(), zone.m_proxy_address, remote);
+    auto result = socks_connect_internal(zone.m_net_server.get_stop_signal(), zone.m_net_server.get_io_context(), zone.m_proxy_address, remote, zone.m_proxy_isolation);
     if (result) // if no error
     {
       p2p_connection_context context{};

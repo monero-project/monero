@@ -13,7 +13,9 @@ relying on IPv4 for the remainder of messages to make surrounding node attacks
 When the `--proxy` flag is used, `monerod` sends all external traffic via the
 proxy. This includes blockchain syncing, connections to other peers, and update
 checks. However, it treats the proxy as the clearnet zone. It does not connect
-to hidden services over the proxy.
+to hidden services over the proxy. If the proxy is Tor,
+`--enforce-tor-stream-isolation` keeps this traffic on its own Tor circuits
+(see [Tor Stream Isolation](#tor-stream-isolation)).
 
 The `--tx-proxy` flag is used specifically for anonymity networks and
 enables anonymity network mode. If _any_ anonymity network is enabled,
@@ -53,6 +55,40 @@ monerod --proxy 127.0.0.1:9050 --p2p-bind-ip 127.0.0.1
 ```
 
 You can also combine `--proxy` with `--tx-proxy` (see below).
+
+### Tor Stream Isolation
+
+By default Tor may carry the streams of different applications over the same
+circuit. With stream isolation `monerod` connects to the Tor socks port using
+randomly generated SOCKS5 credentials, and Tor keeps streams with different
+credentials on different circuits. The credentials are generated at startup,
+separately for `--proxy` and `--tx-proxy`, so the two do not share circuits
+with each other or with other applications using the same Tor instance.
+
+Stream isolation requires a SOCKS5 proxy without user credentials. It has two
+modes, selected by `--enforce-tor-stream-isolation`:
+
+| | Without the flag | With `--enforce-tor-stream-isolation` |
+|---|---|---|
+| `--proxy` | Not isolated | Isolated |
+| `--tx-proxy tor,...` | Isolated when possible | Isolated |
+| `socks4://`, `socks4a://` or a username/password is given | The proxy is used as given, without isolation, and a warning is logged | `monerod` exits with an error |
+| The proxy does not support username/password authentication | The connection is used without isolation, and a warning is logged once | The connection is refused, and an error is logged once |
+
+A proxy given without a socks version, i.e. `127.0.0.1:9050`, uses SOCKS5
+wherever isolation applies, and a warning is logged.
+
+With the flag, a proxy that does not support username/password authentication
+leaves `monerod` running without outgoing connections through that proxy.
+Check the log for the error if the node has no peers.
+
+The flag checks that the proxy accepted the generated credentials. It cannot
+check that the proxy is Tor, or that Tor isolates by credentials
+(`IsolateSOCKSAuth`, which is on by default).
+
+```bash
+monerod --enforce-tor-stream-isolation --proxy socks5://127.0.0.1:9050 --p2p-bind-ip 127.0.0.1
+```
 
 ### Hidden Services
 
