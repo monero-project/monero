@@ -932,6 +932,15 @@ namespace
       : c.get_block_template(b, address, diffic, height, expected_reward, cumulative_weight, blobdata(), seed_height, seed_hash);
   }
 
+  bool get_test_miner_data(cryptonote::core& c, uint8_t& major_version, uint64_t& min_timestamp)
+  {
+    uint64_t height, median_weight, already_generated_coins;
+    crypto::hash prev_id, seed_hash;
+    difficulty_type diffic;
+    std::vector<tx_block_template_backlog_entry> tx_backlog;
+    return c.get_miner_data(major_version, height, prev_id, seed_hash, diffic, median_weight, already_generated_coins, min_timestamp, tx_backlog);
+  }
+
   block_verification_context handle_test_block(cryptonote::core& c, block b, uint64_t timestamp = 0)
   {
     if (timestamp)
@@ -1132,6 +1141,10 @@ bool gen_block_ts_reorg_first_strict::check_reorg(cryptonote::core& c, size_t ev
   CHECK_TEST_CONDITION(get_block_hash(tip) == c.get_tail_id());
   CHECK_EQ(3, c.get_alternative_blocks_count());
 
+  uint8_t major_version;
+  uint64_t min_timestamp;
+  CHECK_TEST_CONDITION(get_test_miner_data(c, major_version, min_timestamp));
+  CHECK_EQ(min_timestamp, tip.timestamp + 1);
   block b;
   difficulty_type diffic;
   CHECK_TEST_CONDITION(get_test_block_template(c, nullptr, b, diffic));
@@ -1378,3 +1391,110 @@ bool gen_block_ts_template_tip::check_templates(cryptonote::core& c, size_t ev_i
 
   return true;
 }
+
+template<uint64_t height, bool median_chain>
+gen_block_ts_miner_data_base<height, median_chain>::gen_block_ts_miner_data_base()
+{
+  REGISTER_CALLBACK_METHOD(gen_block_ts_miner_data_base, check_miner_data);
+}
+
+template<uint64_t height, bool median_chain>
+bool gen_block_ts_miner_data_base<height, median_chain>::generate(std::vector<test_event_entry>& events) const
+{
+  STRICT_TS_INIT_GENERATE();
+
+  CHECK_AND_ASSERT_MES(median_chain ? make_strict_ts_base_chain(events, generator, blk_last, miner_account, strict_height, true)
+    : make_strict_ts_test_chain(events, generator, blk_last, miner_account, strict_height, 70, blk_last.timestamp + 70 * 2 * DIFFICULTY_TARGET_V2, 2 * DIFFICULTY_TARGET_V2),
+    false, "Failed to make chain");
+
+  DO_CALLBACK(events, "check_miner_data");
+
+  return true;
+}
+
+template<uint64_t height, bool median_chain>
+bool gen_block_ts_miner_data_base<height, median_chain>::check_miner_data(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  DEFINE_TESTS_ERROR_CONTEXT("gen_block_ts_miner_data_base::check_miner_data");
+
+  uint8_t major_version;
+  uint64_t next_height, median_weight, already_generated_coins, min_timestamp;
+  crypto::hash prev_id, seed_hash;
+  difficulty_type diffic;
+  std::vector<tx_block_template_backlog_entry> tx_backlog;
+  CHECK_TEST_CONDITION(c.get_miner_data(major_version, next_height, prev_id, seed_hash, diffic, median_weight, already_generated_coins, min_timestamp, tx_backlog));
+  const uint64_t median = median_timestamp(events, ev_index);
+  const uint64_t parent = boost::get<block>(events[ev_index - 1]).timestamp;
+  CHECK_TEST_CONDITION(major_version == (next_height >= strict_height ? HF_VERSION_STRICT_TIMESTAMPS : HF_VERSION_STRICT_TIMESTAMPS - 1));
+  const uint64_t expected = next_height > strict_height ? parent + 1 : next_height == strict_height ? median - first_strict_ts_slack : median;
+  CHECK_EQ(min_timestamp, expected);
+
+  block b;
+  CHECK_TEST_CONDITION(get_test_block_template(c, nullptr, b, diffic));
+  CHECK_TEST_CONDITION(handle_test_block(c, b, min_timestamp - 1).m_verifivation_failed);
+  const auto notified_min_timestamp = std::make_shared<uint64_t>(0);
+  c.get_blockchain_storage().add_miner_notify([notified_min_timestamp](uint8_t, uint64_t, const crypto::hash&, const crypto::hash&, difficulty_type, uint64_t, uint64_t, uint64_t notified, const std::vector<tx_block_template_backlog_entry>&)
+  {
+    *notified_min_timestamp = notified;
+  });
+  CHECK_TEST_CONDITION(added_to_main_chain(handle_test_block(c, b, min_timestamp)));
+  CHECK_TEST_CONDITION(c.get_miner_data(major_version, next_height, prev_id, seed_hash, diffic, median_weight, already_generated_coins, min_timestamp, tx_backlog));
+  CHECK_EQ(*notified_min_timestamp, min_timestamp);
+
+  return true;
+}
+
+gen_block_ts_miner_data_pop::gen_block_ts_miner_data_pop()
+{
+  REGISTER_CALLBACK_METHOD(gen_block_ts_miner_data_pop, check_pop);
+}
+
+bool gen_block_ts_miner_data_pop::generate(std::vector<test_event_entry>& events) const
+{
+  STRICT_TS_INIT_GENERATE();
+
+  CHECK_AND_ASSERT_MES(make_strict_ts_base_chain(events, generator, blk_last, miner_account, strict_height, true), false, "Failed to make chain");
+  CHECK_AND_ASSERT_MES(make_strict_ts_test_chain(events, generator, blk_last, miner_account, strict_height, 2, time(NULL) + CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT_V17 / 2, 1), false, "Failed to make chain");
+
+  DO_CALLBACK(events, "check_pop");
+
+  return true;
+}
+
+bool gen_block_ts_miner_data_pop::check_pop(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  DEFINE_TESTS_ERROR_CONTEXT("gen_block_ts_miner_data_pop::check_pop");
+
+  uint8_t major_version;
+  uint64_t min_timestamp;
+  CHECK_TEST_CONDITION(get_test_miner_data(c, major_version, min_timestamp));
+  CHECK_EQ(min_timestamp, boost::get<block>(events[ev_index - 1]).timestamp + 1);
+
+  c.get_blockchain_storage().pop_blocks(1, false);
+  CHECK_TEST_CONDITION(get_test_miner_data(c, major_version, min_timestamp));
+  CHECK_EQ(min_timestamp, boost::get<block>(events[ev_index - 2]).timestamp + 1);
+
+  c.get_blockchain_storage().pop_blocks(1, false);
+  CHECK_TEST_CONDITION(get_test_miner_data(c, major_version, min_timestamp));
+  CHECK_TEST_CONDITION(major_version == HF_VERSION_STRICT_TIMESTAMPS);
+  CHECK_EQ(min_timestamp, median_timestamp(events, ev_index - 2) - first_strict_ts_slack);
+
+  c.get_blockchain_storage().pop_blocks(1, false);
+  CHECK_EQ(strict_height - 1, c.get_current_blockchain_height());
+  CHECK_TEST_CONDITION(get_test_miner_data(c, major_version, min_timestamp));
+  CHECK_TEST_CONDITION(major_version == HF_VERSION_STRICT_TIMESTAMPS - 1);
+  CHECK_EQ(min_timestamp, median_timestamp(events, ev_index - 3));
+
+  block b;
+  difficulty_type diffic;
+  CHECK_TEST_CONDITION(get_test_block_template(c, nullptr, b, diffic));
+  CHECK_TEST_CONDITION(b.major_version < HF_VERSION_STRICT_TIMESTAMPS);
+  CHECK_TEST_CONDITION(handle_test_block(c, b, min_timestamp - 1).m_verifivation_failed);
+  CHECK_TEST_CONDITION(added_to_main_chain(handle_test_block(c, b, min_timestamp)));
+
+  return true;
+}
+
+template struct gen_block_ts_miner_data_base<100, true>;
+template struct gen_block_ts_miner_data_base<70, true>;
+template struct gen_block_ts_miner_data_base<2, false>;
