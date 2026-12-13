@@ -390,3 +390,49 @@ TEST(mnemonics, partial_word_tolerance)
     ASSERT_EQ(true, res);
     ASSERT_STREQ(language_name_1.c_str(), "English");
 }
+
+TEST(mnemonics, ill_formed_utf8_word_is_rejected_not_thrown)
+{
+    // the word lookup canonicalises each word, and canonicalising rejects
+    // ill-formed UTF-8 by throwing, so the mnemonic boundary has to turn that
+    // into a plain failure rather than letting it escape to the caller
+    const std::string valid = "velvet lymph giddy number token physics poetry unquoted nibs useful sabotage limits benches lifestyle eden nitrogen anvil fewest avoid batch vials washing fences goat unquoted";
+    static const char *const ill_formed[] = {
+      "\xc0\x80",     // overlong U+0000
+      "\xc1\xbc",     // overlong U+003C
+      "\xe0\x80\xaf", // overlong U+002F
+      "\xed\xa0\x80", // lone surrogate half U+D800
+      "\xe0\x61\x62", // bad continuation byte
+      "\xff",         // not a lead byte
+    };
+
+    crypto::secret_key reference_key;
+    std::string reference_language;
+    ASSERT_TRUE(crypto::ElectrumWords::words_to_bytes(valid, reference_key, reference_language));
+
+    for (const char *word: ill_formed)
+    {
+        std::string seed = valid;
+        seed.replace(0, seed.find(' '), word);
+
+        crypto::secret_key key;
+        std::string language_name;
+        bool decoded = true;
+        ASSERT_NO_THROW(decoded = crypto::ElectrumWords::words_to_bytes(seed, key, language_name))
+          << "word " << epee::string_tools::buff_to_hex_nodelimer(word);
+        ASSERT_FALSE(decoded);
+
+        bool is_polyseed = true;
+        polyseed::data decoded_polyseed(POLYSEED_MONERO);
+        ASSERT_NO_THROW(decoded = crypto::ElectrumWords::words_to_bytes_ex(seed, key, language_name,
+          is_polyseed, decoded_polyseed))
+          << "word " << epee::string_tools::buff_to_hex_nodelimer(word);
+        ASSERT_FALSE(decoded);
+        ASSERT_FALSE(is_polyseed);
+
+        // the same seed with a language hint takes the second lookup path
+        ASSERT_NO_THROW(decoded = crypto::ElectrumWords::words_to_bytes(seed, key, language_name, "English"))
+          << "word " << epee::string_tools::buff_to_hex_nodelimer(word);
+        ASSERT_FALSE(decoded);
+    }
+}

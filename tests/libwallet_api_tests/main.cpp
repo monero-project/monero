@@ -442,6 +442,34 @@ TEST_F(WalletManagerTest, WalletManagerRecoversWallet)
     ASSERT_TRUE(wmgr->closeWallet(wallet2));
 }
 
+TEST_F(WalletManagerTest, WalletManagerRejectsIllFormedUtf8Seed)
+{
+    // the word lookup canonicalises each word, and canonicalising rejects
+    // ill-formed UTF-8 by throwing, so a seed carrying one has to come back as a
+    // wallet with an error status rather than an exception out of recoveryWallet
+    const std::string tail = " lymph giddy number token physics poetry unquoted nibs useful sabotage limits benches lifestyle eden nitrogen anvil fewest avoid batch vials washing fences goat unquoted";
+    const std::vector<std::string> seeds = {
+        std::string("\xc0\x80", 2) + tail,      // overlong U+0000
+        std::string("\xed\xa0\x80", 3) + tail, // lone surrogate half U+D800
+        std::string("\xe0\x61\x62", 3) + tail, // bad continuation byte
+    };
+
+    for (const std::string &seed: seeds)
+    {
+        Utils::deleteWallet(WALLET_NAME);
+        Monero::Wallet *wallet = NULL;
+        ASSERT_NO_THROW(wallet = wmgr->recoveryWallet(WALLET_NAME, WALLET_PASS, seed, WALLET_NETWORK_TYPE, 0));
+        ASSERT_TRUE(wallet != NULL);
+        int status = Monero::Wallet::Status_Ok;
+        std::string error_string;
+        wallet->statusWithErrorString(status, error_string);
+        ASSERT_TRUE(status == Monero::Wallet::Status_Error);
+        ASSERT_FALSE(error_string.empty());
+        // nothing was generated, so there is no wallet to store on the way out
+        ASSERT_TRUE(wmgr->closeWallet(wallet, false));
+    }
+}
+
 TEST_F(WalletManagerTest, WalletManagerStoresPasswordOfWalletRecoveredFromSeed)
 {
     Monero::Wallet * wallet1 = wmgr->createWallet(WALLET_NAME, WALLET_PASS, WALLET_LANG, Monero::NetworkType::MAINNET);

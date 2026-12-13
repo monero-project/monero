@@ -343,7 +343,18 @@ namespace crypto
         memwipe(matched_indices.data(), matched_indices.size() * sizeof(matched_indices[0]));});
       Language::Base *language;
       const std::string *language_hint = expected_language.empty() ? NULL : &expected_language;
-      if (!find_seed_language(seed, has_checksum, matched_indices, &language, language_hint))
+      bool language_found = false;
+      try
+      {
+        // looking a word up canonicalises it, which throws on ill-formed UTF-8
+        language_found = find_seed_language(seed, has_checksum, matched_indices, &language, language_hint);
+      }
+      catch (const std::exception &e)
+      {
+        MERROR("Invalid seed: " << e.what());
+        return false;
+      }
+      if (!language_found)
       {
         if (expected_language.empty())
           MERROR("Invalid seed: language not found");
