@@ -185,7 +185,7 @@ namespace cryptonote {
     // usual slow check
     boost::multiprecision::uint512_t hashVal = 0;
 #ifdef FORCE_FULL_128_BITS
-    for(int i = 0; i < 4; i++) { // highest word is zero
+    for(int i = 0; i < 4; i++) { // include highest word
 #else
     for(int i = 1; i < 4; i++) { // highest word is zero
 #endif
