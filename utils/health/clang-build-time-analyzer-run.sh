@@ -28,6 +28,8 @@
 # STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+set -eo pipefail
+
 # ClangBuildAnalyzer is able to analyze the aggregate build time of particular headers.
 
 DIR_THIS="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
@@ -62,12 +64,12 @@ cmake ../.. \
 -DBUILD_TESTS=ON
 
 make clean 				# Clean up, so that the trace can be regenerated from scratch
-$PROG_PATH --start $DIR_MONITORED	# Start monitoring
+"$PROG_PATH" --start "$DIR_MONITORED"	# Start monitoring
 time make 				# Build
 #time make easylogging			# Quick testing: build a single target
-$PROG_PATH --stop $DIR_MONITORED $TRACE	# Stop and output to trace file
-$PROG_PATH --analyze $TRACE | tee $RESULT # Analyze the trace, and store it in a readable format
-gzip -f $TRACE # Zip the trace, because it's huge. -f overwrites the previously generated trace
+"$PROG_PATH" --stop "$DIR_MONITORED" "$TRACE"	# Stop and output to trace file
+"$PROG_PATH" --analyze "$TRACE" | tee "$RESULT" # Analyze the trace, and store it in a readable format
+gzip -f "$TRACE" # Zip the trace, because it's huge. -f overwrites the previously generated trace
 
 echo ""
 echo "Readable result stored in: $DIR_BUILD/$RESULT"
