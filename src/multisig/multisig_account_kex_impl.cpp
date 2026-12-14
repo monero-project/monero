@@ -388,7 +388,7 @@ namespace multisig
   * brief: evaluate_multisig_kex_round_msgs - Evaluate pubkeys from a kex round in order to prepare for the next round.
   *    - Sanitizes input msgs.
   *    - Require uniqueness in: 'exclude_pubkeys'.
-  *    - Requires each input pubkey be recommended by 'num_recommendations = expected_round' msg signers.
+  *    - Requires at least 'expected_round' recommendations per input pubkey, or one for an incomplete signer set.
   *      - For a final multisig key to be truly 'M-of-N', each of the private key's components must be
   *        shared by (N - M + 1) signers.
   *    - Requires that msgs are signed by only keys in 'signers'.
@@ -397,6 +397,7 @@ namespace multisig
   *        with the local account.
   *    - Requires that 'exclude_pubkeys' has [num_signers - 1 CHOOSE (expected_round - 1)] pubkeys.
   *      - These should be derivations the local account has corresponding to round 'expected_round'.
+  *    - Requires [num_signers - 1 CHOOSE expected_round] distinct pubkeys after excluding local keys.
   * param: base_pubkey - multisig account's base public key
   * param: expected_round - expected kex round of input messages
   * param: signers - expected participants in multisig kex
@@ -435,7 +436,7 @@ namespace multisig
     // evaluate pubkeys collected
     std::unordered_map<crypto::public_key, std::unordered_set<crypto::public_key>> origin_pubkeys_map;  //map: [origin: [pubkeys]]
 
-    // 1. each pubkey should be recommended by a precise number of signers
+    // 1. each pubkey must have enough recommendations for this round
     const std::size_t num_recommendations_per_pubkey_required{
         incomplete_signer_set
         ? 1
@@ -444,7 +445,6 @@ namespace multisig
 
     for (const auto &pubkey_and_origins : pubkey_origins_map)
     {
-      // expected amount = round_num
       // With each successive round, pubkeys are shared by incrementally larger groups,
       //  starting at 1 in round 1 (i.e. the local multisig key to start kex with).
       CHECK_AND_ASSERT_THROW_MES(pubkey_and_origins.second.size() >= num_recommendations_per_pubkey_required,
@@ -505,7 +505,12 @@ namespace multisig
         "Multisig kex message with unexpected signer encountered.");
     }
 
-    // note: above tests implicitly detect if the total number of recommended keys is correct or not
+    // Even with an incomplete signer set, fewer than 'round' other signers can be absent,
+    // so every group of size 'round' excluding the local account still has a representative.
+    const std::uint64_t expected_distinct_pubkeys = tools::combinations_count(round, signers.size() - 1);
+    CHECK_AND_ASSERT_THROW_MES(pubkey_origins_map.size() == expected_distinct_pubkeys,
+      "Unexpected number of distinct multisig keys recommended in this round.");
+
     return pubkey_origins_map;
   }
   //----------------------------------------------------------------------------------------------------------------------
@@ -746,6 +751,10 @@ namespace multisig
     else if (m_kex_rounds_complete + 1 == kex_rounds_required)
     {
       // finished with main kex rounds (have set of msgs to complete address)
+
+      const std::uint64_t expected_key_shares = tools::combinations_count(kex_rounds_required, m_signers.size());
+      CHECK_AND_ASSERT_THROW_MES(result_keys_to_origins_map.size() + m_multisig_privkeys.size() == expected_key_shares,
+        "Unexpected number of multisig key shares for the final spend key.");
 
       // when 'completing the final round', result keys are other signers' shares of the final key
       std::vector<crypto::public_key> result_keys;
