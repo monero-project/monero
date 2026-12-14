@@ -702,7 +702,7 @@ static bool serve(const boost::string_ref uri, const boost::string_ref body, con
 class fake_http_client : public epee::net_utils::http::abstract_http_client
 {
 public:
-  void set_server(std::string, std::string, boost::optional<epee::net_utils::http::login>, epee::net_utils::ssl_options_t) override {}
+  void set_server(std::string, std::string, std::optional<epee::net_utils::http::login>, epee::net_utils::ssl_options_t) override {}
   void set_auto_connect(bool) override {}
   bool connect(std::chrono::milliseconds) override { return true; }
   bool disconnect() override { return true; }
@@ -759,7 +759,7 @@ BEGIN_INIT_SIMPLE_FUZZER()
   crypto::secret_key spendkey;
   epee::string_tools::hex_to_pod(spendkey_hex, spendkey);
 
-  wallet->init("", boost::none, "", 0, true, epee::net_utils::ssl_support_t::e_ssl_support_disabled);
+  wallet->init("", std::nullopt, "", 0, true, epee::net_utils::ssl_support_t::e_ssl_support_disabled);
   wallet->set_subaddress_lookahead(2, 3);
   wallet->generate("", "", spendkey, true, false);
   // Scan every block regardless of its timestamp.
