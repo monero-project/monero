@@ -1035,19 +1035,28 @@ namespace net_utils
     guard.unlock();
     static_cast<shared_state&>(connection_basic::get_state()).after_init_connection(connection<T>::shared_from_this());
     guard.lock();
-    m_state.protocol.wait_init = false;
+    const bool running = m_state.status == status_t::RUNNING;
+    if (running)
+      m_state.protocol.wait_init = false;
+    else {
+      // Teardown can close the socket during a composed write. Release the initialization guard on the socket strand.
+      auto self = connection<T>::shared_from_this();
+      boost::asio::post(m_strand, [this, self] {
+        std::lock_guard<std::mutex> guard(m_state.lock);
+        m_state.protocol.wait_init = false;
+        state_status_check();
+      });
+    }
     m_state.protocol.initialized = true;
     // Copy before reading starts. After that, handlers on other threads may write the context.
     if (context_out)
       *context_out = get_context();
+    if (!running)
+      return true;
     // Account for this connection in the RPC limits without extending its timer.
-    if (m_state.status == status_t::RUNNING && m_connection_type == e_connection_type_RPC)
+    if (m_connection_type == e_connection_type_RPC)
       start_timer(duration_t{}, true);
-    if (m_state.status == status_t::INTERRUPTED)
-      on_interrupted();
-    else if (m_state.status == status_t::TERMINATING)
-      on_terminating();
-    else if (!is_income || !m_state.ssl.enabled)
+    if (!is_income || !m_state.ssl.enabled)
     {
       if (initial_data.empty()) start_read();
       else
@@ -1248,11 +1257,15 @@ namespace net_utils
       get_protocol_handler().handle_qued_callback();
       CATCH_ENTRY_SWALLOW_EX("m_handler.handle_qued_callback");
       std::lock_guard<std::mutex> guard(m_state.lock);
-      --m_state.protocol.wait_callback;
-      if (m_state.status == status_t::INTERRUPTED)
-        on_interrupted();
-      else if (m_state.status == status_t::TERMINATING)
-        on_terminating();
+      if (m_state.status == status_t::RUNNING)
+        --m_state.protocol.wait_callback;
+      else {
+        boost::asio::post(m_strand, [this, self] {
+          std::lock_guard<std::mutex> guard(m_state.lock);
+          --m_state.protocol.wait_callback;
+          state_status_check();
+        });
+      }
     });
     return true;
   }
