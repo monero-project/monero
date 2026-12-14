@@ -1664,18 +1664,15 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
 
   if (from_block)
   {
-    //build alternative subchain, front -> mainchain, back -> alternative head
-    //block is not related with head of main chain
-    //first of all - look in alternative chains container
     alt_block_weights parent_weights;
-    const bool parent_in_main = m_db->block_exists(*from_block);
+    uint64_t parent_height;
+    const bool parent_in_main = m_db->block_exists(*from_block, &parent_height);
     if (!parent_in_main && !m_db->get_alt_block_weights(*from_block, parent_weights))
     {
       MERROR("Unknown from block");
       return false;
     }
 
-    //we have new block in alternative chain
     std::list<block_extended_info> alt_chain;
     block_verification_context bvc = {};
     std::vector<uint64_t> timestamps;
@@ -1684,10 +1681,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
 
     if (parent_in_main)
     {
-      cryptonote::block prev_block;
-      CHECK_AND_ASSERT_MES(get_block_by_hash(*from_block, prev_block), false, "From block not found"); // TODO
-      uint64_t from_block_height = cryptonote::get_block_height(prev_block);
-      height = from_block_height + 1;
+      height = parent_height + 1;
       if (m_hardfork->get_current_version() >= RX_BLOCK_VERSION)
       {
         uint64_t next_height;
@@ -1721,8 +1715,6 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     b.minor_version = m_hardfork->get_ideal_version();
     b.prev_id = *from_block;
 
-    // Use the current median for the main chain tip; otherwise retain the
-    // existing parent-weight approximation.
     if (parent_in_main)
     {
       median_weight = *from_block == get_tail_id()
@@ -1732,7 +1724,9 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     }
     else
     {
-      median_weight = parent_weights.weight - parent_weights.weight / 20;
+      median_weight = b.major_version >= HF_VERSION_EFFECTIVE_SHORT_TERM_MEDIAN_IN_PENALTY
+        ? parent_weights.next_limit / 2
+        : parent_weights.weight - parent_weights.weight / 20;
       already_generated_coins = alt_chain.back().already_generated_coins;
     }
 
