@@ -26,26 +26,12 @@
 # STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-find_package(Threads REQUIRED)
+monero_embed_file(monero_sublicenses sublicenses.txt.in)
+monero_add_library(monero_license monero_license.cpp monero_license.h parse.h generated_monero_sublicenses.c)
+target_include_directories(monero_license PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>")
 
-vtk_encode_string(INPUT sublicenses.txt.in
-  NAME monero_sublicenses
-  SOURCE_OUTPUT MONERO_SUBLICENSE_SOURCE
-  BINARY
-  NUL_TERMINATE)
-
-set(monero_licenses_sources
-  monero_license.cpp
-  ${MONERO_SUBLICENSE_SOURCE})
-
-monero_find_all_headers(monero_license_headers "${CMAKE_CURRENT_SOURCE_DIR}")
-
-monero_add_library(monero_license
-  SOURCES
-    ${monero_licenses_sources}
-    ${monero_license_headers})
-
-target_link_libraries(monero_license
-  PRIVATE
-    Threads::Threads
-  )
+# Size the index from the catalog and update it when entries are added or removed.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sublicenses.txt.in")
+file(STRINGS sublicenses.txt.in separators REGEX "^%+$")
+list(LENGTH separators license_count)
+target_compile_definitions(obj_monero_license PRIVATE MONERO_LICENSE_COUNT=${license_count})
