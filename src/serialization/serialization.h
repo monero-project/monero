@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -50,8 +50,6 @@
 #include <boost/type_traits/integral_constant.hpp>
 #include <boost/mpl/bool.hpp>
 
-#include "common/va_args.h"
-
 /*! \struct is_blob_type / is_blob_forced
  *
  * \brief descriptors for dispatching serialize: whether to take byte-wise copy/store to type
@@ -97,10 +95,10 @@ inline bool do_serialize(Archive &ar, bool &v)
 }
 template <class Archive, class T, typename... Args>
 inline auto do_serialize(Archive &ar, T &v, Args&&... args)
-  -> decltype(do_serialize_object(ar, v, args...), true)
+  -> decltype(do_serialize_object(ar, v, std::forward<Args>(args)...), true)
 {
   ar.begin_object();
-  const bool r = do_serialize_object(ar, v, args...);
+  const bool r = do_serialize_object(ar, v, std::forward<Args>(args)...);
   ar.end_object();
   return r && ar.good();
 }
@@ -191,9 +189,9 @@ inline auto do_serialize(Archive &ar, T &v, Args&&... args)
  * VARINT_FIELD_F(). Otherwise, this macro is similar to
  * BEGIN_SERIALIZE_OBJECT(), as you should list only field serializations.
  */
-#define BEGIN_SERIALIZE_OBJECT_FN(stype)           \
+#define BEGIN_SERIALIZE_OBJECT_FN(stype, ...)      \
   template <bool W, template <bool> class Archive> \
-  bool do_serialize_object(Archive<W> &ar, stype &v) {
+  bool do_serialize_object(Archive<W> &ar, stype &v, ##__VA_ARGS__) {
 
 /*! \macro RESERVE_VECTOR_SERIALIZATION. `min_wire` must be the minimum bytes
  * each element takes on the wire.
@@ -227,11 +225,11 @@ inline auto do_serialize(Archive &ar, T &v, Args&&... args)
  *
  * \brief tags the field with the variable name and then serializes it
  */
-#define FIELD(f)					\
-  do {							\
-    ar.tag(#f);						\
-    bool r = do_serialize(ar, f);			\
-    if (!r || !ar.good()) return false;			\
+#define FIELD(f, ...)                            \
+  do {                                           \
+    ar.tag(#f);                                  \
+    bool r = do_serialize(ar, f, ##__VA_ARGS__); \
+    if (!r || !ar.good()) return false;          \
   } while(0);
 
 /*! \macro FIELD_F(f)
@@ -298,15 +296,30 @@ inline auto do_serialize(Archive &ar, T &v, Args&&... args)
     if (!ar.good()) return false;		\
   } while(0);
 
+/*! \macro OPTIONAL_VERSION_FIELD(v, versioned)
+ */
+#define OPTIONAL_VERSION_FIELD(v, versioned) \
+  uint32_t version = v;                      \
+  if (versioned)                             \
+  {                                          \
+    do {                                     \
+      ar.tag("version");                     \
+      ar.serialize_varint(version);          \
+      if (!ar.good()) return false;          \
+    } while(0);                              \
+  }                                          \
+  else                                       \
+    version = 0;
+
 /*! \macro CONTAINER_FIELD_CAPPED(f, c)
  *
  * \brief tags the field with the variable name and then serializes it
  */
-#define CONTAINER_FIELD_CAPPED(f, c)					\
-  do {							\
-    ar.tag(#f);						\
-    bool r = do_serialize(ar, f, c);			\
-    if (!r || !ar.good()) return false;			\
+#define CONTAINER_FIELD_CAPPED(f, c)        \
+  do {                                      \
+    ar.tag(#f);                             \
+    bool r = do_serialize_capped(ar, f, c); \
+    if (!r || !ar.good()) return false;     \
   } while(0);
 
 namespace serialization {
@@ -378,10 +391,10 @@ namespace serialization {
    *
    * \brief serializes \a v into \a ar
    */
-  template <class Archive, class T>
-  inline bool serialize(Archive &ar, T &v)
+  template <class Archive, class T, typename... Args>
+  inline bool serialize(Archive &ar, T &v, Args&&... args)
   {
-    bool r = do_serialize(ar, v);
+    bool r = do_serialize(ar, v, std::forward<Args>(args)...);
     return r && check_stream_state(ar, false);
   }
 
