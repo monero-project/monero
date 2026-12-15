@@ -168,6 +168,20 @@ target_link_libraries(p2p-peerlist_fuzz_tests
 set_property(TARGET p2p-peerlist_fuzz_tests
   PROPERTY
     FOLDER "tests")
+
+monero_add_minimal_executable(fcmp-pp-verify_fuzz_tests fcmp-pp-verify.cpp fuzzer.cpp)
+target_link_libraries(fcmp-pp-verify_fuzz_tests
+  PRIVATE
+    fcmp_pp
+    ringct_basic
+    serialization
+    common
+    ${CMAKE_THREAD_LIBS_INIT}
+    ${EXTRA_LIBRARIES}
+    $ENV{LIB_FUZZING_ENGINE})
+set_property(TARGET fcmp-pp-verify_fuzz_tests
+  PROPERTY
+    FOLDER "tests")
 endif()
 
 monero_add_minimal_executable(block_fuzz_tests block.cpp fuzzer.cpp)
@@ -510,3 +524,5 @@ target_link_libraries(multisig-info_fuzz_tests
 set_property(TARGET multisig-info_fuzz_tests
   PROPERTY
     FOLDER "tests")
+
+
