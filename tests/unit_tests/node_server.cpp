@@ -381,6 +381,8 @@ namespace
   {
     cryptonote::blockchain_storage storage;
     size_t handled_txs = 0;
+    cryptonote::relay_method incoming_method = cryptonote::relay_method::none;
+    bool incoming_relayed = false;
     std::vector<bool> tx_results;
     bool known_top = false;
 
@@ -420,12 +422,14 @@ namespace
 
     cryptonote::blockchain_storage& get_blockchain_storage() { return storage; }
     bool handle_incoming_tx(const cryptonote::blobdata&, cryptonote::transaction&, crypto::hash&,
-        cryptonote::tx_verification_context& tvc, cryptonote::relay_method method, bool)
+        cryptonote::tx_verification_context& tvc, cryptonote::relay_method method, bool relayed)
     {
       const size_t index = handled_txs++;
+      incoming_method = method;
+      incoming_relayed = relayed;
       if (index >= tx_results.size() || !tx_results[index])
         return false;
-      tvc.m_relay = method;
+      tvc.m_relay = method == cryptonote::relay_method::forward ? cryptonote::relay_method::none : method;
       return true;
     }
   };
@@ -607,6 +611,54 @@ namespace
       EXPECT_EQ(endpoint.notifications.back().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>().t, inventory.t);
     }
   };
+}
+
+TEST_F(tx_relay_protocol_test, transaction_ingress_zone_and_direction)
+{
+  using cryptonote::relay_method;
+  const epee::net_utils::network_address addresses[] = {
+    net::tor_address::unknown(),
+    net::i2p_address::unknown(),
+    MAKE_IPV4_ADDRESS_PORT(192, 0, 2, 1, 18080)
+  };
+  core.tx_results = {true};
+  cryptonote::NOTIFY_NEW_TRANSACTIONS::request request{};
+  request.txs = {cryptonote::tx_to_blob(cryptonote::transaction{})};
+
+  for (const auto& address : addresses)
+  {
+    const bool is_public = address.get_zone() == epee::net_utils::zone::public_;
+    for (const bool incoming : {false, true})
+    {
+      static_cast<epee::net_utils::connection_context_base&>(context) =
+          epee::net_utils::connection_context_base{context.m_connection_id, address, incoming, false};
+      for (const bool fluff : {false, true})
+      {
+        SCOPED_TRACE(::testing::Message() << address.str() << ", incoming=" << incoming << ", fluff=" << fluff);
+        core.handled_txs = 0;
+        endpoint.relays.clear();
+        request.dandelionpp_fluff = fluff;
+        ASSERT_EQ(notify<cryptonote::NOTIFY_NEW_TRANSACTIONS>(request, context), 1);
+        ASSERT_EQ(endpoint.dropped, 0u);
+        ASSERT_EQ(endpoint.relays.size(), is_public ? 1u : 0u);
+        if (!is_public && !incoming)
+        {
+          EXPECT_EQ(core.handled_txs, 0u);
+          continue;
+        }
+
+        ASSERT_EQ(core.handled_txs, 1u);
+        EXPECT_TRUE(core.incoming_relayed);
+        if (is_public)
+        {
+          EXPECT_EQ(core.incoming_method, fluff ? relay_method::fluff : relay_method::stem);
+          EXPECT_EQ(endpoint.relays.front().method, core.incoming_method);
+        }
+        else
+          EXPECT_EQ(core.incoming_method, relay_method::forward);
+      }
+    }
+  }
 }
 
 TEST_F(tx_relay_protocol_test, rejects_transaction_before_parsing_next_blob)

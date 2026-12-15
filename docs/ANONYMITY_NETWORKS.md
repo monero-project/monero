@@ -26,6 +26,15 @@ network. The transaction will not be broadcast unless an anonymity connection
 is made or until `monerod` is shutdown and restarted with only public
 connections enabled.
 
+Transactions over Tor/I2P are sent only on outbound connections and accepted
+only on inbound connections. When forwarding a transaction to the public
+network, `monerod` ignores the sender's fluff flag and uses Dandelion++ relay
+after a randomized delay.
+
+With `disable_noise`, `monerod` sends ordinary transaction messages without
+cover traffic or the noise channel's size limit. The receiving peer still
+applies the forwarding delay.
+
 Anonymity networks can also be used with `monero-wallet-cli` and
 `monero-wallet-rpc` - the wallets will connect to a daemon through a proxy. The
 daemon must provide a hidden service for the RPC itself, which is separate from
@@ -279,11 +288,9 @@ be used by an ISP to link a user to a transaction.
 #### Mitigation
 
 Run `monerod` as often as possible to conceal when transactions are being sent.
-Future versions will also have peers that first receive a transaction over an
-anonymity network delay the broadcast to public peers by a randomized amount.
-This will not completely mitigate a user who syncs up sends then quits, in
-part because this rule is not enforceable, so this mitigation strategy is
-simply a best effort attempt.
+The sender cannot enforce the receiving peer's forwarding delay. Even with
+the delay, syncing only to send a transaction and then quitting can reveal
+when you sent it.
 
 ### Active Bandwidth Shaping
 

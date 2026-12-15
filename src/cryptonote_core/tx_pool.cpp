@@ -662,6 +662,7 @@ namespace cryptonote
       td.last_relayed_time = (include_sensitive_data && !meta.dandelionpp_stem) ? meta.last_relayed_time : 0;
       td.relayed = meta.relayed;
       td.do_not_relay = meta.do_not_relay;
+      td.visible = meta.matches(relay_category::legacy);
       td.double_spend_seen = meta.double_spend_seen;
       td.pruned = meta.pruned;
       td.prunable_hash = meta.prunable_hash;
@@ -1062,10 +1063,11 @@ namespace cryptonote
           meta.relayed = true;
 
           if (meta.dandelionpp_stem)
-          {
             meta.last_relayed_time = std::chrono::system_clock::to_time_t(now + embargo_duration());
+
+          // A late local send callback must preserve the existing forwarding deadline.
+          if (meta.dandelionpp_stem || meta.is_forwarding)
             next_relay = std::min(next_relay, meta.last_relayed_time);
-          }
           else
             meta.last_relayed_time = std::chrono::system_clock::to_time_t(now);
 

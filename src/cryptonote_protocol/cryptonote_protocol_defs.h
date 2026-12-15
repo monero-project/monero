@@ -223,6 +223,9 @@ namespace cryptonote
       for(auto tx_blob_it = request.txs.begin(); tx_blob_it!=request.txs.end(); ++tx_blob_it)
         bytes += tools::get_varint_data(tx_blob_it->size()).size() + tx_blob_it->size();
 
+      if (!request.dandelionpp_fluff)
+        bytes += 20; // key length, "dandelionpp_fluff", type and bool
+
       // stuff some dummy bytes in to stay safe from traffic volume analysis
       static constexpr const size_t granularity = 1024;
       size_t padding = granularity - bytes % granularity;
