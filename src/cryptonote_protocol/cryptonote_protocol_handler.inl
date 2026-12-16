@@ -2728,8 +2728,7 @@ skip:
           goto page_done;
 
         const uint64_t first_block_height = context.next_needed_height();
-        // Check every candidate: reserve_span may skip an already-requested prefix.
-        const bool sync_pruned_blocks = can_sync_pruned_blocks(first_block_height, context.needed_objects().size());
+        const auto needed = context.needed_objects();
         const auto first_parent = first_block_height ? context.get_expected_hash(first_block_height - 1) : boost::none;
         if (limit && first_parent && first_block_height != limit->chain_height)
         {
@@ -2737,7 +2736,33 @@ skip:
           limit->first_block_connects = m_core.have_block(*first_parent, &where) &&
               (where == HAVE_BLOCK_ALT_CHAIN || (first_block_height < limit->chain_height && where == HAVE_BLOCK_MAIN_CHAIN));
         }
-        span = m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address, sync_pruned_blocks, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height, context.needed_objects(), boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        const auto reserve = [&](size_t count, bool pruned) {
+          return m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address,
+              pruned, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height,
+              {needed.data(), count}, boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        };
+        // Check every candidate: reserve_span may skip an already-requested prefix.
+        const bool page_eligible = can_sync_pruned_blocks(first_block_height, needed.size());
+        // A full reservation could skip to the peer's next stripe or assume its tip is unpruned.
+        // Try the eligible prefix first if any part of the page lies outside the peer's stripe.
+        if (!page_eligible && needed.size() > 1 && can_sync_pruned_blocks(first_block_height, 1) &&
+            tools::get_next_pruned_block_height(first_block_height, CRYPTONOTE_MAX_BLOCK_NUMBER,
+                context.m_pruning_seed) < first_block_height + needed.size())
+        {
+          // Check only the additional blocks to avoid rescanning weights for the known prefix.
+          size_t eligible = 1, ineligible = needed.size();
+          while (ineligible - eligible > 1)
+          {
+            const size_t extra = (ineligible - eligible) / 2;
+            if (can_sync_pruned_blocks(first_block_height + eligible, extra))
+              eligible += extra;
+            else
+              ineligible = eligible + extra;
+          }
+          span = reserve(eligible, true);
+        }
+        if (!span.second)
+          span = reserve(needed.size(), page_eligible);
         MDEBUG(context << " span from " << first_block_height << ": " << span.first << "/" << span.second);
         if (span.second > 0)
         {
