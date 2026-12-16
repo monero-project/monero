@@ -44,6 +44,8 @@
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/member.hpp>
+#include <chrono>
+#include <optional>
 
 #include "misc_log_ex.h"
 #include "string_tools.h"
@@ -53,35 +55,36 @@
 
 struct tx_request
 {
+    using clock = std::chrono::steady_clock;
+
     /*const*/ boost::uuids::uuid peer_id;
     /*const*/ crypto::hash tx_hash;
 
     uint64_t nonce = 0;
     bool in_flight = false;
     bool processing = false;
-    std::chrono::steady_clock::time_point last_action_timestamp;
+    clock::time_point last_action_timestamp;
+    std::optional<clock::time_point> next_backup;
 
     tx_request(const boost::uuids::uuid& _peer_id,
         const crypto::hash& _tx_hash,
-        const uint64_t _nonce,
-        const bool _in_flight):
+        const clock::time_point now):
             peer_id(_peer_id),
             tx_hash(_tx_hash),
-            nonce(_nonce),
-            last_action_timestamp(std::chrono::steady_clock::now()),
-            in_flight(_in_flight)
+            last_action_timestamp(now)
     {}
 
 public:
-    void fly(const uint64_t _nonce) noexcept {
+    void fly(const uint64_t _nonce, const clock::time_point now, std::optional<clock::time_point> next) noexcept {
         nonce = _nonce;
         in_flight = true;
-        last_action_timestamp = std::chrono::steady_clock::now();
+        next_backup = next;
+        last_action_timestamp = now;
     }
 
-    void start_processing() noexcept {
+    void start_processing(const clock::time_point now) noexcept {
         processing = true;
-        last_action_timestamp = std::chrono::steady_clock::now();
+        last_action_timestamp = now;
     }
 };
 
@@ -97,7 +100,7 @@ typedef multi_index_container<
     indexed_by<
         // Index 0: by peer_id - all requests for a peer
         hashed_non_unique<member<tx_request, boost::uuids::uuid, &tx_request::peer_id>>,
-        // Index 1: by (tx_hash, in_flight) - look up the active request without scanning queued peers
+        // Index 1: by (tx_hash, in_flight) - find active requests without scanning queued peers
         hashed_non_unique<composite_key<tx_request,
             member<tx_request, crypto::hash, &tx_request::tx_hash>,
             member<tx_request, bool, &tx_request::in_flight>

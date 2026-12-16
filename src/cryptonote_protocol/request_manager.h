@@ -39,17 +39,22 @@
 
 #include <atomic>
 #include <boost/functional/hash.hpp>
+#include <boost/multi_index/ranked_index.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_hash.hpp>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
-#include <shared_mutex>
+#include <utility>
 
 class request_manager {
 
 private:
+  using clock = tx_request::clock;
+  const std::function<clock::time_point()> m_now;
   request_container m_requested_txs;
   mutable std::recursive_mutex m_mutex;
 
@@ -57,6 +62,23 @@ private:
   const int64_t m_request_timeout;
   const std::size_t m_max_queued_per_peer;
   const int64_t m_queued_timeout;
+
+  // Keep failed sources separate from queued work so omissions free capacity.
+  // Ranking by connection and time lets us count and evict in logarithmic time.
+  struct omission
+  {
+    boost::uuids::uuid peer;
+    crypto::hash hash;
+    clock::time_point when;
+  };
+  using omitted_peer = member<omission, boost::uuids::uuid, &omission::peer>;
+  using omitted_hash = member<omission, crypto::hash, &omission::hash>;
+  multi_index_container<omission, indexed_by<
+    hashed_unique<composite_key<omission, omitted_peer, omitted_hash>>,
+    hashed_non_unique<omitted_hash>,
+    boost::multi_index::ranked_non_unique<composite_key<omission, omitted_peer,
+      member<omission, clock::time_point, &omission::when>>>
+  >> m_omissions;
 
   request_manager(const request_manager &) = delete;
   request_manager &operator=(const request_manager &) = delete;
@@ -89,10 +111,9 @@ public:
   request_manager(const std::size_t max_in_flight,
       const int64_t request_timeout = P2P_DEFAULT_REQUEST_TIMEOUT,
       const std::size_t max_queued_per_peer = std::numeric_limits<std::size_t>::max(),
-      const int64_t queued_timeout = std::numeric_limits<int64_t>::max())
-    : m_requested_txs(),
-      m_mutex(),
-      m_connection_stats(),
+      const int64_t queued_timeout = std::numeric_limits<int64_t>::max(),
+      std::function<clock::time_point()> now = [] { return clock::now(); })
+    : m_now(std::move(now)),
       m_max_in_flight(max_in_flight),
       m_request_timeout(request_timeout),
       m_max_queued_per_peer(max_queued_per_peer),
@@ -107,11 +128,10 @@ public:
   // Returns the set of peers to drop because they've missed too many requests
   std::unordered_set<boost::uuids::uuid> remove_stale_requests();
 
-  // Return the tx_request_t object that should be immediately sent over the wire
-  // The function internally adds all passed tx_hashes to the request manager queue for the
-  // given peer, but may only need to request some of them.
+  // Queue announced hashes and return the batch eligible to send now.
+  // is_income describes the candidate connection, including for backup requests.
   tx_request_t enqueue_requests(const std::vector<crypto::hash> &tx_hashes, const boost::uuids::uuid &id,
-      bool allow_flight = true);
+      bool allow_flight = true, bool is_income = false);
 
   // Remove all queued and in-flight requests for this transaction, returning whether any were found.
   bool remove_request(const crypto::hash &tx_hash);
@@ -124,8 +144,8 @@ public:
   // Call on every exit after start_processing_txs succeeds.
   bool finish_processing_txs(const boost::uuids::uuid &peer_id, uint64_t nonce);
 
-  // Return the tx_request_t object that should be immediately sent over the wire
-  tx_request_t fly_available_requests(const boost::uuids::uuid &peer_id);
+  // Apply the same scheduling rules when waking a connection with queued requests.
+  tx_request_t fly_available_requests(const boost::uuids::uuid &peer_id, bool is_income = false);
 
 private:
   // Bump the tx request nonce for that peer
@@ -139,8 +159,10 @@ private:
   // Called under m_mutex. Returns true if this timeout warrants dropping the peer.
   bool record_round(const boost::uuids::uuid &peer_id, uint64_t nonce, bool timed_out);
 
-  // Return true if *any* peer has the provided tx hash request in flight
-  bool request_is_in_flight(const crypto::hash &tx_hash) const;
+  // Called under m_mutex with capacity on the candidate connection.
+  void try_fly(const tx_request &request, tx_request_t &batch, bool is_income, clock::time_point now);
+
+  void remember_omission(const tx_request &request, clock::time_point now);
 };
 
 #endif // CRYPTONOTE_PROTOCOL_REQUEST_MANAGER_H

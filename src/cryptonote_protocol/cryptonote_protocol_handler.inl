@@ -264,7 +264,7 @@ namespace cryptonote
     if (request_txs &&
         context.m_state == cryptonote_connection_context::state_normal && is_synchronized())
     {
-      auto tx_req = m_request_manager.fly_available_requests(context.m_connection_id);
+      auto tx_req = m_request_manager.fly_available_requests(context.m_connection_id, context.m_is_income);
       send_txs_request(context, std::move(tx_req));
     }
 
@@ -959,7 +959,7 @@ namespace cryptonote
 
     // Queue missing hashes and request them when the connection is ready.
     auto txs_req = m_request_manager.enqueue_requests(missing_tx_hashes, context.m_connection_id,
-        context.m_state == cryptonote_connection_context::state_normal);
+        context.m_state == cryptonote_connection_context::state_normal, context.m_is_income);
     this->send_txs_request(context, std::move(txs_req));
     if (req_removed)
       this->fly_available_requests_in_queue();
