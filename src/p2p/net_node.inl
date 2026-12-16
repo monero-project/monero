@@ -2704,7 +2704,8 @@ namespace nodetool
     network_zone& zone = m_network_zones.at(zone_type);
 
     //will add self to peerlist if in same zone as outgoing later in this function
-    const bool outgoing_to_same_zone = !context.m_is_income && zone.get_our_address().get_zone() == zone_type;
+    const auto our_address = zone.get_our_address();
+    const bool outgoing_to_same_zone = !context.m_is_income && our_address.get_zone() == zone_type;
     const uint32_t max_peerlist_size = P2P_DEFAULT_PEERS_IN_HANDSHAKE - (outgoing_to_same_zone ? 1 : 0);
 
     std::vector<peerlist_entry> local_peerlist_new;
@@ -2721,7 +2722,6 @@ namespace nodetool
     response. */
     //only include out peers we did not already send
     rsp.local_peerlist_new.reserve(local_peerlist_new.size() + 1);
-    const auto our_address = zone.get_our_address();
     for (auto &pe: local_peerlist_new)
     {
       if (zone_type != epee::net_utils::zone::public_ && pe.adr.is_same_host(our_address))

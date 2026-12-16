@@ -412,6 +412,18 @@ TEST(node_server, timed_sync_does_not_send_anonymous_address_without_another_pee
   auto response = invoke_timed_sync(remote_address, empty_context);
   EXPECT_TRUE(response.local_peerlist_new.empty());
 
+  nodetool::peerlist_entry other_peer{};
+  other_peer.adr = other_address;
+  other_peer.id = 2;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
+  response = invoke_timed_sync(remote_address, empty_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 2u);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 1);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr == other_address; }), 1);
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer));
+
   nodetool::peerlist_entry remote_peer{};
   remote_peer.adr = epee::net_utils::network_address{
     MONERO_UNWRAP(net::tor_address::make("zpv4fa3szgel7vf6jdjeugizdclq2vzkelscs2bhbgnlldzzggcen3ad.onion", 28080))};
@@ -425,9 +437,6 @@ TEST(node_server, timed_sync_does_not_send_anonymous_address_without_another_pee
     [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 0);
 
   ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(remote_peer));
-  nodetool::peerlist_entry other_peer{};
-  other_peer.adr = other_address;
-  other_peer.id = 2;
   ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
   context_t sent_context;
   sent_context.sent_addresses.insert(other_address);
