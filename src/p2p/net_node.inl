@@ -2717,23 +2717,31 @@ namespace nodetool
     do not know the address of the connecting peer. This is relayed to them,
     iff the node has setup an inbound hidden service.
 
-    \note Insert into `local_peerlist_new` so that it is only sent once like
-      the other peers. */
-    if(outgoing_to_same_zone)
-    {
-      local_peerlist_new.insert(
-        local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), local_peerlist_new.size()),
-        peerlist_entry{zone.get_our_address(), zone.m_config.m_peer_id, 0}
-      );
-    }
-
+    Only add our anonymous address when another peer is already in the
+    response. */
     //only include out peers we did not already send
-    rsp.local_peerlist_new.reserve(local_peerlist_new.size());
+    rsp.local_peerlist_new.reserve(local_peerlist_new.size() + 1);
+    const auto our_address = zone.get_our_address();
     for (auto &pe: local_peerlist_new)
     {
+      if (zone_type != epee::net_utils::zone::public_ && pe.adr.is_same_host(our_address))
+        continue;
       if (!context.sent_addresses.insert(pe.adr).second)
         continue;
       rsp.local_peerlist_new.push_back(std::move(pe));
+    }
+
+    const auto is_other_peer = [&context](const peerlist_entry& peer) {
+      return !peer.adr.is_same_host(context.m_remote_address);
+    };
+    if (outgoing_to_same_zone &&
+        std::any_of(rsp.local_peerlist_new.begin(), rsp.local_peerlist_new.end(), is_other_peer) &&
+        context.sent_addresses.insert(our_address).second)
+    {
+      rsp.local_peerlist_new.insert(
+        rsp.local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), rsp.local_peerlist_new.size()),
+        peerlist_entry{our_address, zone.m_config.m_peer_id, 0}
+      );
     }
     m_payload_handler.get_payload_sync_data(rsp.payload_data);
 
