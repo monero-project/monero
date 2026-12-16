@@ -2706,6 +2706,8 @@ namespace nodetool
     //will add self to peerlist if in same zone as outgoing later in this function
     const auto our_address = zone.get_our_address();
     const bool outgoing_to_same_zone = !context.m_is_income && our_address.get_zone() == zone_type;
+    const bool delay_our_address = outgoing_to_same_zone &&
+      zone_type != epee::net_utils::zone::public_ && !m_payload_handler.is_synchronized();
     const uint32_t max_peerlist_size = P2P_DEFAULT_PEERS_IN_HANDSHAKE - (outgoing_to_same_zone ? 1 : 0);
 
     std::vector<peerlist_entry> local_peerlist_new;
@@ -2719,22 +2721,30 @@ namespace nodetool
     iff the node has setup an inbound hidden service.
 
     Only add our anonymous address when another peer is already in the
-    response. */
+    response. While unsynchronized, keep one eligible peer unadvertised so it
+    can be sent together with our address after synchronization. */
     //only include out peers we did not already send
     rsp.local_peerlist_new.reserve(local_peerlist_new.size() + 1);
+    bool held_back_peer = false;
     for (auto &pe: local_peerlist_new)
     {
       if (zone_type != epee::net_utils::zone::public_ && pe.adr.is_same_host(our_address))
         continue;
-      if (!context.sent_addresses.insert(pe.adr).second)
+      if (context.sent_addresses.find(pe.adr) != context.sent_addresses.end())
         continue;
+      if (delay_our_address && !held_back_peer && !pe.adr.is_same_host(context.m_remote_address))
+      {
+        held_back_peer = true;
+        continue;
+      }
+      context.sent_addresses.insert(pe.adr);
       rsp.local_peerlist_new.push_back(std::move(pe));
     }
 
     const auto is_other_peer = [&context](const peerlist_entry& peer) {
       return !peer.adr.is_same_host(context.m_remote_address);
     };
-    if (outgoing_to_same_zone &&
+    if (outgoing_to_same_zone && !delay_our_address &&
         std::any_of(rsp.local_peerlist_new.begin(), rsp.local_peerlist_new.end(), is_other_peer) &&
         context.sent_addresses.insert(our_address).second)
     {

@@ -98,9 +98,24 @@ public:
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
   bool get_short_chain_history(std::list<crypto::hash>& ids, uint64_t& current_height) const { return true; }
-  bool have_block(const crypto::hash& id, int *where = NULL) const {return false;}
-  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const {return false;}
-  void get_blockchain_top(uint64_t& height, crypto::hash& top_id)const{height=0;top_id=crypto::null_hash;}
+  bool have_sync_top = false;
+  crypto::hash sync_top = crypto::null_hash;
+  bool have_block(const crypto::hash& id, int *where = NULL) const
+  {
+    if (have_sync_top && id == sync_top)
+    {
+      if (where)
+        *where = HAVE_BLOCK_MAIN_CHAIN;
+      return true;
+    }
+    return false;
+  }
+  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const {return have_block(id, where);}
+  void get_blockchain_top(uint64_t& height, crypto::hash& top_id) const
+  {
+    height = 0;
+    top_id = have_sync_top ? sync_top : crypto::null_hash;
+  }
   bool handle_incoming_tx(const cryptonote::blobdata& tx_blob, cryptonote::transaction& tx, crypto::hash& txid, cryptonote::tx_verification_context& tvc, cryptonote::relay_method tx_relay, bool relayed) { return true; }
   bool handle_single_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *b, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, bool update_miner_blocktemplate = true) { return true; }
@@ -392,6 +407,8 @@ TEST(node_server, timed_sync_does_not_send_anonymous_address_without_another_pee
     MONERO_UNWRAP(net::tor_address::make("zpv4fa3szgel7vf6jdjeugizdclq2vzkelscs2bhbgnlldzzggcen3ad.onion", 18080))};
   const auto other_address = epee::net_utils::network_address{
     MONERO_UNWRAP(net::tor_address::make("zbjkbsxc5munw3qusl7j2hpcmikhqocdf4pqhnhtpzw5nt5jrmofptid.onion", 18080))};
+  const auto other_address2 = epee::net_utils::network_address{
+    MONERO_UNWRAP(net::tor_address::make("plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion", 18080))};
   zone.set_our_address(our_address);
 
   auto invoke_timed_sync = [&](const epee::net_utils::network_address& remote, context_t& context) {
@@ -416,13 +433,34 @@ TEST(node_server, timed_sync_does_not_send_anonymous_address_without_another_pee
   other_peer.adr = other_address;
   other_peer.id = 2;
   ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer));
+  nodetool::peerlist_entry other_peer2{};
+  other_peer2.adr = other_address2;
+  other_peer2.id = 4;
+  ASSERT_TRUE(zone.m_peerlist.append_with_peer_white(other_peer2));
+  response = invoke_timed_sync(remote_address, empty_context);
+  ASSERT_EQ(response.local_peerlist_new.size(), 1u);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 0);
+  EXPECT_EQ(empty_context.sent_addresses.count(our_address), 0u);
+  EXPECT_EQ(empty_context.sent_addresses.count(other_address) + empty_context.sent_addresses.count(other_address2), 1u);
+
+  pr_core.have_sync_top = true;
+  pr_core.sync_top.data[0] = 4;
+  cryptonote::CORE_SYNC_DATA sync_data{};
+  sync_data.current_height = 1;
+  sync_data.top_id = pr_core.sync_top;
+  cryptonote::cryptonote_connection_context sync_context;
+  static_cast<epee::net_utils::connection_context_base&>(sync_context) =
+    epee::net_utils::connection_context_base{boost::uuids::uuid{}, remote_address, false, false};
+  sync_context.set_state_normal();
+  ASSERT_TRUE(cprotocol.process_payload_sync_data(sync_data, sync_context, true));
   response = invoke_timed_sync(remote_address, empty_context);
   ASSERT_EQ(response.local_peerlist_new.size(), 2u);
   EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
     [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 1);
-  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
-    [&](const auto& peer) { return peer.adr == other_address; }), 1);
+  EXPECT_EQ(empty_context.sent_addresses.count(other_address) + empty_context.sent_addresses.count(other_address2), 2u);
   ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer));
+  ASSERT_TRUE(zone.m_peerlist.remove_from_peer_white(other_peer2));
 
   nodetool::peerlist_entry remote_peer{};
   remote_peer.adr = epee::net_utils::network_address{
@@ -2340,6 +2378,7 @@ TEST(node_server, race_condition)
     using block_queue_t = cryptonote::block_queue;
     using stripes_t = std::pair<uint32_t, uint32_t>;
     using byte_stream_t = epee::byte_stream;
+    bool is_synchronized() const { return true; }
     struct core_events_t: cryptonote::i_core_events {
       uint64_t get_current_blockchain_height() const override { return {}; }
       bool is_synchronized() const override { return {}; }
