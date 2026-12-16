@@ -3360,17 +3360,46 @@ TEST(cryptonote_protocol_handler, pruned_sync_full_span_can_enter_unpruned_tip)
   EXPECT_EQ(fixture.p2p.drops, 0u);
 }
 
-TEST(cryptonote_protocol_handler, pruned_sync_requests_eligible_pruned_span)
+TEST(cryptonote_protocol_handler, pruned_sync_respects_local_stripe_near_peer_tip)
 {
   pruning_test_fixture fixture;
+  const uint64_t boundary = 2023424; // First block on stripe 7.
+  fixture.core.current_height = boundary - 1;
+  fixture.core.pruning_seed = tools::make_pruning_seed(7, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  fixture.peer.m_pruning_seed = tools::make_pruning_seed(8, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  fixture.peer.m_remote_blockchain_height = fixture.core.target_height = boundary + HASH_OF_HASHES_STEP;
   ASSERT_TRUE(fixture.init());
-  ASSERT_TRUE(fixture.receive_chain(fixture.peer));
+
+  // A peer still syncing may only have pruned data even near its own tip.
+  ASSERT_TRUE(fixture.receive_chain(fixture.peer, HASH_OF_HASHES_STEP + 1));
   ASSERT_EQ(fixture.p2p.requests.size(), 1u);
   const auto& request = fixture.p2p.requests.front().second;
   EXPECT_TRUE(request.prune);
-  ASSERT_FALSE(request.blocks.empty());
-  EXPECT_EQ(request.blocks.front(), pruning_test_hash(fixture.core.current_height));
+  ASSERT_EQ(request.blocks.size(), 1u);
+  EXPECT_EQ(request.blocks.front(), pruning_test_hash(boundary - 1));
   EXPECT_EQ(fixture.p2p.drops, 0u);
+}
+
+TEST(cryptonote_protocol_handler, pruned_sync_keeps_checkpoint_tip_unpruned)
+{
+  for (const bool inside_tip : {false, true})
+  {
+    SCOPED_TRACE(inside_tip);
+    pruning_test_fixture fixture;
+    // The peer is far ahead, but the last requested block is just before or at the local cutoff.
+    const uint64_t end = fixture.core.current_height + 2;
+    fixture.core.checkpoint_end = end + CRYPTONOTE_PRUNING_TIP_BLOCKS - (inside_tip ? 1 : 0);
+    fixture.core.weights_end = end;
+    fixture.peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.init());
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer, 2));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    const auto& request = fixture.p2p.requests.front().second;
+    ASSERT_EQ(request.blocks.size(), 2u);
+    EXPECT_EQ(request.blocks.back(), pruning_test_hash(end - 1));
+    EXPECT_EQ(request.prune, !inside_tip);
+    EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
 }
 
 TEST(cryptonote_protocol_handler, pruned_sync_page_crosses_checkpoint_cutoff)
@@ -3381,8 +3410,8 @@ TEST(cryptonote_protocol_handler, pruned_sync_page_crosses_checkpoint_cutoff)
   {
     SCOPED_TRACE(prefix);
     pruning_test_fixture fixture;
-    const uint64_t cutoff = boundary - HASH_OF_HASHES_STEP;
-    fixture.core.checkpoint_end = cutoff;
+    fixture.core.checkpoint_end = boundary + CRYPTONOTE_PRUNING_STRIPE_SIZE;
+    const uint64_t cutoff = fixture.core.checkpoint_end - CRYPTONOTE_PRUNING_TIP_BLOCKS;
     fixture.core.current_height = cutoff - prefix;
     fixture.second_peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
     ASSERT_TRUE(fixture.init());
@@ -3414,7 +3443,7 @@ TEST(cryptonote_protocol_handler, pruned_sync_rechecks_after_requested_prefix)
     pruning_test_fixture fixture;
     fixture.core.current_height = boundary - BLOCKS_SYNCHRONIZING_DEFAULT_COUNT;
     if (limit_checkpoints)
-      fixture.core.checkpoint_end = boundary;
+      fixture.core.checkpoint_end = boundary + CRYPTONOTE_PRUNING_TIP_BLOCKS;
     else
       fixture.core.weights_end = boundary;
     fixture.peer.m_pruning_seed = fixture.second_peer.m_pruning_seed =
@@ -3424,6 +3453,7 @@ TEST(cryptonote_protocol_handler, pruned_sync_rechecks_after_requested_prefix)
     // Skipping reserved blocks must not bypass the checkpoint/weight boundary.
     ASSERT_TRUE(fixture.receive_chain(fixture.peer, BLOCKS_SYNCHRONIZING_DEFAULT_COUNT));
     ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    ASSERT_TRUE(fixture.p2p.requests.front().second.prune);
     ASSERT_TRUE(fixture.handler.get_block_queue().requested(pruning_test_hash(boundary - 1), boundary - 1));
     ASSERT_TRUE(fixture.receive_chain(fixture.second_peer, 2 * BLOCKS_SYNCHRONIZING_DEFAULT_COUNT));
 
