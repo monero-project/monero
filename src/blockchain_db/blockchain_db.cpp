@@ -640,7 +640,7 @@ void BlockchainDB::reset_stats()
 {
   num_calls = 0;
   time_blk_hash = 0;
-  time_tx_exists = 0;
+  time_tx_exists.store(0, std::memory_order_relaxed);
   time_add_block1 = 0;
   time_add_transaction = 0;
   time_grow_tree = 0;
@@ -656,7 +656,7 @@ void BlockchainDB::show_stats()
     << ENDL
     << "time_blk_hash: " << time_blk_hash << "ms"
     << ENDL
-    << "time_tx_exists: " << time_tx_exists << "ms"
+    << "time_tx_exists: " << time_tx_exists.load(std::memory_order_relaxed) << "ms"
     << ENDL
     << "time_add_block1: " << time_add_block1 << "ms"
     << ENDL
