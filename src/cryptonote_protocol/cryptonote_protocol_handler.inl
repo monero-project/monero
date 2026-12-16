@@ -2728,8 +2728,7 @@ skip:
           goto page_done;
 
         const uint64_t first_block_height = context.next_needed_height();
-        // Check every candidate: reserve_span may skip an already-requested prefix.
-        const bool sync_pruned_blocks = can_sync_pruned_blocks(first_block_height, context.needed_objects().size());
+        const auto needed = context.needed_objects();
         const auto first_parent = first_block_height ? context.get_expected_hash(first_block_height - 1) : boost::none;
         if (limit && first_parent && first_block_height != limit->chain_height)
         {
@@ -2737,7 +2736,29 @@ skip:
           limit->first_block_connects = m_core.have_block(*first_parent, &where) &&
               (where == HAVE_BLOCK_ALT_CHAIN || (first_block_height < limit->chain_height && where == HAVE_BLOCK_MAIN_CHAIN));
         }
-        span = m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address, sync_pruned_blocks, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height, context.needed_objects(), boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        const auto reserve = [&](size_t count, bool pruned) {
+          return m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address,
+              pruned, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height,
+              {needed.data(), count}, boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        };
+        // Check every candidate: reserve_span may skip an already-requested prefix.
+        const bool sync_pruned_blocks = can_sync_pruned_blocks(first_block_height, needed.size());
+        span = reserve(needed.size(), sync_pruned_blocks);
+        if (!span.second && !sync_pruned_blocks && needed.size() > 1 && can_sync_pruned_blocks(first_block_height, 1))
+        {
+          // A page crossing the cutoff may still have a prefix this peer can serve pruned.
+          // Check only the additional blocks to avoid rescanning weights for the known prefix.
+          size_t eligible = 1, ineligible = needed.size();
+          while (ineligible - eligible > 1)
+          {
+            const size_t extra = (ineligible - eligible) / 2;
+            if (can_sync_pruned_blocks(first_block_height + eligible, extra))
+              eligible += extra;
+            else
+              ineligible = eligible + extra;
+          }
+          span = reserve(eligible, true);
+        }
         MDEBUG(context << " span from " << first_block_height << ": " << span.first << "/" << span.second);
         if (span.second > 0)
         {

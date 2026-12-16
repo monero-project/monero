@@ -3348,6 +3348,36 @@ TEST(cryptonote_protocol_handler, pruned_sync_requests_eligible_pruned_span)
   EXPECT_EQ(fixture.p2p.drops, 0u);
 }
 
+TEST(cryptonote_protocol_handler, pruned_sync_page_crosses_checkpoint_cutoff)
+{
+  const size_t count = BLOCKS_SYNCHRONIZING_DEFAULT_COUNT;
+  for (size_t prefix = 1; prefix < count; ++prefix)
+  {
+    SCOPED_TRACE(prefix);
+    pruning_test_fixture fixture;
+    const uint64_t cutoff = fixture.core.current_height + prefix;
+    fixture.core.checkpoint_end = cutoff;
+    fixture.second_peer.m_pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    ASSERT_TRUE(fixture.init());
+
+    // The first peer can only serve the pruned prefix. The second can serve the full suffix.
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer, count));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    const auto& first = fixture.p2p.requests.front().second;
+    EXPECT_TRUE(first.prune);
+    ASSERT_EQ(first.blocks.size(), prefix);
+    EXPECT_EQ(first.blocks.back(), pruning_test_hash(cutoff - 1));
+
+    ASSERT_TRUE(fixture.receive_chain(fixture.second_peer, count));
+    ASSERT_EQ(fixture.p2p.requests.size(), 2u);
+    const auto& second = fixture.p2p.requests.back().second;
+    EXPECT_FALSE(second.prune);
+    ASSERT_EQ(second.blocks.size(), count - prefix);
+    EXPECT_EQ(second.blocks.front(), pruning_test_hash(cutoff));
+    EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
+}
+
 TEST(cryptonote_protocol_handler, pruned_sync_rechecks_after_requested_prefix)
 {
   const uint64_t boundary = 2023424; // First block on stripe 7.
