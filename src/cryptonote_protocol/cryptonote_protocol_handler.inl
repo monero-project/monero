@@ -2324,7 +2324,10 @@ skip:
   {
     if (!m_sync_pruned_blocks || nblocks == 0 || nblocks - 1 > std::numeric_limits<uint64_t>::max() - first_block_height)
       return false;
-    if (!m_core.is_within_compiled_block_hash_area(first_block_height + nblocks - 1))
+    // Keep the last CRYPTONOTE_PRUNING_TIP_BLOCKS of the compiled range in full regardless of peer height.
+    const uint64_t last_block_height = first_block_height + (nblocks - 1);
+    if (last_block_height > std::numeric_limits<uint64_t>::max() - CRYPTONOTE_PRUNING_TIP_BLOCKS ||
+        !m_core.is_within_compiled_block_hash_area(last_block_height + CRYPTONOTE_PRUNING_TIP_BLOCKS))
       return false;
     if (m_core.get_blockchain_pruning_seed() == 0)
       return false;
