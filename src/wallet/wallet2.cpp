@@ -1294,6 +1294,7 @@ wallet2::wallet2(network_type nettype, uint64_t kdf_rounds, bool unattended, std
   m_upper_transaction_weight_limit(0),
   m_run(true),
   m_stopped(false),
+  m_stop_generation(0),
   m_callback(0),
   m_trusted_daemon(false),
   m_nettype(nettype),
@@ -3403,6 +3404,7 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
   req.requested_info = (first && !m_background_syncing) ? COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_AND_POOL : COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_ONLY;
   bool r = false;
   std::optional<std::chrono::seconds> retry_after;
+  const uint64_t stop_generation = m_stop_generation.load(std::memory_order_relaxed);
   uint64_t query_generation = 0;
   uint64_t query_request_id = 0;
   {
@@ -3416,7 +3418,7 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
     retry_after = get_daemon_retry_after(response);
   }
   if (retry_after)
-    wait_for_daemon_retry(*retry_after, true, retry_deadline);
+    wait_for_daemon_retry(*retry_after, true, stop_generation, retry_deadline);
   {
     const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
     THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
@@ -3456,7 +3458,7 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
 
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::wait_for_daemon_retry(std::chrono::seconds retry_after, bool cancel_on_stop, std::chrono::steady_clock::time_point retry_deadline)
+void wallet2::wait_for_daemon_retry(std::chrono::seconds retry_after, bool cancel_on_stop, uint64_t stop_generation, std::chrono::steady_clock::time_point retry_deadline)
 {
   if (retry_after.count() == 0)
     return;
@@ -3467,7 +3469,9 @@ void wallet2::wait_for_daemon_retry(std::chrono::seconds retry_after, bool cance
   const auto deadline = std::min(now + retry_after, retry_deadline);
   MINFO("Daemon returned HTTP 503 for block synchronization; retrying in " <<
     std::chrono::duration_cast<std::chrono::seconds>(deadline - now).count() << " seconds");
-  while (!m_stopped.load(std::memory_order_relaxed) && (!cancel_on_stop || m_run.load(std::memory_order_relaxed)))
+  while (!m_stopped.load(std::memory_order_relaxed) &&
+      m_stop_generation.load(std::memory_order_relaxed) == stop_generation &&
+      (!cancel_on_stop || m_run.load(std::memory_order_relaxed)))
   {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline)
@@ -4035,6 +4039,7 @@ void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, 
     uint64_t query_generation = 0;
     uint64_t query_request_id = 0;
     const bool cancel_on_stop = refresh_running();
+    const uint64_t stop_generation = m_stop_generation.load(std::memory_order_relaxed);
     const auto retry_deadline = std::chrono::steady_clock::now() + MAX_DAEMON_RETRY_BUDGET;
     for (size_t attempt = 0; ; ++attempt)
     {
@@ -4047,10 +4052,12 @@ void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, 
         r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout, "POST", &response);
         retry_after = get_daemon_retry_after(response);
       }
-      if (!retry_after || attempt >= 2 || m_stopped.load(std::memory_order_relaxed) || (cancel_on_stop && !refresh_running()))
+      if (!retry_after || attempt >= 2 || m_stopped.load(std::memory_order_relaxed) ||
+          m_stop_generation.load(std::memory_order_relaxed) != stop_generation || (cancel_on_stop && !refresh_running()))
         break;
-      wait_for_daemon_retry(*retry_after, cancel_on_stop, retry_deadline);
-      if (m_stopped.load(std::memory_order_relaxed) || (cancel_on_stop && !refresh_running()))
+      wait_for_daemon_retry(*retry_after, cancel_on_stop, stop_generation, retry_deadline);
+      if (m_stopped.load(std::memory_order_relaxed) ||
+          m_stop_generation.load(std::memory_order_relaxed) != stop_generation || (cancel_on_stop && !refresh_running()))
         break;
     }
     {
