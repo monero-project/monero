@@ -366,6 +366,11 @@ namespace nodetool
   template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::is_host_limit(const epee::net_utils::network_address &address)
   {
+    // Ignore inbound anonymous connections until we can relay transactions.
+    if (address.get_zone() != epee::net_utils::zone::public_ &&
+        !m_payload_handler.is_synchronized())
+      return true;
+
     const network_zone& zone = m_network_zones.at(address.get_zone());
     if (zone.m_current_number_of_in_peers >= zone.m_config.m_net_config.max_in_connection_count) // in peers limit
     {
