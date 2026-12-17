@@ -937,6 +937,9 @@ namespace cryptonote
       return 1;
     }
 
+    // Remember the peer's inventory independently of our pool and any fetches.
+    m_p2p->on_tx_pool_hash(context, arg.t);
+
     // Create a list to hold transaction hashes missing in our local tx pool.
     std::vector<crypto::hash> missing_tx_hashes;
     missing_tx_hashes.reserve(arg.t.size());

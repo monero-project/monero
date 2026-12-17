@@ -467,9 +467,16 @@ namespace
     };
     std::vector<notification> notifications;
     std::vector<relay> relays;
+    std::vector<std::pair<boost::uuids::uuid, std::vector<crypto::hash>>> inventories;
     std::vector<std::pair<context_type*, uint32_t>> connections;
     std::vector<boost::uuids::uuid> callbacks;
     size_t dropped = 0;
+
+    void on_tx_pool_hash(const epee::net_utils::connection_context_base& context,
+        const std::vector<crypto::hash>& hashes) override
+    {
+      inventories.emplace_back(context.m_connection_id, hashes);
+    }
 
     epee::net_utils::zone send_txs(std::vector<cryptonote::blobdata> txs,
         std::vector<crypto::hash>&& hashes, epee::net_utils::zone origin,
@@ -1941,6 +1948,7 @@ TEST(cryptonote_protocol_handler, race_condition)
     virtual zone_t send_txs(blobs_t, hashes_t&&, const zone_t, const uuid_t&, relay_t) override {
       return {};
     }
+    virtual void on_tx_pool_hash(const contexts::basic&, const hashes_t&) override {}
     virtual bans::subnets get_blocked_subnets() override {
       return {};
     }
@@ -2842,6 +2850,7 @@ TEST_F(tx_relay_protocol_test, inventory_before_handshake_is_ignored)
   context.m_remote_blockchain_height = 2;
   context.m_state = context_type::state_before_handshake;
   ASSERT_EQ(notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, context), 1);
+  EXPECT_TRUE(endpoint.inventories.empty());
   EXPECT_TRUE(endpoint.notifications.empty());
 
   context.set_state_normal();
@@ -2882,6 +2891,7 @@ TEST_F(tx_relay_protocol_test, inventory_from_far_ahead_is_ignored)
   context.m_remote_blockchain_height = core.get_current_blockchain_height() + 3;
   context.m_state = context_type::state_synchronizing;
   ASSERT_EQ(notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, context), 1);
+  EXPECT_TRUE(endpoint.inventories.empty());
   EXPECT_TRUE(endpoint.notifications.empty());
 
   context.m_remote_blockchain_height = core.get_current_blockchain_height();
@@ -3261,6 +3271,35 @@ TEST_F(tx_relay_protocol_test, stem_receipt_preserves_queued_public_request)
   EXPECT_EQ(inventory.t, endpoint.notifications.front().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>().t);
 }
 
+TEST_F(tx_relay_protocol_test, queued_retry_does_not_reveal_stem_transactions)
+{
+  const crypto::hash stem{1}, unknown{2};
+  core.pool_txs.emplace(stem, std::make_pair(cryptonote::blobdata("held transaction"), cryptonote::relay_method::stem));
+  cryptonote::NOTIFY_TX_POOL_HASH::request inventory{};
+  inventory.t = {stem, unknown};
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, context));
+  ASSERT_EQ(1u, endpoint.notifications.size());
+  const auto first = endpoint.notifications.front().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>();
+  ASSERT_EQ(inventory.t, first.t);
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, other_context));
+  ASSERT_EQ(1u, endpoint.notifications.size());
+
+  // Both peers advertised these hashes, even though only one was asked for them.
+  ASSERT_EQ(2u, endpoint.inventories.size());
+  EXPECT_EQ(std::make_pair(context.m_connection_id, inventory.t), endpoint.inventories[0]);
+  EXPECT_EQ(std::make_pair(other_context.m_connection_id, inventory.t), endpoint.inventories[1]);
+
+  cryptonote::NOTIFY_NEW_TRANSACTIONS::request response{};
+  response.dandelionpp_fluff = true;
+  response.nonce = first.n;
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_NEW_TRANSACTIONS>(response, context));
+  drain_callbacks();
+  ASSERT_EQ(2u, endpoint.notifications.size());
+  EXPECT_EQ(other_context.m_connection_id, endpoint.notifications.back().peer);
+  const auto retry = endpoint.notifications.back().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>();
+  EXPECT_TRUE(std::is_permutation(first.t.begin(), first.t.end(), retry.t.begin(), retry.t.end()));
+}
+
 TEST_F(tx_relay_protocol_test, inventory_does_not_reveal_private_transactions)
 {
   const cryptonote::relay_method methods[] = {
@@ -3282,10 +3321,13 @@ TEST_F(tx_relay_protocol_test, inventory_does_not_reveal_private_transactions)
       const crypto::hash unknown{id++};
       core.pool_txs.emplace(held, std::make_pair(cryptonote::blobdata("held transaction"), method));
       endpoint.notifications.clear();
+      endpoint.inventories.clear();
       context.m_state = state;
       cryptonote::NOTIFY_TX_POOL_HASH::request inventory{};
       inventory.t = {held, unknown};
       ASSERT_EQ(1, notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, context));
+      ASSERT_EQ(1u, endpoint.inventories.size());
+      EXPECT_EQ(std::make_pair(context.m_connection_id, inventory.t), endpoint.inventories.front());
       if (state != context_type::state_normal)
       {
         EXPECT_TRUE(endpoint.notifications.empty());

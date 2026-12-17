@@ -31,11 +31,16 @@
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/multi_index/member.hpp>
+#include <boost/multi_index/ordered_index.hpp>
+#include <boost/multi_index_container.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/asio/bind_executor.hpp>
+#include <algorithm>
 #include <chrono>
 #include <deque>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -264,6 +269,46 @@ namespace levin
 
   namespace detail
   {
+    // Accessed only on the zone strand. Keep exact hashes so unrelated
+    // transactions are never suppressed by a false positive.
+    class advertised_txs
+    {
+      using clock = std::chrono::steady_clock;
+      static constexpr std::chrono::minutes lifetime{5}; // first normal re-relay interval
+      struct entry
+      {
+        crypto::hash hash;
+        clock::time_point when;
+      };
+      boost::multi_index_container<entry, boost::multi_index::indexed_by<
+        boost::multi_index::ordered_unique<boost::multi_index::member<entry, crypto::hash, &entry::hash>>,
+        boost::multi_index::ordered_non_unique<boost::multi_index::member<entry, clock::time_point, &entry::when>>
+      >> entries;
+
+    public:
+      static constexpr std::size_t capacity = 4096;
+
+      void remember(const std::vector<crypto::hash>& hashes)
+      {
+        const auto now = clock::now();
+        auto& by_time = entries.get<1>();
+        for (const auto& hash : hashes)
+        {
+          const auto result = entries.insert(entry{hash, now});
+          if (!result.second)
+            entries.modify(result.first, [now](entry& e) { e.when = now; });
+          else if (entries.size() > capacity)
+            by_time.erase(by_time.begin());
+        }
+      }
+
+      bool contains(const crypto::hash& hash, clock::time_point now) const
+      {
+        const auto it = entries.find(hash);
+        return it != entries.end() && now - it->when < lifetime;
+      }
+    };
+
     struct zone
     {
       explicit zone(boost::asio::io_context& io_service, std::shared_ptr<connections> p2p, epee::byte_slice noise_in, epee::net_utils::zone zone, bool pad_txs)
@@ -292,6 +337,7 @@ namespace levin
       struct context_t {
         std::vector<cryptonote::blobdata> fluff_txs;
         std::vector<crypto::hash> fluff_txs_v2;
+        advertised_txs advertised;
         std::chrono::steady_clock::time_point flush_time;
         bool m_is_income;
         bool tx_relay_v2;
@@ -385,8 +431,14 @@ namespace levin
             {
               context.flush_time = std::chrono::steady_clock::time_point::max();
               if (context.tx_relay_v2) {
-                connections_relay_v2.emplace_back(std::move(context.fluff_txs_v2), id);
-                context.fluff_txs_v2.clear();
+                // The peer may have announced more hashes during the fluff delay.
+                auto& hashes = context.fluff_txs_v2;
+                hashes.erase(std::remove_if(hashes.begin(), hashes.end(), [&](const crypto::hash& hash) {
+                  return context.advertised.contains(hash, now);
+                }), hashes.end());
+                if (!hashes.empty())
+                  connections_relay_v2.emplace_back(std::move(hashes), id);
+                hashes.clear();
               } else {
                 connections.emplace_back(std::move(context.fluff_txs), id);
                 context.fluff_txs.clear();
@@ -464,6 +516,7 @@ namespace levin
 
 
         MDEBUG("Queueing " << txs.size() << " transaction(s) for Dandelion++ fluffing");
+        bool have_connections = false;
         for (auto &e: zone->contexts)
         {
           auto &id = e.first;
@@ -471,23 +524,29 @@ namespace levin
           // When i2p/tor, only fluff to outbound connections
           if (source != id && (zone->nzone == epee::net_utils::zone::public_ || !context.m_is_income))
           {
-            if (context.tx_relay_v2 ? context.fluff_txs_v2.empty() : context.fluff_txs.empty())
-              context.flush_time = now + (context.m_is_income ? in_duration() : out_duration());
-
-            next_flush = std::min(next_flush, context.flush_time);
+            have_connections = true;
+            const bool was_empty = context.tx_relay_v2 ? context.fluff_txs_v2.empty() : context.fluff_txs.empty();
             if (context.tx_relay_v2) {
-              context.fluff_txs_v2.reserve(context.fluff_txs_v2.size() + tx_hashes.size());
-              context.fluff_txs_v2.insert(context.fluff_txs_v2.end(), tx_hashes.begin(), tx_hashes.end());
+              auto& hashes = context.fluff_txs_v2;
+              std::copy_if(tx_hashes.begin(), tx_hashes.end(), std::back_inserter(hashes), [&](const crypto::hash& hash) {
+                return !context.advertised.contains(hash, now);
+              });
+              if (hashes.empty())
+                continue;
             } else {
               context.fluff_txs.reserve(context.fluff_txs.size() + txs.size());
               context.fluff_txs.insert(context.fluff_txs.end(), txs.begin(), txs.end());
             }
+            if (was_empty)
+              context.flush_time = now + (context.m_is_income ? in_duration() : out_duration());
+            next_flush = std::min(next_flush, context.flush_time);
           }
         }
 
-        if (next_flush == std::chrono::steady_clock::time_point::max())
+        if (!have_connections)
           MWARNING("Unable to send transaction(s), no available connections");
-        else if (!zone->flush_callbacks || next_flush < zone->flush_txs.expiry())
+        else if (next_flush != std::chrono::steady_clock::time_point::max() &&
+                 (!zone->flush_callbacks || next_flush < zone->flush_txs.expiry()))
           fluff_flush::queue(std::move(zone), next_flush);
       }
     };
@@ -808,6 +867,7 @@ namespace levin
       zone->contexts[id] = {
         .fluff_txs = {},
         .fluff_txs_v2 = {},
+        .advertised = {},
         .flush_time = std::chrono::steady_clock::time_point::max(),
         .m_is_income = is_income,
         .tx_relay_v2 = tx_relay_v2 && zone->nzone == epee::net_utils::zone::public_,
@@ -824,6 +884,21 @@ namespace levin
     // Queue cleanup so it cannot overtake pending handshake registration.
     boost::asio::post(zone_->strand, [zone, id]{
       zone->contexts.erase(id);
+    });
+  }
+
+  void notify::on_tx_pool_hash(const boost::uuids::uuid& id, const std::vector<crypto::hash>& hashes)
+  {
+    if (!zone_ || zone_->nzone != epee::net_utils::zone::public_ || hashes.empty())
+      return;
+
+    // Keep only the tail of oversized inventories so the copy is bounded too.
+    const auto count = std::min(hashes.size(), detail::advertised_txs::capacity);
+    std::vector<crypto::hash> recent(hashes.end() - count, hashes.end());
+    boost::asio::dispatch(zone_->strand, [zone = zone_, id, recent = std::move(recent)] {
+      const auto it = zone->contexts.find(id);
+      if (it != zone->contexts.end() && it->second.tx_relay_v2)
+        it->second.advertised.remember(recent);
     });
   }
 
