@@ -130,7 +130,8 @@ namespace levin
           node is the source. Dandelion++ will use this to map a source to a
           particular stem.
 
-      \return True iff the notification is queued for sending. */
+      \return True if all transactions were queued for sending. An oversized
+        transaction does not prevent other transactions from being queued. */
     bool send_txs(std::vector<blobdata> txs, std::vector<crypto::hash> &&tx_hashes, const boost::uuids::uuid& source, relay_method tx_relay);
   };
 } // levin
