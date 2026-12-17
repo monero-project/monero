@@ -58,8 +58,8 @@ static constexpr size_t MAX_SIGNERS = 6;
 static crypto::secret_key scalar_from_bytes(const uint8_t *data)
 {
   crypto::secret_key sk;
-  std::memcpy(&sk, data, sizeof(crypto::secret_key));
-  sc_reduce32((unsigned char*)&sk);
+  std::memcpy(sk.data, data, sizeof(sk.data));
+  sc_reduce32(reinterpret_cast<unsigned char *>(sk.data));
   return sk;
 }
 
