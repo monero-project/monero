@@ -5212,11 +5212,28 @@ void wallet2::change_password(const std::string &filename, const epee::wipeable_
   THROW_WALLET_EXCEPTION_IF(m_background_syncing || m_is_background_wallet, error::wallet_internal_error,
       "cannot change password from background wallet");
 
+  auto account = m_account;
+  const auto cache_key = m_cache_key;
+  const auto ringdb_key = m_ringdb_key;
+  const bool deterministic = m_deterministic;
+  const auto wallet_file = m_wallet_file;
+  epee::unique_scope_guard restore_keys([&] {
+    // A move may already have written keys at the destination.
+    if (m_wallet_file == wallet_file)
+    {
+      m_account = std::move(account);
+      m_cache_key = cache_key;
+      m_ringdb_key = ringdb_key;
+      m_deterministic = deterministic;
+    }
+  });
+
   if (m_ask_password == AskPasswordToDecrypt && !m_unattended && !m_watch_only)
     decrypt_keys(original_password);
   setup_keys(new_password);
   if (!filename.empty())
     store_to(filename, new_password, true); // force rewrite keys file to possible new location
+  restore_keys.release();
 }
 //----------------------------------------------------------------------------------------------------
 /*!
@@ -7267,9 +7284,8 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     "Cannot resave wallet to current file since wallet was not loaded from file to begin with");
 
   // if file is the same, we do:
-  // 1. overwrite the keys file iff force_rewrite_keys is specified
-  // 2. save cache to the *.new file
-  // 3. rename *.new to wallet_name, replacing old cache file
+  // 1. save cache to the *.new file
+  // 2. install the new cache, keeping the old one until any keys rewrite succeeds
   // else we do:
   // 1. prepare new file names with "path" variable
   // 2. store new keys files
@@ -7363,17 +7379,20 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   const std::string old_address_file = m_wallet_file + ".address.txt";
   const std::string old_mms_file = m_mms_file;
 
+  boost::optional<keys_file_data> new_keys;
   if (!same_file)
   {
     m_keys_file = std::move(target_keys_file);
     m_wallet_file = std::move(target_wallet_file);
     m_mms_file = std::move(target_mms_file);
-  }
-
-  if (!same_file || force_rewrite_keys)
-  {
     bool r = store_keys(m_keys_file, password, m_watch_only);
     THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_keys_file);
+  }
+  else if (force_rewrite_keys)
+  {
+    // Validate the password now, but don't replace the keys until the cache is saved.
+    new_keys = get_keys_file_data(password, m_watch_only);
+    THROW_WALLET_EXCEPTION_IF(!new_keys, error::file_save_error, m_keys_file);
   }
 
   if (!same_file && had_old_wallet_files)
@@ -7428,7 +7447,17 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     THROW_WALLET_EXCEPTION_IF(!success || !ostr.good(), error::file_save_error, new_file);
 #endif
 
-  if (same_file)
+  // Only clean up a cache we successfully staged for a keys rewrite.
+  bool cache_installed = false;
+  const epee::scope_guard cleanup([&] {
+    if (new_keys && !cache_installed)
+    {
+      boost::system::error_code ec;
+      boost::filesystem::remove(new_file, ec);
+    }
+  });
+
+  if (same_file && !new_keys)
   {
     // here we have "*.new" file, we need to rename it to be without ".new"
     std::error_code e = tools::replace_file(new_file, m_wallet_file);
@@ -7456,6 +7485,54 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     // While the "m_message_store" object of course always exist, a file for the message
     // store should only exist if the MMS is really active
     m_message_store.write_to_file(get_multisig_wallet_state(), m_mms_file);
+  }
+
+  if (new_keys)
+  {
+    // Commit the keys last. Only the cache needs a rollback path, and the
+    // existing keys file stays locked until the usual keys rewrite.
+    const boost::filesystem::path cache(m_wallet_file);
+    const auto backup = cache.parent_path() / boost::filesystem::unique_path("wallet-cache-%%%%-%%%%-%%%%-%%%%");
+    const std::string backup_name = backup.string();
+    boost::system::error_code ec;
+    const auto status = boost::filesystem::symlink_status(cache, ec);
+    const bool had_cache = status.type() != boost::filesystem::file_not_found;
+    if (had_cache)
+    {
+      THROW_WALLET_EXCEPTION_IF(!boost::filesystem::is_regular_file(status) && !boost::filesystem::is_symlink(status),
+          error::file_read_error, m_wallet_file);
+      const auto err = tools::replace_file(m_wallet_file, backup_name);
+      THROW_WALLET_EXCEPTION_IF(err, error::file_save_error, m_wallet_file, err);
+    }
+
+    try
+    {
+      const auto err = tools::replace_file(new_file, m_wallet_file);
+      THROW_WALLET_EXCEPTION_IF(err, error::file_save_error, m_wallet_file, err);
+      cache_installed = true;
+      THROW_WALLET_EXCEPTION_IF(!store_keys_file_data(m_keys_file, *new_keys), error::file_save_error, m_keys_file);
+    }
+    catch (...)
+    {
+      if (had_cache)
+      {
+        const auto err = tools::replace_file(backup_name, m_wallet_file);
+        THROW_WALLET_EXCEPTION_IF(err, error::wallet_cache_restore_error, m_wallet_file, backup_name, err);
+      }
+      else if (cache_installed)
+      {
+        boost::filesystem::remove(cache, ec);
+        THROW_WALLET_EXCEPTION_IF(ec, error::wallet_cache_restore_error, m_wallet_file, "", ec);
+      }
+      throw;
+    }
+
+    if (had_cache)
+    {
+      boost::filesystem::remove(backup, ec);
+      if (ec)
+        MERROR("Failed to remove old wallet cache " << backup_name << ": " << ec.message());
+    }
   }
 
   if (m_background_sync_type == BackgroundSyncCustomPassword && !m_background_syncing && !m_is_background_wallet)
@@ -16184,18 +16261,9 @@ bool wallet2::save_to_file(const std::string& path_to_file, const std::string& r
     return false;
   }
 
-  // Save the result b/c we need to close the fp before returning success/failure.
-  int write_result = PEM_write(fp, ASCII_OUTPUT_MAGIC.c_str(), "", (const unsigned char *) raw.c_str(), raw.length());
-  fclose(fp);
-
-  if (write_result == 0)
-  {
-    return false;
-  }
-  else
-  {
-    return true;
-  }
+  // Buffered writes can fail at close. Don't install a truncated keys file.
+  const int written = PEM_write(fp, ASCII_OUTPUT_MAGIC.c_str(), "", (const unsigned char *) raw.c_str(), raw.length());
+  return fclose(fp) == 0 && written != 0;
 }
 //----------------------------------------------------------------------------------------------------
 
