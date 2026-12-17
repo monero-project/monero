@@ -444,6 +444,13 @@ TEST(node_server, timed_sync_does_not_send_anonymous_address_without_another_pee
   EXPECT_EQ(empty_context.sent_addresses.count(our_address), 0u);
   EXPECT_EQ(empty_context.sent_addresses.count(other_address) + empty_context.sent_addresses.count(other_address2), 1u);
 
+  cprotocol.set_no_sync(true);
+  context_t no_sync_context;
+  response = invoke_timed_sync(remote_address, no_sync_context);
+  EXPECT_EQ(std::count_if(response.local_peerlist_new.begin(), response.local_peerlist_new.end(),
+    [&](const auto& peer) { return peer.adr.is_same_host(our_address); }), 1);
+  cprotocol.set_no_sync(false);
+
   pr_core.have_sync_top = true;
   pr_core.sync_top.data[0] = 4;
   cryptonote::CORE_SYNC_DATA sync_data{};

@@ -2707,7 +2707,7 @@ namespace nodetool
     const auto our_address = zone.get_our_address();
     const bool outgoing_to_same_zone = !context.m_is_income && our_address.get_zone() == zone_type;
     const bool delay_our_address = outgoing_to_same_zone &&
-      zone_type != epee::net_utils::zone::public_ && !m_payload_handler.is_synchronized();
+      zone_type != epee::net_utils::zone::public_ && !m_payload_handler.no_sync() && !m_payload_handler.is_synchronized();
     const uint32_t max_peerlist_size = P2P_DEFAULT_PEERS_IN_HANDSHAKE - (outgoing_to_same_zone ? 1 : 0);
 
     std::vector<peerlist_entry> local_peerlist_new;
