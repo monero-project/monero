@@ -30,9 +30,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <queue>
 #include <boost/format.hpp>
@@ -166,6 +169,34 @@ static const std::string MULTISIG_SIGNATURE_MAGIC = "SigMultisigPkV1";
 static const std::string ASCII_OUTPUT_MAGIC = "MoneroAsciiDataV1";
 
 static const std::string BACKGROUND_WALLET_SUFFIX = ".background";
+
+static constexpr std::chrono::seconds MAX_DAEMON_RETRY_AFTER = std::chrono::minutes(5);
+static constexpr std::chrono::seconds MAX_DAEMON_RETRY_BUDGET = std::chrono::minutes(5);
+
+std::optional<std::chrono::seconds> tools::wallet2::get_daemon_retry_after(const net_utils::http::http_response_info *response)
+{
+  if (!response || response->m_response_code != 503)
+    return std::nullopt;
+
+  for (const auto &field : response->m_header_info.m_etc_fields)
+  {
+    if (!boost::iequals(field.first, "Retry-After"))
+      continue;
+
+    const std::string value = boost::trim_copy(field.second);
+    uint64_t seconds = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), seconds);
+    if (parsed.ec == std::errc::result_out_of_range)
+      return std::nullopt;
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+      return std::nullopt;
+    if (seconds > static_cast<uint64_t>(MAX_DAEMON_RETRY_AFTER.count()))
+      return std::nullopt;
+    return std::chrono::seconds(seconds);
+  }
+
+  return std::nullopt;
+}
 
 boost::mutex tools::wallet2::default_daemon_address_lock;
 std::string tools::wallet2::default_daemon_address = "";
@@ -1328,6 +1359,9 @@ wallet2::wallet2(network_type nettype, uint64_t kdf_rounds, bool unattended, std
   m_export_format(ExportFormat::Binary),
   m_enable_multisig(false),
   m_pool_info_query_time(0),
+  m_pool_info_query_generation(0),
+  m_pool_info_query_request_id(0),
+  m_pool_info_query_applied_request_id(0),
   m_has_ever_refreshed_from_node(false),
   m_allow_mismatched_daemon_version(false),
   m_polyseed(false)
@@ -1484,6 +1518,7 @@ bool wallet2::set_daemon(std::string daemon_address, std::optional<epee::net_uti
     m_rpc_version = 0;
     m_node_rpc_proxy.invalidate();
     m_pool_info_query_time = 0;
+    ++m_pool_info_query_generation;
   }
 
   {
@@ -3305,6 +3340,7 @@ void wallet2::reset_pool_info_query_time()
 {
   const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
   m_pool_info_query_time = 0;
+  ++m_pool_info_query_generation;
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_pool_info_extent(const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &res, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &process_txs, bool refreshed)
@@ -3352,7 +3388,7 @@ void wallet2::process_pool_info_extent(const cryptonote::COMMAND_RPC_GET_BLOCKS_
   complete = resolved == added_pool_txids.size();
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> &o_indices, uint64_t &current_height, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs)
+void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> &o_indices, uint64_t &current_height, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, std::chrono::steady_clock::time_point retry_deadline)
 {
   cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request req = AUTO_VAL_INIT(req);
   cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response res = AUTO_VAL_INIT(res);
@@ -3365,17 +3401,33 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
   req.no_miner_tx = m_refresh_type == RefreshNoCoinbase;
 
   req.requested_info = (first && !m_background_syncing) ? COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_AND_POOL : COMMAND_RPC_GET_BLOCKS_FAST::BLOCKS_ONLY;
+  bool r = false;
+  std::optional<std::chrono::seconds> retry_after;
+  uint64_t query_generation = 0;
+  uint64_t query_request_id = 0;
   {
     const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+    query_generation = m_pool_info_query_generation;
+    query_request_id = ++m_pool_info_query_request_id;
     if (try_incremental && !m_background_syncing)
       req.pool_info_since = m_pool_info_query_time;
-    bool r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout);
+    const net_utils::http::http_response_info *response = nullptr;
+    r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout, "POST", &response);
+    retry_after = get_daemon_retry_after(response);
+  }
+  if (retry_after)
+    wait_for_daemon_retry(*retry_after, true, retry_deadline);
+  {
+    const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
     THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
     THROW_WALLET_EXCEPTION_IF(res.blocks.size() != res.output_indices.size(), error::wallet_internal_error,
         "mismatched blocks (" + boost::lexical_cast<std::string>(res.blocks.size()) + ") and output_indices (" +
         boost::lexical_cast<std::string>(res.output_indices.size()) + ") sizes from daemon");
-    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
+    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE && query_generation == m_pool_info_query_generation && query_request_id >= m_pool_info_query_applied_request_id)
+    {
       m_pool_info_query_time = res.daemon_time;
+      m_pool_info_query_applied_request_id = query_request_id;
+    }
   }
 
   blocks_start_height = res.start_height;
@@ -3404,6 +3456,27 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
 
 }
 //----------------------------------------------------------------------------------------------------
+void wallet2::wait_for_daemon_retry(std::chrono::seconds retry_after, bool cancel_on_stop, std::chrono::steady_clock::time_point retry_deadline)
+{
+  if (retry_after.count() == 0)
+    return;
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= retry_deadline)
+    return;
+  const auto deadline = std::min(now + retry_after, retry_deadline);
+  MINFO("Daemon returned HTTP 503 for block synchronization; retrying in " <<
+    std::chrono::duration_cast<std::chrono::seconds>(deadline - now).count() << " seconds");
+  while (!m_stopped.load(std::memory_order_relaxed) && (!cancel_on_stop || m_run.load(std::memory_order_relaxed)))
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+      break;
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    std::this_thread::sleep_for(std::min(remaining, std::chrono::milliseconds(100)));
+  }
+}
+
 void wallet2::pull_hashes(uint64_t start_height, uint64_t &blocks_start_height, const std::list<crypto::hash> &short_chain_history, std::vector<crypto::hash> &hashes)
 {
   cryptonote::COMMAND_RPC_GET_HASHES_FAST::request req = AUTO_VAL_INIT(req);
@@ -3681,7 +3754,7 @@ void check_block_hard_fork_version(cryptonote::network_type nettype, uint8_t hf_
   daemon_is_outdated = height < start_height || height >= end_height;
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::pull_and_parse_next_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, std::list<crypto::hash> &short_chain_history, const std::vector<cryptonote::block_complete_entry> &prev_blocks, const std::vector<parsed_block> &prev_parsed_blocks, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<parsed_block> &parsed_blocks, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, bool &last, bool &error, std::exception_ptr &exception)
+void wallet2::pull_and_parse_next_blocks(bool first, bool try_incremental, uint64_t start_height, uint64_t &blocks_start_height, std::list<crypto::hash> &short_chain_history, const std::vector<cryptonote::block_complete_entry> &prev_blocks, const std::vector<parsed_block> &prev_parsed_blocks, std::vector<cryptonote::block_complete_entry> &blocks, std::vector<parsed_block> &parsed_blocks, std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>>& process_pool_txs, bool &last, bool &error, std::exception_ptr &exception, std::chrono::steady_clock::time_point retry_deadline)
 {
   error = false;
   last = false;
@@ -3703,7 +3776,7 @@ void wallet2::pull_and_parse_next_blocks(bool first, bool try_incremental, uint6
     // pull the new blocks
     std::vector<cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::block_output_indices> o_indices;
     uint64_t current_height;
-    pull_blocks(first, try_incremental, start_height, blocks_start_height, short_chain_history, blocks, o_indices, current_height, process_pool_txs);
+    pull_blocks(first, try_incremental, start_height, blocks_start_height, short_chain_history, blocks, o_indices, current_height, process_pool_txs, retry_deadline);
     THROW_WALLET_EXCEPTION_IF(blocks.size() != o_indices.size(), error::wallet_internal_error, "Mismatched sizes of blocks and o_indices");
 
     boost::mutex error_lock;
@@ -3957,13 +4030,37 @@ void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, 
     req.requested_info = COMMAND_RPC_GET_BLOCKS_FAST::POOL_ONLY;
     req.prune = true;
 
+    bool r = false;
+    std::optional<std::chrono::seconds> retry_after;
+    uint64_t query_generation = 0;
+    uint64_t query_request_id = 0;
+    const bool cancel_on_stop = refresh_running();
+    const auto retry_deadline = std::chrono::steady_clock::now() + MAX_DAEMON_RETRY_BUDGET;
+    for (size_t attempt = 0; ; ++attempt)
+    {
+      {
+        const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+        req.pool_info_since = m_pool_info_query_time;
+        query_generation = m_pool_info_query_generation;
+        query_request_id = ++m_pool_info_query_request_id;
+        const net_utils::http::http_response_info *response = nullptr;
+        r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout, "POST", &response);
+        retry_after = get_daemon_retry_after(response);
+      }
+      if (!retry_after || attempt >= 2 || m_stopped.load(std::memory_order_relaxed) || (cancel_on_stop && !refresh_running()))
+        break;
+      wait_for_daemon_retry(*retry_after, cancel_on_stop, retry_deadline);
+      if (m_stopped.load(std::memory_order_relaxed) || (cancel_on_stop && !refresh_running()))
+        break;
+    }
     {
       const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
-      req.pool_info_since = m_pool_info_query_time;
-      bool r = net_utils::invoke_http_bin("/getblocks.bin", req, res, *m_http_client, rpc_timeout);
       THROW_ON_RPC_RESPONSE_ERROR(r, {}, res, "getblocks.bin", error::get_blocks_error, get_rpc_status(m_trusted_daemon, res.status));
-      if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
+      if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE && query_generation == m_pool_info_query_generation && query_request_id >= m_pool_info_query_applied_request_id)
+      {
         m_pool_info_query_time = res.daemon_time;
+        m_pool_info_query_applied_request_id = query_request_id;
+      }
     }
 
     if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
@@ -4393,6 +4490,7 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
   });
 
   bool first = true, last = false;
+  const auto retry_deadline = std::chrono::steady_clock::now() + MAX_DAEMON_RETRY_BUDGET;
   while(refresh_running() && blocks_fetched < max_blocks)
   {
     uint64_t next_blocks_start_height;
@@ -4414,7 +4512,7 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
         break;
       }
       if (!last)
-        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(first, try_incremental, start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, process_pool_txs, last, error, exception);});
+        tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(first, try_incremental, start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, process_pool_txs, last, error, exception, retry_deadline);});
 
       if (!first)
       {
