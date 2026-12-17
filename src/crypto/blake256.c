@@ -189,7 +189,7 @@ void blake224_update(state *S, const uint8_t *data, uint64_t datalen) {
     blake256_update(S, data, datalen);
 }
 
-void blake256_final_h(state *S, uint8_t *digest, uint8_t pa, uint8_t pb) {
+void blake256_final_h(state *S, uint8_t *digest, uint8_t pa, uint8_t pb, int is_224) {
     uint8_t msglen[8];
     uint32_t lo = S->t[0] + S->buflen, hi = S->t[1];
     if (lo < (unsigned) S->buflen) hi++;
@@ -224,15 +224,17 @@ void blake256_final_h(state *S, uint8_t *digest, uint8_t pa, uint8_t pb) {
     U32TO8(digest + 16, S->h[4]);
     U32TO8(digest + 20, S->h[5]);
     U32TO8(digest + 24, S->h[6]);
-    U32TO8(digest + 28, S->h[7]);
+    if (!is_224) {
+        U32TO8(digest + 28, S->h[7]);
+    }
 }
 
 void blake256_final(state *S, uint8_t *digest) {
-    blake256_final_h(S, digest, 0x81, 0x01);
+    blake256_final_h(S, digest, 0x81, 0x01, 0);
 }
 
 void blake224_final(state *S, uint8_t *digest) {
-    blake256_final_h(S, digest, 0x80, 0x00);
+    blake256_final_h(S, digest, 0x80, 0x00, 1);
 }
 
 // inlen = number of bytes
@@ -289,7 +291,7 @@ void hmac_blake224_init(hmac_state *S, const uint8_t *_key, uint64_t keylen) {
     uint64_t i;
 
     if (keylen > 64) {
-        blake256_hash(keyhash, key, keylen);
+        blake224_hash(keyhash, key, keylen);
         key = keyhash;
         keylen = 28;
     }
