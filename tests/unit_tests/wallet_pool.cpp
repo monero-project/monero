@@ -30,6 +30,7 @@
 
 #include <chrono>
 #include <functional>
+#include <thread>
 #include <boost/filesystem.hpp>
 
 #include "scope_guard.h"
@@ -594,6 +595,45 @@ TEST(wallet_pool, retries_for_stopped_wallet_pool_response)
     wallet.update_pool_state(process_txs, false, true);
 
     EXPECT_EQ(requests, 2);
+}
+
+TEST(wallet_pool, cancels_daemon_retry_after_manual_refresh_stops)
+{
+    size_t requests = 0;
+    tools::wallet2 *wallet_ptr = nullptr;
+    std::thread stopper;
+    const auto reply = [](const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request &request,
+        cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &response)
+    {
+        EXPECT_EQ(cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::POOL_ONLY, request.requested_info);
+        response.pool_info_extent = cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::INCREMENTAL;
+        response.daemon_time = 2;
+    };
+    const auto modify_response = [&](epee::net_utils::http::http_response_info &response)
+    {
+        ++requests;
+        if (requests == 1)
+        {
+            response.m_response_code = 503;
+            response.m_header_info.m_etc_fields.emplace_back("Retry-After", "5");
+            stopper = std::thread([wallet_ptr]
+            {
+                wallet_ptr->stop();
+            });
+        }
+    };
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true,
+        std::unique_ptr<epee::net_utils::http::http_client_factory>(new pool_http_client_factory(reply, {}, {}, modify_response)));
+    wallet_ptr = &wallet;
+    wallet_pool_test::prepare_refresh(wallet);
+    wallet.stop();
+
+    std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> process_txs;
+    EXPECT_THROW(wallet.update_pool_state(process_txs, false, true), tools::error::no_connection_to_daemon);
+    if (stopper.joinable())
+        stopper.join();
+
+    EXPECT_EQ(requests, 1);
 }
 
 TEST(wallet_pool, cancels_daemon_retry_when_refresh_stops)
