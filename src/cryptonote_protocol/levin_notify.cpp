@@ -819,6 +819,11 @@ namespace levin
     return {!zone_->noise.empty(), CRYPTONOTE_NOISE_CHANNELS <= connection_count, has_outgoing};
   }
 
+  bool notify::tx_too_large_for_noise(const blobdata& tx) const
+  {
+    return zone_ && !zone_->noise.empty() && make_noise_batch({&tx, 1}, zone_->noise.size()).first == 0;
+  }
+
   void notify::new_out_connection()
   {
     if (!zone_ || zone_->noise.empty() || CRYPTONOTE_NOISE_CHANNELS <= zone_->connection_count)

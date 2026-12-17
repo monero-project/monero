@@ -204,6 +204,9 @@ namespace
 
   std::string get_text_reason(const cryptonote::COMMAND_RPC_SEND_RAW_TX::response &res)
   {
+      if (res.too_big && res.not_relayed)
+        return tools::wallet2::tr("Transaction too large to relay.");
+
       std::string reason;
       if (res.low_mixin)
         add_reason(reason, "bad ring size");

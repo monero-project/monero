@@ -2477,6 +2477,20 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
+  bool node_server<t_payload_net_handler>::tx_too_large_for_relay(const cryptonote::blobdata& tx) const
+  {
+    // Zone selection can change between submission and a pool retry. Require
+    // the transaction to fit any configured outbound noise channel.
+    for (const auto& [id, zone] : m_network_zones)
+    {
+      if (id != epee::net_utils::zone::public_ && zone.m_connect &&
+          zone.m_config.m_net_config.max_out_connection_count && zone.m_notifier.tx_too_large_for_noise(tx))
+        return true;
+    }
+    return false;
+  }
+  //-----------------------------------------------------------------------------------
+  template<class t_payload_net_handler>
   epee::net_utils::zone node_server<t_payload_net_handler>::send_txs(std::vector<cryptonote::blobdata> txs, std::vector<crypto::hash> &&tx_hashes, const epee::net_utils::zone origin, const boost::uuids::uuid& source, const cryptonote::relay_method tx_relay)
   {
     namespace enet = epee::net_utils;

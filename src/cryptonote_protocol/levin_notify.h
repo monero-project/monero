@@ -100,6 +100,9 @@ namespace levin
     //! \return Status information for zone selection.
     status get_status() const noexcept;
 
+    //! Check the configured noise limit independently of current connections.
+    bool tx_too_large_for_noise(const blobdata& tx) const;
+
     //! Probe for new outbound connection - skips if not needed.
     void new_out_connection();
 
