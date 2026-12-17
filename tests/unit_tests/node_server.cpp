@@ -2385,7 +2385,6 @@ TEST(node_server, race_condition)
     using block_queue_t = cryptonote::block_queue;
     using stripes_t = std::pair<uint32_t, uint32_t>;
     using byte_stream_t = epee::byte_stream;
-    bool is_synchronized() const { return true; }
     struct core_events_t: cryptonote::i_core_events {
       uint64_t get_current_blockchain_height() const override { return {}; }
       bool is_synchronized() const override { return {}; }
@@ -2476,6 +2475,7 @@ TEST(node_server, race_condition)
     string_t get_peers_overview() const { return {}; }
     stripes_t get_next_needed_pruning_stripe() const { return {}; }
     bool needs_new_sync_connections(epee::net_utils::zone zone) const { return {}; }
+    bool is_synchronized() const { return {}; }
     bool is_busy_syncing() { return {}; }
   };
   using node_server_t = nodetool::node_server<protocol_t>;
