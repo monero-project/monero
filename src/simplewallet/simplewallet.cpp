@@ -1115,7 +1115,16 @@ bool simple_wallet::change_password(const std::vector<std::string> &args)
 
   try
   {
-    m_wallet->change_password(m_wallet->get_wallet_file(), orig_pwd_container->password(), pwd_container->password());
+    const std::vector<std::string> recovery_files =
+      m_wallet->change_password(m_wallet->get_wallet_file(), orig_pwd_container->password(), pwd_container->password());
+
+    if (!recovery_files.empty())
+    {
+      message_writer() << tr("WARNING: Password changed successfully, but these recovery files could not be removed:");
+      for (const std::string &file : recovery_files)
+        message_writer() << "  " << file;
+      message_writer() << tr("These files contain wallet data encrypted with your previous password. Remove them securely after verifying your wallet.");
+    }
   }
   catch (const tools::error::wallet_logic_error& e)
   {

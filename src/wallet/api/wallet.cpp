@@ -956,8 +956,17 @@ bool WalletImpl::setPassword(const std::string &password)
         return false;
     clearStatus();
     try {
-        m_wallet->change_password(m_wallet->get_wallet_file(), m_password, password);
+        const std::vector<std::string> recovery_files =
+            m_wallet->change_password(m_wallet->get_wallet_file(), m_password, password);
         m_password = password;
+
+        if (!recovery_files.empty())
+        {
+            std::string warning = "Password changed successfully, but recovery files could not be removed:";
+            for (const std::string &file : recovery_files)
+                warning += "\n  " + file;
+            setStatus(Status_Ok, warning);
+        }
     } catch (const std::exception &e) {
         setStatusError(e.what());
     }
