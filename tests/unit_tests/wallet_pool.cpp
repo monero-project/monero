@@ -476,6 +476,38 @@ TEST(wallet_pool, waits_for_daemon_retry_after_block_response)
     EXPECT_GE(request_times[1] - request_times[0], std::chrono::milliseconds(900));
 }
 
+TEST(wallet_pool, does_not_wait_after_final_block_retry)
+{
+    size_t requests = 0;
+    std::vector<std::chrono::steady_clock::time_point> request_times;
+    const auto reply = [](const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request &,
+        cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &response)
+    {
+        response.start_height = response.current_height = 1;
+    };
+    const auto modify_response = [&](epee::net_utils::http::http_response_info &response)
+    {
+        ++requests;
+        request_times.push_back(std::chrono::steady_clock::now());
+        response.m_response_code = 503;
+        response.m_header_info.m_etc_fields.emplace_back("Retry-After", "1");
+    };
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true,
+        std::unique_ptr<epee::net_utils::http::http_client_factory>(new pool_http_client_factory(reply, {}, {}, modify_response)));
+    wallet_pool_test::prepare_refresh(wallet);
+
+    uint64_t blocks_fetched = 0;
+    bool received_money = false;
+    EXPECT_THROW(wallet.refresh(true, 0, blocks_fetched, received_money), tools::error::no_connection_to_daemon);
+    const auto finished = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(4, requests);
+    ASSERT_EQ(4, request_times.size());
+    EXPECT_GE(request_times[1] - request_times[0], std::chrono::milliseconds(900));
+    EXPECT_GE(request_times[2] - request_times[1], std::chrono::milliseconds(900));
+    EXPECT_LT(finished - request_times.back(), std::chrono::milliseconds(500));
+}
+
 TEST(wallet_pool, parses_daemon_retry_after)
 {
     epee::net_utils::http::http_response_info response;
