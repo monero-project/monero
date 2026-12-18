@@ -2706,7 +2706,10 @@ namespace nodetool
     network_zone& zone = m_network_zones.at(zone_type);
 
     //will add self to peerlist if in same zone as outgoing later in this function
-    const bool outgoing_to_same_zone = !context.m_is_income && zone.get_our_address().get_zone() == zone_type;
+    const auto our_address = zone.get_our_address();
+    const bool outgoing_to_same_zone = !context.m_is_income && our_address.get_zone() == zone_type;
+    const bool delay_our_address = outgoing_to_same_zone &&
+      zone_type != epee::net_utils::zone::public_ && !m_payload_handler.no_sync() && !m_payload_handler.is_synchronized();
     const uint32_t max_peerlist_size = P2P_DEFAULT_PEERS_IN_HANDSHAKE - (outgoing_to_same_zone ? 1 : 0);
 
     std::vector<peerlist_entry> local_peerlist_new;
@@ -2719,23 +2722,38 @@ namespace nodetool
     do not know the address of the connecting peer. This is relayed to them,
     iff the node has setup an inbound hidden service.
 
-    \note Insert into `local_peerlist_new` so that it is only sent once like
-      the other peers. */
-    if(outgoing_to_same_zone)
-    {
-      local_peerlist_new.insert(
-        local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), local_peerlist_new.size()),
-        peerlist_entry{zone.get_our_address(), zone.m_config.m_peer_id, 0}
-      );
-    }
-
+    Only add our anonymous address when another peer is already in the
+    response. While unsynchronized, keep one eligible peer unadvertised so it
+    can be sent together with our address after synchronization. */
     //only include out peers we did not already send
-    rsp.local_peerlist_new.reserve(local_peerlist_new.size());
+    rsp.local_peerlist_new.reserve(local_peerlist_new.size() + 1);
+    bool held_back_peer = false;
     for (auto &pe: local_peerlist_new)
     {
-      if (!context.sent_addresses.insert(pe.adr).second)
+      if (zone_type != epee::net_utils::zone::public_ && pe.adr.is_same_host(our_address))
         continue;
+      if (context.sent_addresses.find(pe.adr) != context.sent_addresses.end())
+        continue;
+      if (delay_our_address && !held_back_peer && !pe.adr.is_same_host(context.m_remote_address))
+      {
+        held_back_peer = true;
+        continue;
+      }
+      context.sent_addresses.insert(pe.adr);
       rsp.local_peerlist_new.push_back(std::move(pe));
+    }
+
+    const auto is_other_peer = [&context](const peerlist_entry& peer) {
+      return !peer.adr.is_same_host(context.m_remote_address);
+    };
+    if (outgoing_to_same_zone && !delay_our_address &&
+        std::any_of(rsp.local_peerlist_new.begin(), rsp.local_peerlist_new.end(), is_other_peer) &&
+        context.sent_addresses.insert(our_address).second)
+    {
+      rsp.local_peerlist_new.insert(
+        rsp.local_peerlist_new.begin() + crypto::rand_range(std::size_t(0), rsp.local_peerlist_new.size()),
+        peerlist_entry{our_address, zone.m_config.m_peer_id, 0}
+      );
     }
     m_payload_handler.get_payload_sync_data(rsp.payload_data);
 
