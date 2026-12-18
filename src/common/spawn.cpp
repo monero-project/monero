@@ -138,8 +138,8 @@ int spawn(const char *filename, const std::vector<std::string>& args, bool wait)
       }
       if (WIFSIGNALED(wstatus))
       {
-        MINFO("Child killed by " << WEXITSTATUS(wstatus));
-        return WEXITSTATUS(wstatus);
+        MINFO("Child killed by signal " << WTERMSIG(wstatus));
+        return -1;
       }
     }
   }
