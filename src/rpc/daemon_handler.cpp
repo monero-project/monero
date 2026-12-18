@@ -44,6 +44,8 @@
 #include "cryptonote_basic/blobdatatype.h"
 #include "ringct/rctSigs.h"
 #include "version.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 namespace
 {
@@ -92,33 +94,33 @@ namespace rpc
 
     constexpr const handler_map handlers[] =
     {
-      {u8"get_block_hash", handle_message<GetBlockHash>},
-      {u8"get_block_header_by_hash", handle_message<GetBlockHeaderByHash>},
-      {u8"get_block_header_by_height", handle_message<GetBlockHeaderByHeight>},
-      {u8"get_block_headers_by_height", handle_message<GetBlockHeadersByHeight>},
-      {u8"get_blocks_fast", handle_message<GetBlocksFast>},
-      {u8"get_dynamic_fee_estimate", handle_message<GetFeeEstimate>},
-      {u8"get_hashes_fast", handle_message<GetHashesFast>},
-      {u8"get_height", handle_message<GetHeight>},
-      {u8"get_info", handle_message<GetInfo>},
-      {u8"get_last_block_header", handle_message<GetLastBlockHeader>},
-      {u8"get_output_distribution", handle_message<GetOutputDistribution>},
-      {u8"get_output_histogram", handle_message<GetOutputHistogram>},
-      {u8"get_output_keys", handle_message<GetOutputKeys>},
-      {u8"get_peer_list", handle_message<GetPeerList>},
-      {u8"get_rpc_version", handle_message<GetRPCVersion>},
-      {u8"get_transaction_pool", handle_message<GetTransactionPool>},
-      {u8"get_transactions", handle_message<GetTransactions>},
-      {u8"get_tx_global_output_indices", handle_message<GetTxGlobalOutputIndices>},
-      {u8"hard_fork_info", handle_message<HardForkInfo>},
-      {u8"key_images_spent", handle_message<KeyImagesSpent>},
-      {u8"mining_status", handle_message<MiningStatus>},
-      {u8"save_bc", handle_message<SaveBC>},
-      {u8"send_raw_tx", handle_message<SendRawTx>},
-      {u8"send_raw_tx_hex", handle_message<SendRawTxHex>},
-      {u8"set_log_level", handle_message<SetLogLevel>},
-      {u8"start_mining", handle_message<StartMining>},
-      {u8"stop_mining", handle_message<StopMining>}
+      {u8"get_block_hash"_u8c, handle_message<GetBlockHash>},
+      {u8"get_block_header_by_hash"_u8c, handle_message<GetBlockHeaderByHash>},
+      {u8"get_block_header_by_height"_u8c, handle_message<GetBlockHeaderByHeight>},
+      {u8"get_block_headers_by_height"_u8c, handle_message<GetBlockHeadersByHeight>},
+      {u8"get_blocks_fast"_u8c, handle_message<GetBlocksFast>},
+      {u8"get_dynamic_fee_estimate"_u8c, handle_message<GetFeeEstimate>},
+      {u8"get_hashes_fast"_u8c, handle_message<GetHashesFast>},
+      {u8"get_height"_u8c, handle_message<GetHeight>},
+      {u8"get_info"_u8c, handle_message<GetInfo>},
+      {u8"get_last_block_header"_u8c, handle_message<GetLastBlockHeader>},
+      {u8"get_output_distribution"_u8c, handle_message<GetOutputDistribution>},
+      {u8"get_output_histogram"_u8c, handle_message<GetOutputHistogram>},
+      {u8"get_output_keys"_u8c, handle_message<GetOutputKeys>},
+      {u8"get_peer_list"_u8c, handle_message<GetPeerList>},
+      {u8"get_rpc_version"_u8c, handle_message<GetRPCVersion>},
+      {u8"get_transaction_pool"_u8c, handle_message<GetTransactionPool>},
+      {u8"get_transactions"_u8c, handle_message<GetTransactions>},
+      {u8"get_tx_global_output_indices"_u8c, handle_message<GetTxGlobalOutputIndices>},
+      {u8"hard_fork_info"_u8c, handle_message<HardForkInfo>},
+      {u8"key_images_spent"_u8c, handle_message<KeyImagesSpent>},
+      {u8"mining_status"_u8c, handle_message<MiningStatus>},
+      {u8"save_bc"_u8c, handle_message<SaveBC>},
+      {u8"send_raw_tx"_u8c, handle_message<SendRawTx>},
+      {u8"send_raw_tx_hex"_u8c, handle_message<SendRawTxHex>},
+      {u8"set_log_level"_u8c, handle_message<SetLogLevel>},
+      {u8"start_mining"_u8c, handle_message<StartMining>},
+      {u8"stop_mining"_u8c, handle_message<StopMining>}
     };
   } // anonymous
 

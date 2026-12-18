@@ -36,13 +36,15 @@
 #include "net/host.h"
 #include "serialization/keyvalue_serialization.h"
 #include "storages/portable_storage.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 namespace net
 {
     namespace
     {
-        constexpr const char base32_alphabet[] =
-            u8"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz234567";
+        constexpr const auto& base32_alphabet =
+            u8"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz234567"_u8c;
 
         //! Validate a Base32 address (.b32.i2p)
         expect<void> host_check_b32(boost::string_ref host) noexcept

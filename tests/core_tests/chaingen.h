@@ -137,7 +137,6 @@ struct event_replay_settings
 {
   boost::optional<v_hardforks_t> hard_forks;
 
-  event_replay_settings() = default;
 
 private:
   friend class boost::serialization::access;

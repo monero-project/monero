@@ -35,6 +35,7 @@
 #include "common/expect.h"
 #include "net/enums.h"
 #include "net/error.h"
+#include "static_string.h"
 
 namespace epee
 {
@@ -51,8 +52,8 @@ namespace net
      * Naming rules defined here:
      * https://i2p.net/en/docs/overview/naming/#naming-rules
      */
-    constexpr const char tld_b32[] = u8".b32.i2p";
-    constexpr const char tld_i2p[] = u8".i2p";
+    inline constexpr const auto& tld_b32 = epee::to_char_array<u8".b32.i2p">();
+    inline constexpr const auto& tld_i2p = epee::to_char_array<u8".i2p">();
     constexpr const char unknown_host[] = "<unknown i2p host>";
 
     //! Length of a Base32 I2P address in characters, not including TLD
