@@ -4041,9 +4041,9 @@ void wallet2::update_pool_state(std::vector<std::tuple<cryptonote::transaction, 
     uint64_t query_request_id = 0;
     const bool cancel_on_stop = refresh_running();
     const uint64_t stop_generation = m_stop_generation.load(std::memory_order_relaxed);
-    const auto retry_deadline = std::chrono::steady_clock::now() + MAX_DAEMON_RETRY_BUDGET;
     for (size_t attempt = 0; ; ++attempt)
     {
+      const auto retry_deadline = std::chrono::steady_clock::now() + MAX_DAEMON_RETRY_BUDGET;
       {
         const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
         req.pool_info_since = m_pool_info_query_time;
