@@ -177,6 +177,9 @@ class TransferTest():
         pool_res = res
         miner_data_res = daemon.get_miner_data()
         assert total_bytes < miner_data_res.median_weight, total_bytes # test needs updating for this case
+        headers = daemon.getblockheadersrange(miner_data_res.height - 60, miner_data_res.height - 1).headers
+        timestamps = sorted(x.timestamp for x in headers)
+        assert miner_data_res.min_timestamp == (headers[-1].timestamp + 1 if headers[-1].major_version >= 17 else (timestamps[29] + timestamps[30]) // 2)
         pool_txids = set(x.id_hash for x in pool_res.transactions)
         miner_data_txids = set(x.id for x in miner_data_res.tx_backlog)
         assert len(pool_txids) == len(pool_res.transactions) # dups
