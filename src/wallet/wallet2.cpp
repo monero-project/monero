@@ -89,7 +89,6 @@ using namespace epee;
 #include "common/dns_utils.h"
 #include "common/notify.h"
 #include "common/perf_timer.h"
-#include "common/powerof.h"
 #include "ringct/rctSigs.h"
 #include "ringdb.h"
 #include "device/device_cold.hpp"
@@ -125,8 +124,6 @@ using namespace cryptonote;
 #define RECENT_OUTPUT_DAYS (1.8) // last 1.8 day makes up the recent zone (taken from monerolink.pdf, Miller et al)
 #define RECENT_OUTPUT_ZONE ((time_t)(RECENT_OUTPUT_DAYS * 86400))
 #define RECENT_OUTPUT_BLOCKS (RECENT_OUTPUT_DAYS * 720)
-
-#define FEE_ESTIMATE_GRACE_BLOCKS 10 // estimate fee valid for that many blocks
 
 #define SECOND_OUTPUT_RELATEDNESS_THRESHOLD 0.0f
 
@@ -303,11 +300,6 @@ void do_prepare_file_names(const std::string& file_path, std::string& keys_file,
   mms_file = file_path + ".mms";
 }
 
-// 2021 fee maxima at reward MONEY_SUPPLY >> 19 and Mnw = Mlw = 300000,
-// rounded up to two significant digits. Also used to bound older fee paths.
-constexpr std::array<uint64_t, 4> MAX_2021_FEES_PER_BYTE = {1200000, 4700000, 19000000, 240000000};
-constexpr uint64_t FEE_QUANTIZATION_MASK = tools::PowerOf<10, CRYPTONOTE_DISPLAY_DECIMAL_POINT - PER_KB_FEE_QUANTIZATION_DECIMALS>::Value;
-
 uint64_t clamp_fee_parameter(uint64_t value, uint64_t limit, const char *parameter)
 {
   if (value > limit)
@@ -321,15 +313,15 @@ uint64_t clamp_fee_parameter(uint64_t value, uint64_t limit, const char *paramet
 
 uint64_t calculate_fee(uint64_t fee_per_kb, size_t bytes)
 {
-  fee_per_kb = clamp_fee_parameter(fee_per_kb, MAX_2021_FEES_PER_BYTE.back() * 1024, "fee per kB");
+  fee_per_kb = clamp_fee_parameter(fee_per_kb, tools::wallet2::MAX_2021_FEES_PER_BYTE.back() * 1024, "fee per kB");
   uint64_t kB = (bytes + 1023) / 1024;
   return kB * fee_per_kb;
 }
 
 uint64_t calculate_fee_from_weight(uint64_t base_fee, uint64_t weight, uint64_t fee_quantization_mask)
 {
-  base_fee = clamp_fee_parameter(base_fee, MAX_2021_FEES_PER_BYTE.back(), "fee per byte");
-  fee_quantization_mask = std::max<uint64_t>(1, clamp_fee_parameter(fee_quantization_mask, FEE_QUANTIZATION_MASK, "fee quantization mask"));
+  base_fee = clamp_fee_parameter(base_fee, tools::wallet2::MAX_2021_FEES_PER_BYTE.back(), "fee per byte");
+  fee_quantization_mask = std::max<uint64_t>(1, clamp_fee_parameter(fee_quantization_mask, cryptonote::FEE_QUANTIZATION_MASK, "fee quantization mask"));
   THROW_WALLET_EXCEPTION_IF(base_fee != 0 && weight > std::numeric_limits<uint64_t>::max() / base_fee,
       tools::error::wallet_internal_error, "Fee calculation overflow");
   uint64_t fee = weight * base_fee;
@@ -5431,13 +5423,13 @@ bool wallet2::load_keys_buf(const std::string& keys_buf, const epee::wipeable_st
     GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, default_priority, unsigned int, Uint, false, 0);
     if (field_default_priority_found)
     {
-      m_default_priority = fee_priority_utilities::from_integral(boost::numeric_cast<uint32_t>(field_default_priority));
+      m_default_priority = fee_priority_utilities::from_integral(boost::numeric_cast<uint32_t>(field_default_priority), get_fee_algorithm(true/*offline*/));
     }
     else
     {
       GET_FIELD_FROM_JSON_RETURN_ON_ERROR(json, default_fee_multiplier, unsigned int, Uint, false, 0);
       if (field_default_fee_multiplier_found)
-        m_default_priority = fee_priority_utilities::from_integral(boost::numeric_cast<uint32_t>(field_default_fee_multiplier));
+        m_default_priority = fee_priority_utilities::from_integral(boost::numeric_cast<uint32_t>(field_default_fee_multiplier), get_fee_algorithm(true/*offline*/));
       else
         m_default_priority = fee_priority::Default;
     }
@@ -9260,7 +9252,7 @@ uint64_t wallet2::get_fee_multiplier(fee_priority priority, fee_algorithm fee_al
   struct fee_step
   {
     fee_priority maximum_priority; // Determines the maximum priority available for said fee algorithm.
-    uint64_t fee_multipliers[4]; // Determines the fee multiplier applied at various priorities for said fee algorithm.
+    uint64_t fee_multipliers[5]; // Determines the fee multiplier applied at various priorities for said fee algorithm.
   };
 
   static constexpr fee_step fee_steps[] =
@@ -9269,6 +9261,7 @@ uint64_t wallet2::get_fee_multiplier(fee_priority priority, fee_algorithm fee_al
     { fee_priority::Elevated, {1, 20, 166} },
     { fee_priority::Priority, {1, 4, 20, 166} },
     { fee_priority::Priority, {1, 5, 25, 1000} },
+    { fee_priority::Max,      {1, 4, 16, 64, 125} },
   };
 
   if (fee_algorithm == fee_algorithm::Unset)
@@ -9302,10 +9295,12 @@ uint64_t wallet2::get_fee_multiplier(fee_priority priority, fee_algorithm fee_al
 //----------------------------------------------------------------------------------------------------
 uint64_t wallet2::get_dynamic_base_fee_estimate()
 {
-  uint64_t fee;
-  boost::optional<std::string> result = m_node_rpc_proxy.get_dynamic_base_fee_estimate(FEE_ESTIMATE_GRACE_BLOCKS, fee);
+  const std::uint64_t grace_blocks = use_fork_rules(HF_VERSION_2026_SCALING)
+    ? FEE_ESTIMATE_GRACE_BLOCKS_2026 : FEE_ESTIMATE_GRACE_BLOCKS_2021;
+  std::vector<uint64_t> fees;
+  boost::optional<std::string> result = m_node_rpc_proxy.get_dynamic_base_fee_estimate(grace_blocks, fees);
   if (!result)
-    return fee;
+    return fees.at(0);
   const uint64_t base_fee = use_fork_rules(HF_VERSION_PER_BYTE_FEE) ? FEE_PER_BYTE : FEE_PER_KB;
   LOG_PRINT_L1("Failed to query base fee, using " << print_money(base_fee));
   return base_fee;
@@ -9322,20 +9317,31 @@ uint64_t wallet2::get_base_fee()
 //----------------------------------------------------------------------------------------------------
 uint64_t wallet2::get_base_fee(uint32_t priority, boost::optional<bool> use_per_byte_fee)
 {
-  return get_base_fee(fee_priority_utilities::from_integral(priority), use_per_byte_fee);
+  return get_base_fee(fee_priority_utilities::from_integral(priority, get_fee_algorithm()), use_per_byte_fee);
 }
 //----------------------------------------------------------------------------------------------------
 uint64_t wallet2::get_base_fee(fee_priority priority, boost::optional<bool> use_per_byte_fee)
 {
+  const bool use_2026_scaling = use_fork_rules(HF_VERSION_2026_SCALING);
+  const auto max_fee_per_byte = [use_2026_scaling](int priority_index) -> uint64_t
+  {
+    return use_2026_scaling
+      ? tools::wallet2::MAX_2026_FEES_PER_BYTE[std::min<size_t>(priority_index, tools::wallet2::MAX_2026_FEES_PER_BYTE.size() - 1)]
+      : tools::wallet2::MAX_2021_FEES_PER_BYTE[std::min<size_t>(priority_index, tools::wallet2::MAX_2021_FEES_PER_BYTE.size() - 1)];
+  };
+
   const bool use_2021_scaling = use_fork_rules(HF_VERSION_2021_SCALING, -30 * 1);
   if (use_2021_scaling)
   {
-    // clamp and map to 0..3 indices, mapping 0 (default, but should not end up here) to 0, and 1..4 to 0..3
-    priority = fee_priority_utilities::clamp_modified(priority);
+    // clamp and map to fee indices, mapping 0 (default, but should not end up here) to 0, and 1..5 to 0..4
+    priority = fee_priority_utilities::clamp_modified(priority, get_fee_algorithm());
     priority = fee_priority_utilities::decrease(priority);
 
+    const std::uint64_t grace_blocks = use_2026_scaling
+      ? FEE_ESTIMATE_GRACE_BLOCKS_2026 : FEE_ESTIMATE_GRACE_BLOCKS_2021;
+
     std::vector<uint64_t> fees;
-    boost::optional<std::string> result = m_node_rpc_proxy.get_dynamic_base_fee_estimate_2021_scaling(FEE_ESTIMATE_GRACE_BLOCKS, fees);
+    boost::optional<std::string> result = m_node_rpc_proxy.get_dynamic_base_fee_estimate(grace_blocks, fees);
     if (result)
     {
       MERROR("Failed to determine base fee, using default");
@@ -9348,7 +9354,7 @@ uint64_t wallet2::get_base_fee(fee_priority priority, boost::optional<bool> use_
       MERROR("Failed to determine base fee for priority " << priority_index << ", using default");
       return FEE_PER_BYTE;
     }
-    return clamp_fee_parameter(fees[priority_index], MAX_2021_FEES_PER_BYTE[std::min<size_t>(priority_index, MAX_2021_FEES_PER_BYTE.size() - 1)], "fee estimate");
+    return clamp_fee_parameter(fees[priority_index], max_fee_per_byte(priority_index), "fee estimate");
   }
   else
   {
@@ -9360,9 +9366,9 @@ uint64_t wallet2::get_base_fee(fee_priority priority, boost::optional<bool> use_
 
     const uint64_t base_fee = get_base_fee();
     const uint64_t fee_multiplier = get_fee_multiplier(priority, fee_algorithm);
-    const auto priority_index = fee_priority_utilities::as_integral(fee_priority_utilities::decrease(fee_priority_utilities::clamp_modified(priority)));
+    const auto priority_index = fee_priority_utilities::as_integral(fee_priority_utilities::decrease(fee_priority_utilities::clamp_modified(priority, fee_algorithm)));
     const bool per_byte = use_per_byte_fee ? *use_per_byte_fee : use_fork_rules(HF_VERSION_PER_BYTE_FEE, 0);
-    const uint64_t max_fee = MAX_2021_FEES_PER_BYTE[std::min<size_t>(priority_index, MAX_2021_FEES_PER_BYTE.size() - 1)] * (per_byte ? 1 : 1024);
+    const uint64_t max_fee = max_fee_per_byte(priority_index) * (per_byte ? 1 : 1024);
     return clamp_fee_parameter(base_fee, max_fee / fee_multiplier, per_byte ? "fee per byte" : "fee per kB") * fee_multiplier;
   }
 }
@@ -9373,21 +9379,34 @@ uint64_t wallet2::get_fee_quantization_mask()
   if (!use_per_byte_fee)
     return 1;
 
+  const std::uint64_t grace_blocks = use_fork_rules(HF_VERSION_2026_SCALING)
+    ? FEE_ESTIMATE_GRACE_BLOCKS_2026 : FEE_ESTIMATE_GRACE_BLOCKS_2021;
+
   uint64_t fee_quantization_mask;
-  boost::optional<std::string> result = m_node_rpc_proxy.get_fee_quantization_mask(fee_quantization_mask);
+  boost::optional<std::string> result = m_node_rpc_proxy.get_fee_quantization_mask(grace_blocks, fee_quantization_mask);
   if (result)
     return 1;
-  return clamp_fee_parameter(fee_quantization_mask, FEE_QUANTIZATION_MASK, "fee quantization mask");
+  return clamp_fee_parameter(fee_quantization_mask, cryptonote::FEE_QUANTIZATION_MASK, "fee quantization mask");
 }
 //----------------------------------------------------------------------------------------------------
-fee_algorithm wallet2::get_fee_algorithm()
+fee_algorithm wallet2::get_fee_algorithm(bool offline)
 {
-  // changes at v3, v5, v8
-  if (use_fork_rules(HF_VERSION_PER_BYTE_FEE, 0))
+  offline = offline || m_offline;
+  const auto use_fork_rules_fn = [this, offline](uint8_t version, int64_t early_blocks = 0) -> bool
+  {
+    return offline
+      ? use_fork_rules_offline(version, early_blocks)
+      : use_fork_rules(version, early_blocks);
+  };
+
+  // changes at v3, v5, v8, v17
+  if (use_fork_rules_fn(HF_VERSION_2026_SCALING, 0))
+    return fee_algorithm::HardforkV17;
+  if (use_fork_rules_fn(HF_VERSION_PER_BYTE_FEE, 0))
     return fee_algorithm::HardforkV8;
-  if (use_fork_rules(5, 0))
+  if (use_fork_rules_fn(5, 0))
     return fee_algorithm::HardforkV5;
-  if (use_fork_rules(3, -30 * 14))
+  if (use_fork_rules_fn(3, -30 * 14))
    return fee_algorithm::HardforkV3;
   return fee_algorithm::PreHardforkV3;
 }
@@ -9435,7 +9454,7 @@ uint64_t wallet2::adjust_mixin(uint64_t mixin)
 //----------------------------------------------------------------------------------------------------
 fee_priority wallet2::adjust_priority(uint32_t priority)
 {
-  return adjust_priority(fee_priority_utilities::from_integral(priority));
+  return adjust_priority(fee_priority_utilities::from_integral(priority, get_fee_algorithm()));
 }
 //----------------------------------------------------------------------------------------------------
 fee_priority wallet2::adjust_priority(fee_priority priority)
@@ -12278,6 +12297,46 @@ bool wallet2::use_fork_rules(uint8_t version, int64_t early_blocks)
     LOG_PRINT_L2("Using v" << (unsigned)version << " rules");
   else
     LOG_PRINT_L2("Not using v" << (unsigned)version << " rules");
+  return close_enough;
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::use_fork_rules_offline(uint8_t version, int64_t early_blocks) const
+{
+  // get hard fork table based on network type
+  const size_t wallet_num_hard_forks = m_nettype == TESTNET ? num_testnet_hard_forks
+    : m_nettype == STAGENET ? num_stagenet_hard_forks : num_mainnet_hard_forks;
+  const hardfork_t *wallet_hard_forks = m_nettype == TESTNET ? testnet_hard_forks
+    : m_nettype == STAGENET ? stagenet_hard_forks : mainnet_hard_forks;
+
+  // find hard fork with lowest version >= `version`
+  const hardfork_t *best_fork_info = nullptr;
+  for (std::size_t i = 0; i < wallet_num_hard_forks; ++i)
+  {
+    const hardfork_t &fork_info = wallet_hard_forks[i];
+    if (fork_info.version < version)
+      continue;
+    if (nullptr == best_fork_info || fork_info.version < best_fork_info->version)
+      best_fork_info = &fork_info;
+  }
+
+  if (nullptr == best_fork_info) // did not find fork in table
+    return false;
+
+  const int64_t height = static_cast<int64_t>(get_blockchain_current_height());
+  if (height <= 1)
+  {
+    // The wallet has synced no blocks so we can't tell what the current height is. We just assume we're on the
+    // latest fork, and therefore must be past the fork height requested.
+    LOG_PRINT_L2("Assuming the wallet is at the highest fork possible, using v"
+        << static_cast<unsigned>(version) << " rules (offline)");
+    return true;
+  }
+
+  const bool close_enough = height >= static_cast<int64_t>(best_fork_info->height) - early_blocks;
+  if (close_enough)
+    LOG_PRINT_L2("Using v" << static_cast<unsigned>(version) << " rules (offline)");
+  else
+    LOG_PRINT_L2("Not using v" << static_cast<unsigned>(version) << " rules (offline)");
   return close_enough;
 }
 //----------------------------------------------------------------------------------------------------

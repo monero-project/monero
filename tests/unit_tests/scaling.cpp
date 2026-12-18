@@ -26,22 +26,23 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-// References:
+// 2021 References:
 // - https://github.com/ArticMine/Monero-Documents/blob/master/MoneroScaling2021.pdf
 // - https://github.com/monero-project/research-lab/issues/70
 
 #include "gtest/gtest.h"
 #include "cryptonote_core/blockchain.h"
+#include "wallet/wallet2.h"
 
 TEST(fee_2021_scaling, relay_fee_cases_from_pdf)
 {
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 300000), 38000);
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 1425000), 1684 /*1680*/);
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 1500000), 1520);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 300000, HF_VERSION_2021_SCALING), 38000);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 1425000, HF_VERSION_2021_SCALING), 1684 /*1680*/);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(1200000000000, 1500000, HF_VERSION_2021_SCALING), 1520);
 
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 300000), 19000);
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 1425000), 842 /*840*/);
-  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 1500000), 760);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 300000, HF_VERSION_2021_SCALING), 19000);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 1425000, HF_VERSION_2021_SCALING), 842 /*840*/);
+  ASSERT_EQ(cryptonote::Blockchain::get_dynamic_base_fee(600000000000, 1500000, HF_VERSION_2021_SCALING), 760);
 }
 
 TEST(fee_2021_scaling, wallet_fee_cases_from_pdf)
@@ -141,4 +142,43 @@ TEST(fee_2021_scaling, rounding)
   ASSERT_THROW(cryptonote::round_money_up("18446744.073709551615", 12), std::runtime_error);
   ASSERT_THROW(cryptonote::round_money_up("18446744.073709551615", 19), std::runtime_error);
   ASSERT_EQ(cryptonote::round_money_up("18446744.073709551615", 20), "18446744.073709551615");
+}
+
+TEST(fee_2021_scaling, MAX_2021_FEES_PER_BYTE)
+{
+  uint64_t max_base_reward;
+  ASSERT_TRUE(cryptonote::get_block_reward(0, 0, 0, max_base_reward, HF_VERSION_2021_SCALING));
+
+  const uint64_t min_Mlw = CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5;
+  const uint64_t min_Mnw = min_Mlw;
+
+  std::vector<uint64_t> max_fees;
+  cryptonote::Blockchain::get_dynamic_base_fee_estimate_2021_scaling(max_base_reward, min_Mnw, min_Mlw, max_fees);
+  ASSERT_EQ(max_fees.size(), 4);
+  ASSERT_EQ(max_fees.size(), tools::wallet2::MAX_2021_FEES_PER_BYTE.size());
+  ASSERT_EQ(max_fees[0], tools::wallet2::MAX_2021_FEES_PER_BYTE[0]);
+  ASSERT_EQ(max_fees[1], tools::wallet2::MAX_2021_FEES_PER_BYTE[1]);
+  ASSERT_EQ(max_fees[2], tools::wallet2::MAX_2021_FEES_PER_BYTE[2]);
+  ASSERT_EQ(max_fees[3], tools::wallet2::MAX_2021_FEES_PER_BYTE[3]);
+}
+
+// 2026 References:
+// - https://github.com/ArticMine/Monero-Documents/blob/master/MoneroScaling2026-03.pdf
+// - https://github.com/seraphis-migration/monero/issues/44
+TEST(fee_2026_scaling, MAX_2026_FEES_PER_BYTE)
+{
+  uint64_t max_base_reward;
+  ASSERT_TRUE(cryptonote::get_block_reward(0, 0, 0, max_base_reward, HF_VERSION_2026_SCALING));
+
+  const uint64_t min_Mlw = CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V17;
+
+  std::vector<uint64_t> max_fees;
+  cryptonote::Blockchain::get_dynamic_base_fee_estimate_2026_scaling(max_base_reward, min_Mlw, max_fees);
+  ASSERT_EQ(max_fees.size(), 5);
+  ASSERT_EQ(max_fees.size(), tools::wallet2::MAX_2026_FEES_PER_BYTE.size());
+  ASSERT_EQ(max_fees[0], tools::wallet2::MAX_2026_FEES_PER_BYTE[0]);
+  ASSERT_EQ(max_fees[1], tools::wallet2::MAX_2026_FEES_PER_BYTE[1]);
+  ASSERT_EQ(max_fees[2], tools::wallet2::MAX_2026_FEES_PER_BYTE[2]);
+  ASSERT_EQ(max_fees[3], tools::wallet2::MAX_2026_FEES_PER_BYTE[3]);
+  ASSERT_EQ(max_fees[4], tools::wallet2::MAX_2026_FEES_PER_BYTE[4]);
 }
