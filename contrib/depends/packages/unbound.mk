@@ -1,8 +1,8 @@
 package=unbound
-$(package)_version=1.26.1
+$(package)_version=1.26.3
 $(package)_download_path=https://www.nlnetlabs.nl/downloads/$(package)/
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
-$(package)_sha256_hash=35a6dc0e425a9282c3426d9a3043144011bf0534aed4b73ab62c52aee0af1503
+$(package)_sha256_hash=9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04
 $(package)_dependencies=openssl
 $(package)_patches=no-expat.patch
 
