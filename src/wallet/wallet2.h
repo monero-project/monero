@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -487,7 +487,7 @@ private:
         if (version == 0)
         {
           std::pair<size_t, wallet2::transfer_container> v0_transfers;
-          FIELD(v0_transfers);
+          FIELD(v0_transfers, /*versioned=*/false);
           std::get<0>(transfers) = std::get<0>(v0_transfers);
           std::get<1>(transfers) = std::get<0>(v0_transfers) + std::get<1>(v0_transfers).size();
           std::get<2>(transfers) = std::get<1>(v0_transfers);
@@ -1163,7 +1163,7 @@ private:
       MAGIC_FIELD("monero wallet cache")
       VERSION_FIELD(2)
       FIELD(m_blockchain)
-      FIELD(m_transfers)
+      FIELD(m_transfers, /*versioned=*/version > 2)
       FIELD(m_account_public_address)
       FIELD(m_key_images)
       FIELD(m_unconfirmed_txs)

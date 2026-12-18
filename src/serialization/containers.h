@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -55,9 +55,16 @@ namespace serialization
 
 #include "container.h"
 
-template <class Archive, class Container>
+template <class Archive, class Container, class... Args>
 std::enable_if_t<::serialization::is_container<Container>::value, bool>
-do_serialize(Archive &ar, Container &c, size_t max_cnt = std::numeric_limits<size_t>::max())
+do_serialize(Archive &ar, Container &c, Args&&... args)
 {
-    return ::do_serialize_container(ar, c, max_cnt);
+    return ::do_serialize_container(ar, c, std::forward<Args>(args)...);
+}
+
+template <class Archive, class Container, class... Args>
+std::enable_if_t<::serialization::is_container<Container>::value, bool>
+do_serialize_capped(Archive &ar, Container &c, size_t max_cnt, Args&&... args)
+{
+    return ::do_serialize_container_capped(ar, c, max_cnt, std::forward<Args>(args)...);
 }
