@@ -64,7 +64,6 @@
 #include "wallet_errors.h"
 #include "common/password.h"
 #include "node_rpc_proxy.h"
-#include "message_store.h"
 #include "fee_priority.h"
 #include "fee_algorithm.h"
 #include "wallet2_basic/wallet2_types.h"
@@ -853,7 +852,7 @@ private:
     bool set_proxy(const std::string &address);
     std::string get_proxy() const;
 
-    void stop() { m_run.store(false, std::memory_order_relaxed); m_message_store.stop(); }
+    void stop() { m_run.store(false, std::memory_order_relaxed); }
     // teardown-only: a permanent stop that also aborts an in-flight daemon request
     void shutdown() { m_stopped.store(true, std::memory_order_relaxed); stop(); m_http_client->shutdown(); }
 
@@ -1549,11 +1548,6 @@ private:
     void start_background_sync();
     void stop_background_sync(const epee::wipeable_string &wallet_password, const crypto::secret_key &spend_secret_key = crypto::null_skey);
 
-    // MMS -------------------------------------------------------------------------------------------------
-    mms::message_store& get_message_store() { return m_message_store; };
-    const mms::message_store& get_message_store() const { return m_message_store; };
-    mms::multisig_wallet_state get_multisig_wallet_state() const;
-
     bool lock_keys_file();
     bool unlock_keys_file();
     bool is_keys_file_locked() const;
@@ -1729,7 +1723,6 @@ private:
     std::string m_proxy;
     std::string m_wallet_file;
     std::string m_keys_file;
-    std::string m_mms_file;
     const std::unique_ptr<epee::net_utils::http::abstract_http_client> m_http_client;
     hashchain m_blockchain;
     std::unordered_map<crypto::hash, unconfirmed_transfer_details> m_unconfirmed_txs;
@@ -1838,11 +1831,6 @@ private:
     uint64_t m_last_block_reward;
     std::unique_ptr<tools::file_locker> m_keys_file_locker;
     std::unique_ptr<tools::file_locker> m_background_keys_file_locker;
-    
-    mms::message_store m_message_store;
-    bool m_original_keys_available;
-    cryptonote::account_public_address m_original_address;
-    crypto::secret_key m_original_view_secret_key;
 
     crypto::chacha_key m_cache_key;
     boost::optional<crypto::chacha_key> m_custom_background_key = boost::none;
