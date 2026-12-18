@@ -425,7 +425,18 @@ namespace rpc
 
     cryptonote::transaction tx{};
     crypto::hash txid;
-    if(!parse_and_validate_tx_from_blob(tx_blob, tx, txid, true)
+    const bool parsed = parse_and_validate_tx_from_blob(tx_blob, tx, txid, true);
+    if (parsed && relay && m_p2p.tx_too_large_for_relay(tx_blob))
+    {
+      if (!m_core.pool_has_tx(txid, relay_category::broadcasted) && !m_core.get_blockchain_storage().have_tx(txid))
+      {
+        res.status = Message::STATUS_FAILED;
+        res.error_details = "Transaction too large to relay.";
+        res.relayed = false;
+        return;
+      }
+    }
+    else if(!parsed
       || !m_core.handle_incoming_tx(tx_blob, tx, txid, tvc, (relay ? relay_method::local : relay_method::none), false)
       || tvc.m_verifivation_failed)
     {

@@ -334,6 +334,9 @@ namespace nodetool
     uint32_t get_this_peer_port(){return m_listening_port;}
     t_payload_net_handler& get_payload_object();
 
+    //! Whether a local transaction exceeds the configured private relay capacity.
+    bool tx_too_large_for_relay(const cryptonote::blobdata& tx) const;
+
     // debug functions
     bool log_connections();
 
