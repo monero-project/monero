@@ -1,10 +1,10 @@
-FROM stagex/pallet-gcc-gnu-gnu:sx2026.06.0@sha256:c06b4e5e490d7fdc77951510b5256f889a8bd51c6fa9d6c41c7f6c4cea88f35c AS builder
-COPY --from=stagex/core-curl:sx2026.06.0@sha256:7a95abfe88eea0a7afd614d219e0b0f11fd77ce257046489baa0fbbf2fc6c088 . /
-COPY --from=stagex/core-openssl:sx2026.06.0@sha256:5fbecea19913b8c9bb2e5976b03833d44f99c98290b17ee5ef9b469470b7bbff . /
-COPY --from=stagex/core-ca-certificates:sx2026.06.0@sha256:ea7076d1bb83693fa4766c9cbd8132e59ac0981799fd8b58961c245cd360b66d . /
-COPY --from=stagex/user-patch:sx2026.06.0@sha256:1d4428893f0ea9abfabc1fb5e365c5593fe10c6ed8ffc592d6528157a4299942 . /
-COPY --from=stagex/core-cmake:sx2026.06.0@sha256:626a3fdf157efacd00c3ceb0529ae80dde1072d64fa1925aafe9819bebc92047 . /
-COPY --from=stagex/pallet-rust:sx2026.06.0@sha256:59d4d0c9e232a05ecb99348f7216b521af1b914a430059dbdb9130018f2afde1 . /
+FROM stagex/pallet-gcc-gnu-gnu:sx2026.11.1@sha256:7c3726b921c4478d6eb95ab73edca3e185bc710e61005f4cf661267816fda0da AS builder
+COPY --from=stagex/core-curl:sx2026.11.1@sha256:c6da68f9257b13f640f8970c93e0363f1608f7d90b59a967177483a857e31044 . /
+COPY --from=stagex/core-openssl:sx2026.11.1@sha256:2e56d387d0e5c88eff6da59ad71bfe79cfe0d37b4faf701167a58d204fc8f7e8 . /
+COPY --from=stagex/core-ca-certificates:sx2026.11.1@sha256:bb148429064735da38c82a8f6961494ec8337261318466d7bc0ed736f82cf606 . /
+COPY --from=stagex/user-patch:sx2026.11.1@sha256:3ee30f7804a7531803b2f5f51dc224202f6cee6f1cda221c1693b7a389a423b6 . /
+COPY --from=stagex/core-cmake:sx2026.11.1@sha256:56e44ecaa9b91e762c5267d50b4eca0eca303cf430d5bf0928bf9dca872aab54 . /
+COPY --from=stagex/pallet-rust:sx2026.11.1@sha256:2125e05dcf1b334a7ab4ce7be0d22ff2e8f4e0ef3e5b8c3337c3df9759d2b0d1 . /
 
 ENV TARGET="x86_64-pc-linux-musl"
 WORKDIR /monero
