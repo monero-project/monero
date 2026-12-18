@@ -69,18 +69,28 @@ DISABLE_VS_WARNINGS(4355)
 
 namespace nodetool
 {
+  //! How generated Tor stream isolation credentials are used with a socks proxy
+  enum class stream_isolation : std::uint8_t
+  {
+    none = 0,    //!< No generated credentials
+    best_effort, //!< Warn and stay connected if the proxy skips the credentials
+    enforced     //!< Refuse the connection if the proxy skips the credentials
+  };
+
   struct proxy
   {
     proxy()
       : max_connections(-1),
         address(),
         zone(epee::net_utils::zone::invalid),
+        isolation(stream_isolation::none),
         noise(true)
     {}
 
     std::int64_t max_connections;
     net::socks::endpoint address;
     epee::net_utils::zone zone;
+    stream_isolation isolation;
     bool noise;
   };
 
@@ -118,12 +128,19 @@ namespace nodetool
   boost::optional<std::vector<anonymous_inbound>> get_anonymous_inbounds(const boost::program_options::variables_map& vm);
   boost::optional<i2p_sam_config> get_i2p_sam_config(const boost::program_options::variables_map& vm);
 
+  /*! Assign generated Tor stream isolation credentials to `proxy`, which was
+      parsed from `uri` given to `--option`. A `uri` without a scheme defaults
+      to socks5 with a warning.
+      \return False if `proxy` cannot be isolated: the user explicitly asked
+        for another socks version, or provided credentials. */
+  bool set_tor_stream_isolation(net::socks::endpoint& proxy, boost::string_ref uri, const char* option);
+
   //! \return True if `command` is filtered (ignored/dropped) for `address`
   bool is_filtered_command(epee::net_utils::network_address const& address, int command);
 
   // hides boost::future and chrono stuff from mondo template file
   boost::optional<boost::asio::ip::tcp::socket>
-  socks_connect_internal(const std::atomic<bool>& stop_signal, boost::asio::io_context& service, const net::socks::endpoint& proxy, const epee::net_utils::network_address& remote);
+  socks_connect_internal(const std::atomic<bool>& stop_signal, boost::asio::io_context& service, const net::socks::endpoint& proxy, const epee::net_utils::network_address& remote, stream_isolation isolation = stream_isolation::none);
   [[nodiscard]] boost::optional<std::pair<boost::asio::ip::tcp::socket, std::string>>
   sam_connect_internal(const std::atomic<bool>& stop_signal, boost::asio::io_context& service, const boost::asio::ip::tcp::endpoint& router, const net::i2p_address& remote, const std::string& session_id);
 
@@ -225,6 +242,7 @@ namespace nodetool
           m_saved_anchors(),
           m_config{},
           m_proxy_address(),
+          m_proxy_isolation(stream_isolation::none),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
           m_can_pingback(false)
@@ -245,6 +263,7 @@ namespace nodetool
           m_saved_anchors(),
           m_config{},
           m_proxy_address(),
+          m_proxy_isolation(stream_isolation::none),
           m_current_number_of_out_peers(0),
           m_current_number_of_in_peers(0),
           m_can_pingback(false)
@@ -264,6 +283,7 @@ namespace nodetool
       std::vector<anchor_peerlist_entry> m_saved_anchors;
       config m_config;
       net::socks::endpoint m_proxy_address;
+      stream_isolation m_proxy_isolation;
 
       std::string m_sam_session_id;
       boost::asio::ip::tcp::endpoint m_sam_router_endpoint;
@@ -581,6 +601,7 @@ namespace nodetool
     extern const command_line::arg_descriptor<std::vector<std::string> > arg_p2p_seed_node;
     extern const command_line::arg_descriptor<std::vector<std::string> > arg_tx_proxy;
     extern const command_line::arg_descriptor<std::string> arg_i2p_sam;
+    extern const command_line::arg_descriptor<bool> arg_enforce_tor_stream_isolation;
     extern const command_line::arg_descriptor<std::vector<std::string> > arg_anonymous_inbound;
     extern const command_line::arg_descriptor<std::string> arg_ban_list;
     extern const command_line::arg_descriptor<bool> arg_p2p_hide_my_port;
