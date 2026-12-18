@@ -34,6 +34,8 @@
 #include <stdexcept>
 
 #include "storages/parserse_base_utils.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 namespace epee
 {
@@ -42,7 +44,7 @@ namespace epee
     template<typename T>
     void write_hex(T&& out, const span<const std::uint8_t> src)
     {
-      static constexpr const char hex[] = u8"0123456789abcdef";
+      static constexpr const auto& hex = u8"0123456789abcdef"_u8c;
       static_assert(sizeof(hex) == 17, "bad string size");
       for (const std::uint8_t byte : src)
       {

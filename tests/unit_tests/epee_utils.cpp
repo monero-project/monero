@@ -65,6 +65,8 @@
 #include "span.h"
 #include "string_tools.h"
 #include "storages/parserse_base_utils.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1316,7 +1318,7 @@ TEST(ToHex, Formatted)
 
 TEST(FromHex, ToString)
 {
-  static constexpr const char hex[] = u8"deadbeeffY";
+  static constexpr const auto& hex = u8"deadbeeffY"_u8c;
   static constexpr const char binary[] = {
     char(0xde), char(0xad), char(0xbe), char(0xef), 0x00
   };
@@ -1335,7 +1337,7 @@ TEST(FromHex, ToString)
 
 TEST(FromHex, ToBuffer)
 {
-  static constexpr const char hex[] = u8"deadbeeffY";
+  static constexpr const auto& hex = u8"deadbeeffY"_u8c;
   static constexpr const std::uint8_t binary[] = {0xde, 0xad, 0xbe, 0xef};
 
   std::vector<std::uint8_t> out{};
