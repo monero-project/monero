@@ -195,6 +195,7 @@ is: `hidden-service-address,[bind-ip:]port[,max_connections]`. Examples:
 --anonymous-inbound rveahdfho7wo4b2m.onion:18083,18083,100
 --anonymous-inbound rveahdfho7wo4b2m.onion:18083,127.0.0.1:18083
 --anonymous-inbound rveahdfho7wo4b2m.onion:18083,127.0.0.1:18083,100
+--anonymous-inbound rveahdfho7wo4b2m.onion:18083,[::1]:18083,100
 --anonymous-inbound udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p,18083
 --anonymous-inbound udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p,18083,100
 --anonymous-inbound udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p,127.0.0.1:18083
@@ -206,8 +207,9 @@ a valid Tor or I2P address. This tells the daemon the **inbound** hidden
 service as configured for the local Tor or I2P daemons.
 
 Everything between `,`s specify the bind ip and bind port. The IP address is
-optional, and defaults to `127.0.0.1`. The Tor and I2P daemons must be
-configured to forward incoming hidden service connections to this IP/Port pair.
+optional, and defaults to `127.0.0.1`. An explicit IPv6 loopback bind uses
+`[::1]:port`. The Tor and I2P daemons must be configured to forward incoming
+hidden service connections to this IP/Port pair.
 
 Everything after the second `,` is used to specify the number of max inbound
 connections. The field is optional.
