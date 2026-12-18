@@ -306,11 +306,10 @@ std::shared_ptr<straus_cached_data> straus_init_cache(const std::vector<Multiexp
   std::shared_ptr<straus_cached_data> cache(new straus_cached_data());
 
 #ifdef RAW_MEMORY_BLOCK
-  const size_t offset = cache->size;
-  cache->multiples = (ge_cached*)aligned_realloc(cache->multiples, sizeof(ge_cached) * ((1<<STRAUS_C)-1) * std::max(offset, N), 4096);
+  cache->multiples = (ge_cached*)aligned_malloc(sizeof(ge_cached) * ((1<<STRAUS_C)-1) * N, 4096);
   CHECK_AND_ASSERT_THROW_MES(cache->multiples, "Out of memory");
   cache->size = N;
-  for (size_t j=offset;j<N;++j)
+  for (size_t j=0;j<N;++j)
   {
     ge_p3_to_cached(&CACHE_OFFSET(cache, j, 1), &data[j].point);
     for (size_t i=2;i<1<<STRAUS_C;++i)
