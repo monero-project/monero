@@ -62,9 +62,13 @@ namespace nodetool
     return ip.is_v4_mapped() || ip.is_unspecified();
   }
 
+  //! Remove forbidden IPv6 and RFC 6598 shared IPv4 addresses from handshake and timed sync replies.
+  void filter_outgoing_peerlist(std::vector<peerlist_entry>& peers);
+
+  //! Sanitize incoming peer lists before merging them into the local peer list.
   //! Applies the peer acceptance rules shared by node_server and the peer list fuzzer: drops
-  //! forbidden IPv6 (IPv4-mapped and unspecified), loopback/local, all-zero IPv4 and RPC-on-P2P-port
-  //! addresses and invalid pruning seeds, and clears last_seen on the kept entries.
+  //! forbidden IPv6 (IPv4-mapped and unspecified), loopback/local, all-zero IPv4, RFC 6598 shared
+  //! IPv4 and RPC-on-P2P-port addresses and invalid pruning seeds, and clears last_seen on the kept entries.
   void sanitize_peerlist(std::vector<peerlist_entry>& local_peerlist);
 
   struct peerlist_types
