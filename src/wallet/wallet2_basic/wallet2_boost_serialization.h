@@ -44,6 +44,9 @@
 
 //forward declarations
 
+#define WALLET2_BASIC_LOAD_ONLY() static_assert(typename Archive::is_loading(), \
+    "Boost serialization for this type is deprecated. Only loading is supported")
+
 namespace boost
 {
 namespace serialization
@@ -51,6 +54,7 @@ namespace serialization
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::multisig_info::LR &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_L;
     a & x.m_R;
 }
@@ -58,6 +62,7 @@ void serialize(Archive &a, wallet2_basic::multisig_info::LR &x, const unsigned i
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::multisig_info &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_signer;
     a & x.m_LR;
     a & x.m_partial_key_images;
@@ -118,6 +123,7 @@ initialize_transfer_details(Archive &a, wallet2_basic::transfer_details &x, cons
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::hashchain &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_offset;
     a & x.m_genesis;
     a & x.m_blockchain;
@@ -126,6 +132,7 @@ void serialize(Archive &a, wallet2_basic::hashchain &x, const unsigned int ver)
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::transfer_details &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_block_height;
     a & x.m_global_output_index;
     a & x.m_internal_output_index;
@@ -225,6 +232,7 @@ void serialize(Archive &a, wallet2_basic::transfer_details &x, const unsigned in
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::unconfirmed_transfer_details &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_change;
     a & x.m_sent_time;
     if (ver < 5)
@@ -274,6 +282,7 @@ void serialize(Archive &a, wallet2_basic::unconfirmed_transfer_details &x, const
 template <class Archive>
 void serialize(Archive &a, wallet2_basic::confirmed_transfer_details &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_amount_in;
     a & x.m_amount_out;
     a & x.m_change;
@@ -321,6 +330,7 @@ void serialize(Archive &a, wallet2_basic::confirmed_transfer_details &x, const u
 template <class Archive>
 void serialize(Archive& a, wallet2_basic::payment_details& x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_tx_hash;
     a & x.m_amount;
     a & x.m_block_height;
@@ -356,6 +366,7 @@ void serialize(Archive& a, wallet2_basic::payment_details& x, const unsigned int
 template <class Archive>
 void serialize(Archive& a, wallet2_basic::pool_payment_details& x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_pd;
     a & x.m_double_spend_seen;
 }
@@ -363,6 +374,7 @@ void serialize(Archive& a, wallet2_basic::pool_payment_details& x, const unsigne
 template <class Archive>
 void serialize(Archive& a, wallet2_basic::address_book_row& x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.m_address;
     if (ver < 18)
     {
@@ -401,6 +413,7 @@ void serialize(Archive& a, wallet2_basic::address_book_row& x, const unsigned in
 template <class Archive>
 inline void serialize(Archive& a, wallet2_basic::background_synced_tx_t &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.index_in_background_sync_data;
     a & x.tx;
     a & x.output_indices;
@@ -412,6 +425,7 @@ inline void serialize(Archive& a, wallet2_basic::background_synced_tx_t &x, cons
 template <class Archive>
 inline void serialize(Archive& a, wallet2_basic::background_sync_data_t &x, const unsigned int ver)
 {
+    WALLET2_BASIC_LOAD_ONLY();
     a & x.first_refresh_done;
     a & x.start_height;
     a & x.txs;
