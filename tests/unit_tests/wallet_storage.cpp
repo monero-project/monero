@@ -570,7 +570,7 @@ TEST(wallet_storage, store_to_rejects_keys_overlapping_cache)
     }
 }
 
-#ifndef WIN32
+#ifndef _WIN32
 TEST(wallet_storage, store_to_rejects_cache_symlink_target)
 {
     const path fixture = unit_test::data_dir / "wallet_00fd416a";
