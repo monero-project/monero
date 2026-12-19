@@ -593,12 +593,10 @@ namespace cryptonote
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------
-    template<class t_core>
-    int t_cryptonote_protocol_handler<t_core>::handle_notify_new_block(int command, NOTIFY_NEW_BLOCK::request& arg, cryptonote_connection_context& context)
+  template<class t_core>
+  int t_cryptonote_protocol_handler<t_core>::handle_notify_new_block(int command, NOTIFY_NEW_BLOCK::request& arg, cryptonote_connection_context& context)
   {
     // @TODO: Eventually drop support for this endpoint
-
-    MLOGIF_P2P_MESSAGE(crypto::hash hash; cryptonote::block b; bool ret = cryptonote::parse_and_validate_block_from_blob(arg.b.block, b, &hash);, ret, context << "Received NOTIFY_NEW_BLOCK " << hash << " (height " << arg.current_blockchain_height << ", " << arg.b.txs.size() << " txes)");
 
     // Redirect this request form to fluffy block handling
     NOTIFY_NEW_FLUFFY_BLOCK::request fluffy_arg;
@@ -620,10 +618,18 @@ namespace cryptonote
     }
 
     // sanity check block blob size
-    if (!m_core.check_incoming_block_size(arg.b.block))
+    const auto size_result = m_core.check_incoming_block_size(arg.b.block);
+    if (size_result == block_size_result::rejected)
     {
       drop_connection(context, false, false);
       return LEVIN_ERROR_CONNECTION;
+    }
+
+    if (size_result == block_size_result::unknown_parent)
+    {
+      set_sync_state(context, cryptonote_connection_context::state_synchronizing);
+      send_initial_chain_request(context);
+      return 1;
     }
 
     // Parse and quick hash incoming block, dropping the connection on failure
@@ -648,7 +654,8 @@ namespace cryptonote
     // Log block info
     const uint64_t new_block_height = get_block_height(new_block);
     const uint64_t peer_height = arg.current_blockchain_height;
-    MLOG_P2P_MESSAGE(context << "Received NOTIFY_NEW_FLUFFY_BLOCK " << new_block_hash << " (height "
+    MLOG_P2P_MESSAGE(context << "Received " << (command == NOTIFY_NEW_BLOCK::ID ? "NOTIFY_NEW_BLOCK" : "NOTIFY_NEW_FLUFFY_BLOCK")
+      << " " << new_block_hash << " (height "
       << new_block_height << ", " << arg.b.txs.size() << " txes, peer's height: " << peer_height << ")");
 
     // Pause mining while verifying an unknown block to avoid wasted mining cycles.
@@ -716,23 +723,26 @@ namespace cryptonote
         // Instead of requesting missing transactions by hash like BTC,
         // we do it by index (thanks to a suggestion from moneromooo) because
         // we're way cooler .. and also because they're smaller than hashes.
-        std::vector<uint64_t> need_tx_indices;
-        need_tx_indices.reserve(new_block.tx_hashes.size());
-
-        // Collect need_tx_indices by polling blockchain storage and mempool storage
-        for (size_t tx_idx = 0; tx_idx < new_block.tx_hashes.size(); ++tx_idx)
+        std::vector<uint64_t> need_tx_indices = std::move(bvc.m_missing_tx_indices);
+        if (need_tx_indices.empty())
         {
-          const crypto::hash &tx_hash = new_block.tx_hashes[tx_idx];
+          need_tx_indices.reserve(new_block.tx_hashes.size());
 
-          std::vector<cryptonote::blobdata> tx_blobs;
-          std::vector<crypto::hash> missed_txs;
+          // Collect need_tx_indices by polling blockchain storage and mempool storage
+          for (size_t tx_idx = 0; tx_idx < new_block.tx_hashes.size(); ++tx_idx)
+          {
+            const crypto::hash &tx_hash = new_block.tx_hashes[tx_idx];
 
-          bool need_tx = !m_core.pool_has_tx(tx_hash);
-          need_tx = need_tx && (!m_core.get_transactions({tx_hash}, tx_blobs, missed_txs, /*pruned=*/true)
-            || !missed_txs.empty());
+            std::vector<cryptonote::blobdata> tx_blobs;
+            std::vector<crypto::hash> missed_txs;
 
-          if (need_tx)
-            need_tx_indices.push_back(tx_idx);
+            bool need_tx = !m_core.pool_has_tx(tx_hash);
+            need_tx = need_tx && (!m_core.get_transactions({tx_hash}, tx_blobs, missed_txs, /*pruned=*/true)
+              || !missed_txs.empty());
+
+            if (need_tx)
+              need_tx_indices.push_back(tx_idx);
+          }
         }
 
         // Make request form
