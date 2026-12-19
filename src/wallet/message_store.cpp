@@ -40,7 +40,7 @@
 #include "serialization/binary_utils.h"
 #include "common/base58.h"
 #include "common/util.h"
-#include "common/utf8.h"
+#include "mnemonics/utf8.h"
 #include "string_tools.h"
 
 
@@ -715,7 +715,7 @@ std::string message_store::get_sanitized_text(const std::string &text, size_t ma
 
   try
   {
-    sanitized_text = tools::utf8canonical(sanitized_text, [](wint_t c)
+    sanitized_text = tools::utf8canonical(sanitized_text, [](utf8proc_int32_t c)
     {
       if ((c < 0x20) || (c == 0x7f) || (c >= 0x80 && c <= 0x9f))
       {
