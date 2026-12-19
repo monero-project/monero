@@ -502,6 +502,22 @@ TEST(multisig, make_nofn_fast_setup_invalid)
   EXPECT_TRUE(wallets[0].get_multisig_status().is_ready);
 }
 
+TEST(multisig, save_rejects_stale_selected_transfer)
+{
+  tools::wallet2 wallet;
+  make_wallet(0, wallet);
+  ASSERT_EQ(0u, wallet.get_num_transfer_details());
+
+  tools::wallet2::pending_tx ptx;
+  ptx.selected_transfers.push_back(0);
+  ptx.construction_data.selected_transfers.push_back(0);
+
+  tools::wallet2::multisig_tx_set txs;
+  txs.m_ptx.push_back(ptx);
+
+  EXPECT_THROW(wallet.save_multisig_tx(txs), tools::error::wallet_internal_error);
+}
+
 TEST(multisig, reload_after_intermediate_exchange)
 {
   const boost::filesystem::path test_dir = boost::filesystem::temp_directory_path() /
