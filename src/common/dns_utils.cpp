@@ -374,19 +374,17 @@ std::string address_from_txt_record(const std::string& s)
   pos += 18; // move past "recipient_address="
   // find the next semicolon
   auto pos2 = s.find(";", pos);
-  if (pos2 != std::string::npos)
-  {
-    // length of address == 95, we can at least validate that much here
-    if (pos2 - pos == 95)
-    {
-      return s.substr(pos, 95);
-    }
-    else if (pos2 - pos == 106) // length of address == 106 --> integrated address
-    {
-      return s.substr(pos, 106);
-    }
-  }
-  return {};
+  if (pos2 == std::string::npos)
+    return {};
+  // 95 == standard address, 106 == integrated address
+  const size_t len = pos2 - pos;
+  if (len != 95 && len != 106)
+    return {};
+  // only base58 chars; the address is shown to the user before it's parsed
+  static const char base58_alphabet[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  if (s.find_first_not_of(base58_alphabet, pos) < pos2)
+    return {};
+  return s.substr(pos, len);
 }
 /**
  * @brief gets a monero address from the TXT record of a DNS entry
