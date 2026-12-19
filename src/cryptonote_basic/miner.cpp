@@ -247,7 +247,7 @@ namespace cryptonote
     MGINFO("Mining autodetection: " << m_threads_autodetect.size() << " threads: " << hs << " H/s");
 
     // when we don't increase by at least 2%, stop, otherwise check next
-    // if N and N+1 have mostly the same hash rate, we want to "lighter" one
+    // if N and N+1 have mostly the same hash rate, we want the "lighter" one
     bool found = false;
     if (m_threads_autodetect.size() > 1)
     {
@@ -1049,7 +1049,7 @@ namespace cryptonote
                   }
 
                   // Possible status are Charging, Full, Discharging, Not Charging, and Unknown
-                  // We are only need to handle negative states right now
+                  // We only need to handle negative states right now
                   std::string power_supply_status;
                   std::getline(power_supply_status_stream, power_supply_status);
                   if (boost::starts_with(power_supply_status, "Charging") || boost::starts_with(power_supply_status, "Full"))
