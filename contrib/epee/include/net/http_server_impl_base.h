@@ -96,7 +96,7 @@ namespace epee
       MGINFO("Binding on " << bind_ip << " (IPv4):" << bind_port);
       if (use_ipv6)
       {
-        MGINFO("Binding on " << bind_ipv6_address << " (IPv6):" << bind_port);
+        MGINFO("Binding on [" << bind_ipv6_address << "] (IPv6):" << bind_port);
       }
       bool res = m_net_server.init_server(bind_port, bind_ip, bind_port, bind_ipv6_address, use_ipv6, require_ipv4, std::move(ssl_options));
       if(!res)
