@@ -111,9 +111,8 @@ static crypto::chacha_iv make_iv(const crypto::key_image &key_image, const crypt
   return iv;
 }
 
-static std::string encrypt(const std::string &plaintext, const crypto::key_image &key_image, const crypto::chacha_key &key, uint8_t field)
+static std::string encrypt(const std::string &plaintext, const crypto::chacha_key &key, const crypto::chacha_iv &iv)
 {
-  const crypto::chacha_iv iv = make_iv(key_image, key, field);
   std::string ciphertext;
   ciphertext.resize(plaintext.size() + sizeof(iv));
   crypto::chacha20(plaintext.data(), plaintext.size(), key, iv, &ciphertext[sizeof(iv)]);
@@ -123,14 +122,17 @@ static std::string encrypt(const std::string &plaintext, const crypto::key_image
 
 static std::string encrypt(const crypto::key_image &key_image, const crypto::chacha_key &key, uint8_t field)
 {
-  return encrypt(std::string((const char*)&key_image, sizeof(key_image)), key_image, key, field);
+  return encrypt(std::string((const char*)&key_image, sizeof(key_image)), key, make_iv(key_image, key, field));
 }
 
-static std::string decrypt(const std::string &ciphertext, const crypto::key_image &key_image, const crypto::chacha_key &key, uint8_t field)
+static std::string decrypt(const std::string &ciphertext, const crypto::chacha_key &key)
 {
-  const crypto::chacha_iv iv = make_iv(key_image, key, field);
+  crypto::chacha_iv iv;
   std::string plaintext;
   THROW_WALLET_EXCEPTION_IF(ciphertext.size() < sizeof(iv), tools::error::wallet_internal_error, "Bad ciphertext text");
+  // The IV is stored with the ciphertext so records written with the old
+  // deterministic IV scheme remain readable.
+  memcpy(&iv, ciphertext.data(), sizeof(iv));
   plaintext.resize(ciphertext.size() - sizeof(iv));
   crypto::chacha20(ciphertext.data() + sizeof(iv), ciphertext.size() - sizeof(iv), key, iv, &plaintext[0]);
   return plaintext;
@@ -143,7 +145,8 @@ static void store_relative_ring(MDB_txn *txn, MDB_dbi &dbi, const crypto::key_im
   key.mv_data = (void*)key_ciphertext.data();
   key.mv_size = key_ciphertext.size();
   std::string compressed_ring = compress_ring(relative_ring, V1TAG);
-  std::string data_ciphertext = encrypt(compressed_ring, key_image, chacha_key, 1);
+  // Keep the lookup key deterministic, but never reuse the ring data IV.
+  std::string data_ciphertext = encrypt(compressed_ring, chacha_key, crypto::rand<crypto::chacha_iv>());
   data.mv_size = data_ciphertext.size();
   data.mv_data = (void*)data_ciphertext.c_str();
   int dbr = mdb_put(txn, dbi, &key, &data, 0);
@@ -365,12 +368,12 @@ bool ringdb::get_rings(const crypto::chacha_key &chacha_key, const std::vector<c
 
   std::vector<uint64_t> outs;
   bool try_v0 = false;
-  std::string data_plaintext = decrypt(std::string((const char*)data.mv_data, data.mv_size), key_image, chacha_key, 1);
+  std::string data_plaintext = decrypt(std::string((const char*)data.mv_data, data.mv_size), chacha_key);
   try { outs = decompress_ring(data_plaintext, V1TAG); if (outs.empty()) try_v0 = true; }
   catch(...) { try_v0 = true; }
   if (try_v0)
   {
-    data_plaintext = decrypt(std::string((const char*)data.mv_data, data.mv_size), key_image, chacha_key, 0);
+    data_plaintext = decrypt(std::string((const char*)data.mv_data, data.mv_size), chacha_key);
     outs = decompress_ring(data_plaintext, 0);
   }
   MDEBUG("Found ring for key image " << key_image << ":");

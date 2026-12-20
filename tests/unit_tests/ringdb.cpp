@@ -73,6 +73,7 @@ class RingDB: public tools::ringdb
 public:
   RingDB(const char *genesis = ""): tools::ringdb(make_filename(), genesis) { }
   ~RingDB() { close(); boost::filesystem::remove_all(filename); free(filename); }
+  const char *get_filename() const { return filename; }
 
 private:
   std::string make_filename()
@@ -94,6 +95,39 @@ private:
   char *filename;
 };
 
+static bool get_first_ring_value(const char *filename, const char *genesis, std::string &value)
+{
+  MDB_env *env = nullptr;
+  MDB_txn *txn = nullptr;
+  MDB_cursor *cursor = nullptr;
+  MDB_dbi dbi;
+  MDB_val key, data;
+  bool ok = false;
+
+  if (mdb_env_create(&env) != 0 || mdb_env_set_maxdbs(env, 2) != 0 || mdb_env_open(env, filename, MDB_RDONLY, 0) != 0)
+    goto done;
+  if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) != 0)
+    goto done;
+  if (mdb_dbi_open(txn, (std::string("rings-") + genesis).c_str(), 0, &dbi) != 0)
+    goto done;
+  if (mdb_cursor_open(txn, dbi, &cursor) != 0)
+    goto done;
+  if (mdb_cursor_get(cursor, &key, &data, MDB_FIRST) != 0)
+    goto done;
+
+  value.assign(static_cast<const char *>(data.mv_data), data.mv_size);
+  ok = true;
+
+done:
+  if (cursor)
+    mdb_cursor_close(cursor);
+  if (txn)
+    mdb_txn_abort(txn);
+  if (env)
+    mdb_env_close(env);
+  return ok;
+}
+
 TEST(ringdb, not_found)
 {
   RingDB ringdb;
@@ -109,6 +143,28 @@ TEST(ringdb, found)
   ASSERT_TRUE(ringdb.set_ring(KEY_1, KEY_IMAGE_1, outs, false));
   ASSERT_TRUE(ringdb.get_ring(KEY_1, KEY_IMAGE_1, outs2));
   ASSERT_EQ(outs, outs2);
+}
+
+TEST(ringdb, rewrite_uses_a_new_iv)
+{
+  RingDB ringdb;
+  const std::vector<uint64_t> outs = {43, 7320, 8429};
+  const std::string filename = ringdb.get_filename();
+  std::string first, second;
+
+  ASSERT_TRUE(ringdb.set_ring(KEY_1, KEY_IMAGE_1, outs, false));
+  ringdb.close();
+  ASSERT_TRUE(get_first_ring_value(filename.c_str(), "", first));
+
+  tools::ringdb rewritten(filename, "");
+  ASSERT_TRUE(rewritten.set_ring(KEY_1, KEY_IMAGE_1, outs, false));
+  std::vector<uint64_t> restored;
+  ASSERT_TRUE(rewritten.get_ring(KEY_1, KEY_IMAGE_1, restored));
+  ASSERT_EQ(outs, restored);
+  rewritten.close();
+
+  ASSERT_TRUE(get_first_ring_value(filename.c_str(), "", second));
+  ASSERT_NE(first, second);
 }
 
 TEST(ringdb, convert)
