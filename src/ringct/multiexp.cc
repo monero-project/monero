@@ -44,16 +44,7 @@ extern "C"
 //#define MULTIEXP_PERF(x) x
 #define MULTIEXP_PERF(x)
 
-#define RAW_MEMORY_BLOCK
-//#define ALTERNATE_LAYOUT
 //#define TRACK_STRAUS_ZERO_IDENTITY
-
-//   per points us for N/B points (B point bands)
-//   raw   alt   128/192  4096/192  4096/4096
-//   0     0     52.6     71        71.2
-//   0     1     53.2     72.2      72.4
-//   1     0     52.7     67        67.1
-//   1     1     52.8     70.4      70.2
 
 // Pippenger:
 //      1       2       3       4       5       6       7       8       9       bestN
@@ -272,28 +263,13 @@ rct::key bos_coster_heap_conv_robust(std::vector<MultiexpData> data)
 
 struct straus_cached_data
 {
-#ifdef RAW_MEMORY_BLOCK
   size_t size;
   ge_cached *multiples;
   straus_cached_data(): size(0), multiples(NULL) {}
   ~straus_cached_data() { aligned_free(multiples); }
-#else
-  std::vector<std::vector<ge_cached>> multiples;
-#endif
 };
-#ifdef RAW_MEMORY_BLOCK
-#ifdef ALTERNATE_LAYOUT
-#define CACHE_OFFSET(cache,point,digit) cache->multiples[(point)*((1<<STRAUS_C)-1)+((digit)-1)]
-#else
+
 #define CACHE_OFFSET(cache,point,digit) cache->multiples[(point)+cache->size*((digit)-1)]
-#endif
-#else
-#ifdef ALTERNATE_LAYOUT
-#define CACHE_OFFSET(cache,point,digit) local_cache->multiples[j][digit-1]
-#else
-#define CACHE_OFFSET(cache,point,digit) local_cache->multiples[digit][j]
-#endif
-#endif
 
 std::shared_ptr<straus_cached_data> straus_init_cache(const std::vector<MultiexpData> &data, size_t N)
 {
@@ -305,7 +281,6 @@ std::shared_ptr<straus_cached_data> straus_init_cache(const std::vector<Multiexp
   ge_p3 p3;
   std::shared_ptr<straus_cached_data> cache(new straus_cached_data());
 
-#ifdef RAW_MEMORY_BLOCK
   cache->multiples = (ge_cached*)aligned_malloc(sizeof(ge_cached) * ((1<<STRAUS_C)-1) * N, 4096);
   CHECK_AND_ASSERT_THROW_MES(cache->multiples, "Out of memory");
   cache->size = N;
@@ -319,40 +294,6 @@ std::shared_ptr<straus_cached_data> straus_init_cache(const std::vector<Multiexp
       ge_p3_to_cached(&CACHE_OFFSET(cache, j, i), &p3);
     }
   }
-#else
-#ifdef ALTERNATE_LAYOUT
-  const size_t offset = cache->multiples.size();
-  cache->multiples.resize(std::max(offset, N));
-  for (size_t i = offset; i < N; ++i)
-  {
-    cache->multiples[i].resize((1<<STRAUS_C)-1);
-    ge_p3_to_cached(&cache->multiples[i][0], &data[i].point);
-    for (size_t j=2;j<1<<STRAUS_C;++j)
-    {
-      ge_add(&p1, &data[i].point, &cache->multiples[i][j-2]);
-      ge_p1p1_to_p3(&p3, &p1);
-      ge_p3_to_cached(&cache->multiples[i][j-1], &p3);
-    }
-  }
-#else
-  cache->multiples.resize(1<<STRAUS_C);
-  size_t offset = cache->multiples[1].size();
-  cache->multiples[1].resize(std::max(offset, N));
-  for (size_t i = offset; i < N; ++i)
-    ge_p3_to_cached(&cache->multiples[1][i], &data[i].point);
-  for (size_t i=2;i<1<<STRAUS_C;++i)
-    cache->multiples[i].resize(std::max(offset, N));
-  for (size_t j=offset;j<N;++j)
-  {
-    for (size_t i=2;i<1<<STRAUS_C;++i)
-    {
-      ge_add(&p1, &data[j].point, &cache->multiples[i-1][j]);
-      ge_p1p1_to_p3(&p3, &p1);
-      ge_p3_to_cached(&cache->multiples[i][j], &p3);
-    }
-  }
-#endif
-#endif
   MULTIEXP_PERF(PERF_TIMER_STOP(multiples));
 
   return cache;
@@ -360,14 +301,7 @@ std::shared_ptr<straus_cached_data> straus_init_cache(const std::vector<Multiexp
 
 size_t straus_get_cache_size(const std::shared_ptr<straus_cached_data> &cache)
 {
-  size_t sz = 0;
-#ifdef RAW_MEMORY_BLOCK
-  sz += cache->size * sizeof(ge_cached) * ((1<<STRAUS_C)-1);
-#else
-  for (const auto &e0: cache->multiples)
-    sz += e0.size() * sizeof(ge_cached);
-#endif
-  return sz;
+  return cache->size * sizeof(ge_cached) * ((1<<STRAUS_C)-1);
 }
 
 ge_p3 straus_p3(const std::vector<MultiexpData> &data, const std::shared_ptr<straus_cached_data> &cache, size_t STEP)
