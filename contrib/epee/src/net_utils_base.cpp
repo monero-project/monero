@@ -18,6 +18,23 @@ static inline uint32_t make_ipv4_cidr_mask(const uint8_t mask)
 
 namespace epee { namespace net_utils
 {
+	static bool is_ipv6_unique_local(const boost::asio::ip::address_v6& ip)
+	{
+		const boost::asio::ip::address_v6::bytes_type bytes = ip.to_bytes();
+		return (bytes[0] & 0xfe) == 0xfc;
+	}
+
+	/*
+	local ipv6 area
+	fc00:: ... fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff (unique local)
+	fe80:: ... febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff (link-local)
+	fec0:: ... feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff (site-local)
+	*/
+	static bool is_ipv6_local(const boost::asio::ip::address_v6& ip)
+	{
+		return ip.is_link_local() || ip.is_site_local() || is_ipv6_unique_local(ip);
+	}
+
 	bool ipv4_network_address::equal(const ipv4_network_address& other) const noexcept
 	{ return is_same_host(other) && port() == other.port(); }
 
@@ -42,7 +59,7 @@ namespace epee { namespace net_utils
 
 	std::string ipv6_network_address::host_str() const { return m_address.to_string(); }
 	bool ipv6_network_address::is_loopback() const { return m_address.is_loopback(); }
-	bool ipv6_network_address::is_local() const { return m_address.is_link_local(); }
+	bool ipv6_network_address::is_local() const { return is_ipv6_local(m_address); }
 
 	std::optional<ipv4_network_address> get_ipv4_mapped_address(const ipv6_network_address& address)
 	{
@@ -53,12 +70,6 @@ namespace epee { namespace net_utils
 		const boost::asio::ip::address_v4 ipv4 =
 			boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, ip);
 		return ipv4_network_address{SWAP32BE(ipv4.to_uint()), address.port()};
-	}
-
-	static bool is_ipv6_unique_local(const boost::asio::ip::address_v6& ip)
-	{
-		const boost::asio::ip::address_v6::bytes_type bytes = ip.to_bytes();
-		return (bytes[0] & 0xfe) == 0xfc;
 	}
 
 	bool should_group_ipv6_by_prefix(const boost::asio::ip::address_v6& ip)
@@ -122,7 +133,7 @@ namespace epee { namespace net_utils
 
 	std::string ipv6_network_subnet::host_str() const { return str(); }
 	bool ipv6_network_subnet::is_loopback() const { return subnet().is_loopback(); }
-	bool ipv6_network_subnet::is_local() const { return subnet().is_link_local(); }
+	bool ipv6_network_subnet::is_local() const { return is_ipv6_local(subnet()); }
 	bool ipv6_network_subnet::matches(const ipv6_network_address &address) const
 	{
 		return get_ipv6_subnet_address(address.ip(), m_mask) == subnet();

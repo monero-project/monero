@@ -95,6 +95,29 @@ TEST(peer_list, rejects_ipv4_link_local_by_default)
   EXPECT_TRUE(white.empty());
 }
 
+TEST(peer_list, rejects_ipv6_unique_local_by_default)
+{
+  nodetool::peerlist_manager plm;
+  ASSERT_TRUE(plm.init(nodetool::peerlist_types{}, false));
+
+  const nodetool::peerlist_entry unique_local{
+    epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("fd00::1"), 18080}, 1, 0};
+  const nodetool::peerlist_entry site_local{
+    epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("fec0::1"), 18080}, 2, 0};
+  const nodetool::peerlist_entry public_peer{
+    epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6("2001:db8::1"), 18080}, 3, 0};
+  ASSERT_TRUE(plm.merge_peerlist({unique_local, site_local, public_peer}));
+  ASSERT_TRUE(plm.append_with_peer_white(unique_local));
+
+  std::vector<nodetool::peerlist_entry> gray;
+  std::vector<nodetool::peerlist_entry> white;
+  plm.get_peerlist(gray, white);
+
+  ASSERT_EQ(1u, gray.size());
+  EXPECT_EQ(public_peer.adr, gray[0].adr);
+  EXPECT_TRUE(white.empty());
+}
+
 TEST(peer_list, merge_peer_lists)
 {
   //([^ \t]*)\t([^ \t]*):([^ \t]*) \tlast_seen: d(\d+)\.h(\d+)\.m(\d+)\.s(\d+)\n

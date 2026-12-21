@@ -1744,6 +1744,32 @@ TEST(NetUtils, IPv4LinkLocalRange)
   EXPECT_FALSE(is_local("0.0.254.169"));
 }
 
+static bool is_local_ipv6(const char *s)
+{
+  return epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6(s), 0}.is_local();
+}
+
+TEST(NetUtils, IPv6PrivateRanges)
+{
+  EXPECT_FALSE(is_local_ipv6("::"));
+  EXPECT_FALSE(is_local_ipv6("::1"));
+  EXPECT_FALSE(is_local_ipv6("2001:db8::1"));
+  EXPECT_FALSE(is_local_ipv6("fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+  EXPECT_TRUE(is_local_ipv6("fc00::"));
+  EXPECT_TRUE(is_local_ipv6("fd00::1"));
+  EXPECT_TRUE(is_local_ipv6("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+  EXPECT_TRUE(is_local_ipv6("fe80::1"));
+  EXPECT_TRUE(is_local_ipv6("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+  EXPECT_TRUE(is_local_ipv6("fec0::1"));
+  EXPECT_TRUE(is_local_ipv6("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+  EXPECT_FALSE(is_local_ipv6("ff00::1"));
+
+  const epee::net_utils::ipv6_network_subnet unique_local{boost::asio::ip::make_address_v6("fd00::"), 8};
+  const epee::net_utils::ipv6_network_subnet global{boost::asio::ip::make_address_v6("2001:db8::"), 32};
+  EXPECT_TRUE(unique_local.is_local());
+  EXPECT_FALSE(global.is_local());
+}
+
 TEST(net_buffer, basic)
 {
   epee::net_utils::buffer buf;
