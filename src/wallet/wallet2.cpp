@@ -1051,6 +1051,12 @@ bool get_pruned_tx(const cryptonote::COMMAND_RPC_GET_TRANSACTIONS::entry &entry,
   return false;
 }
 
+void check_output_indices(const cryptonote::transaction &tx, const std::vector<uint64_t> &o_indices)
+{
+  THROW_WALLET_EXCEPTION_IF(tx.vout.size() != o_indices.size(), tools::error::wallet_internal_error,
+      "Expected " + std::to_string(tx.vout.size()) + " output indices, got " + std::to_string(o_indices.size()));
+}
+
 // Given M (threshold) and N (total), calculate the number of private multisig keys each
 // signer should have. This value is equal to (N - 1) choose (N - M)
 // Prereq: M >= 1 && N >= M && N <= config::MULTISIG_MAX_SIGNERS
@@ -1855,6 +1861,8 @@ wallet2::tx_entry_data wallet2::get_tx_entries(const std::unordered_set<crypto::
       crypto::hash tx_hash;
       THROW_WALLET_EXCEPTION_IF(!get_pruned_tx(tx_info, tx, tx_hash), error::wallet_internal_error, "Failed to get transaction from daemon");
       THROW_WALLET_EXCEPTION_IF(tx_hash != *expected_txid, error::wallet_internal_error, "Failed to get the right transaction from daemon");
+      if (!tx_info.in_pool)
+        check_output_indices(tx, tx_info.output_indices);
       ++expected_txid;
       tx_entries.tx_entries.emplace_back(process_tx_entry_t{ std::move(tx_info), std::move(tx), std::move(tx_hash) });
     }
@@ -2622,9 +2630,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       //usually we have only one transfer for user in transaction
       if (!pool)
       {
-        THROW_WALLET_EXCEPTION_IF(tx.vout.size() != o_indices.size(), error::wallet_internal_error,
-            "transactions outputs size=" + std::to_string(tx.vout.size()) +
-            " not match with daemon response size=" + std::to_string(o_indices.size()));
+        check_output_indices(tx, o_indices);
 
         // we're going to re-process this receive when background sync is disabled
         if (m_background_syncing && m_background_sync_data.txs.find(txid) == m_background_sync_data.txs.end())
@@ -3171,10 +3177,7 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
-  THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices.indices.size(), error::wallet_internal_error,
-      "block transactions=" + std::to_string(bche.txs.size()) +
-      " not match with daemon response size=" + std::to_string(parsed_block.o_indices.indices.size()));
-
+  THROW_WALLET_EXCEPTION_IF(bche.txs.size() != b.tx_hashes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
   THROW_WALLET_EXCEPTION_IF(height != m_blockchain.size(), error::wallet_internal_error,
       "New blockchain entry mismatch: block height " + std::to_string(height) +
       " is not the expected next height " + std::to_string(m_blockchain.size()));
@@ -3191,8 +3194,6 @@ void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cry
     TIME_MEASURE_FINISH(miner_tx_handle_time);
 
     TIME_MEASURE_START(txs_handle_time);
-    THROW_WALLET_EXCEPTION_IF(bche.txs.size() != b.tx_hashes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
-    THROW_WALLET_EXCEPTION_IF(bche.txs.size() != parsed_block.txes.size(), error::wallet_internal_error, "Wrong amount of transactions for block");
     for (size_t idx = 0; idx < b.tx_hashes.size(); ++idx)
     {
       process_new_transaction(b.tx_hashes[idx], parsed_block.txes[idx], parsed_block.o_indices.indices[idx+1].indices, height, b.major_version, b.timestamp, false, false, false, tx_cache_data[tx_cache_data_offset++], output_tracker_cache);
@@ -3461,6 +3462,15 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
 
     THROW_WALLET_EXCEPTION_IF(parsed_blocks[i].txes.size() != parsed_blocks[i].block.tx_hashes.size(),
         error::wallet_internal_error, "Mismatched parsed_blocks[i].txes.size() and parsed_blocks[i].block.tx_hashes.size()");
+
+    // Check the whole block before processing any transactions or handling a reorg.
+    const auto &indices = parsed_blocks[i].o_indices.indices;
+    THROW_WALLET_EXCEPTION_IF(indices.size() != parsed_blocks[i].txes.size() + 1, error::wallet_internal_error, "Wrong number of output index lists for block");
+    if (m_refresh_type != RefreshNoCoinbase)
+      check_output_indices(parsed_blocks[i].block.miner_tx, indices[0].indices);
+    for (size_t j = 0; j < parsed_blocks[i].txes.size(); ++j)
+      check_output_indices(parsed_blocks[i].txes[j], indices[j + 1].indices);
+
     if (should_skip_block(parsed_blocks[i].block, start_height + i))
     {
       txidx += 1 + parsed_blocks[i].block.tx_hashes.size();
@@ -14460,6 +14470,8 @@ void wallet2::process_background_cache(const background_sync_data_t &background_
   // chronological order. The background cache should contain a superset of
   // *all* the wallet's txs from after the background sync start height.
   MDEBUG("Processing " << background_sync_data.txs.size() << " background synced txs starting from height " << background_sync_data.start_height);
+  // Detaching clears the live cache. Don't replay it again if processing the copy fails.
+  m_background_sync_data.first_refresh_done = false;
   detached_blockchain_data dbd = detach_blockchain(background_sync_data.start_height);
 
   for (const auto &bgs_tx : sorted_bgs_cache)
