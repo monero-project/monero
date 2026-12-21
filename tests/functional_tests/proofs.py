@@ -197,6 +197,15 @@ class ProofsTest():
         except: ok = True
         assert ok or not res.good
 
+        # Test malformed proof headers
+        for bad_signature in ['', 'In', 'Out', 'InProof', 'NotAProof', 'InProofV3', 'OutProofV3', 'OutProofXX']:
+            ok = False
+            try: self.wallet[0].check_tx_proof(txid, receiving_address, 'bar', bad_signature);
+            except Exception as e:
+                assert 'Signature header check error' in str(e), str(e)
+                ok = True
+            assert ok
+
     def check_tx_proof_sent_tx(self):
         daemon = Daemon()
 
