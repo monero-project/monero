@@ -2305,8 +2305,20 @@ skip:
   {
     const auto needed = context.needed_objects();
     size_t skip = 0;
-    while (skip < needed.size() && (m_core.have_block_unlocked(needed[skip]) || (check_block_queue && m_block_queue.have(needed[skip]))))
+    while (skip < needed.size())
+    {
+      const uint64_t expected_height = context.next_needed_height() + skip;
+      int where;
+      uint64_t height;
+      if (m_core.have_block_unlocked(needed[skip], &where, &height))
+      {
+        if (where == HAVE_BLOCK_INVALID || height != expected_height)
+          break;
+      }
+      else if (!check_block_queue || m_block_queue.have_height(needed[skip]) != expected_height)
+        break;
       ++skip;
+    }
     if (skip > 0)
     {
       // Keep the last known hash so the peer can continue a fully consumed page.
@@ -3043,58 +3055,32 @@ page_done:
         return LEVIN_ERROR_CONNECTION;
       }
       int where;
-      const bool have_block = m_core.have_block_unlocked(arg.m_block_ids[i], &where);
-      if (i == 0)
+      uint64_t height;
+      if (m_core.have_block_unlocked(arg.m_block_ids[i], &where, &height))
       {
-        // our outgoing chainlist only has proven blocks (i.e. downloaded)
-        if (!have_block && m_block_queue.have_height(arg.m_block_ids[i]) != arg.start_height)
+        if (where != HAVE_BLOCK_MAIN_CHAIN && where != HAVE_BLOCK_ALT_CHAIN)
         {
-          LOG_ERROR_CCONTEXT("First block hash is unknown, dropping connection");
+          LOG_ERROR_CCONTEXT("Block is invalid or known without known type, dropping connection");
+          drop_connection(context, true, false);
+          return LEVIN_ERROR_CONNECTION;
+        }
+        if (expect_unknown || height != arg.start_height + i)
+        {
+          LOG_ERROR_CCONTEXT("Unexpected known block or incorrect height in chain entry, dropping connection");
           drop_connection_with_score(context, 5, false);
           return LEVIN_ERROR_CONNECTION;
         }
-        if (!have_block)
-          expect_unknown = true;
       }
-      if (0 < i)
+      else
       {
-        // after the first, blocks may be known or unknown, but if they are known,
-        // they should be at the same height if on the main chain
-        if (have_block)
+        // A continuation can also start at a block still waiting in the queue.
+        if (i == 0 && m_block_queue.have_height(arg.m_block_ids[i]) != arg.start_height)
         {
-          switch (where)
-          {
-            default:
-            case HAVE_BLOCK_INVALID:
-              LOG_ERROR_CCONTEXT("Block is invalid or known without known type, dropping connection");
-              drop_connection(context, true, false);
-              return LEVIN_ERROR_CONNECTION;
-            case HAVE_BLOCK_MAIN_CHAIN:
-              if (expect_unknown)
-              {
-                LOG_ERROR_CCONTEXT("Block is on the main chain, but we did not expect a known block, dropping connection");
-                drop_connection_with_score(context, 5, false);
-                return LEVIN_ERROR_CONNECTION;
-              }
-              if (m_core.get_block_id_by_height(arg.start_height + i) != arg.m_block_ids[i])
-              {
-                LOG_ERROR_CCONTEXT("Block is on the main chain, but not at the expected height, dropping connection");
-                drop_connection_with_score(context, 5, false);
-                return LEVIN_ERROR_CONNECTION;
-              }
-              break;
-            case HAVE_BLOCK_ALT_CHAIN:
-              if (expect_unknown)
-              {
-                LOG_ERROR_CCONTEXT("Block is on the main chain, but we did not expect a known block, dropping connection");
-                drop_connection_with_score(context, 5, false);
-                return LEVIN_ERROR_CONNECTION;
-              }
-              break;
-          }
+          LOG_ERROR_CCONTEXT("First block hash is unknown at the claimed height, dropping connection");
+          drop_connection_with_score(context, 5, false);
+          return LEVIN_ERROR_CONNECTION;
         }
-        else
-          expect_unknown = true;
+        expect_unknown = true;
       }
       context.m_expected_heights.push_back(arg.m_block_ids[i]);
       if (++added == n_use_blocks)

@@ -99,7 +99,7 @@ public:
   bool deinit(){return true;}
   bool get_short_chain_history(std::list<crypto::hash>& ids, uint64_t& current_height) const { return true; }
   bool have_block(const crypto::hash& id, int *where = NULL) const {return false;}
-  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const {return false;}
+  bool have_block_unlocked(const crypto::hash& id, int *where = NULL, uint64_t *height = nullptr) const {return false;}
   void get_blockchain_top(uint64_t& height, crypto::hash& top_id)const{height=0;top_id=crypto::null_hash;}
   bool handle_incoming_tx(const cryptonote::blobdata& tx_blob, cryptonote::transaction& tx, crypto::hash& txid, cryptonote::tx_verification_context& tvc, cryptonote::relay_method tx_relay, bool relayed) { return true; }
   bool handle_single_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *b, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
@@ -177,7 +177,19 @@ namespace
       return false;
     }
 
-    bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const { return have_block(id, where); }
+    bool have_block_unlocked(const crypto::hash& id, int *where = NULL, uint64_t *height = nullptr) const
+    {
+      if (!have_block(id, where))
+        return false;
+      if (height && id != invalid_top)
+        *height = id == main_top ? 0 : 8;
+      return true;
+    }
+
+    uint64_t prevalidate_block_hashes(uint64_t, const std::vector<crypto::hash>& hashes, const std::vector<uint64_t>&)
+    {
+      return hashes.size();
+    }
 
     bool get_block_by_hash(const crypto::hash& id, cryptonote::block& block, bool *orphan = NULL) const
     {
@@ -2629,6 +2641,112 @@ namespace
     static_cast<epee::net_utils::connection_context_base&>(context) =
       epee::net_utils::connection_context_base{id, address, false, false};
   }
+
+  template<class Command>
+  int sync_response(cryptonote::t_cryptonote_protocol_handler<known_top_test_core>& handler,
+      cryptonote::cryptonote_connection_context& peer, typename Command::request& response)
+  {
+    epee::byte_slice payload;
+    EXPECT_TRUE(epee::serialization::store_t_to_binary(response, payload));
+    epee::byte_stream output;
+    bool handled = false;
+    const int result = handler.handle_invoke_map(true, Command::ID,
+        {payload.data(), payload.size()}, output, peer, handled);
+    EXPECT_TRUE(handled);
+    return result;
+  }
+}
+
+TEST(cryptonote_protocol_handler, chain_entry_checks_known_block_heights)
+{
+  using response = cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY;
+  known_top_test_core core;
+  core.target_height = 10;
+  const auto options = make_regtest_options(".");
+  const auto check = [&](uint64_t start, std::vector<crypto::hash> hashes, bool valid)
+  {
+    SCOPED_TRACE(testing::Message() << "start " << start << ", known hashes " << hashes.size() << ", valid " << valid);
+    known_top_test_p2p p2p;
+    cryptonote::t_cryptonote_protocol_handler<known_top_test_core> handler{core, &p2p};
+    ASSERT_TRUE(handler.init(options));
+
+    cryptonote::cryptonote_connection_context peer;
+    set_test_address(peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, 1));
+    peer.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+    peer.m_expect_response = response::ID;
+    peer.m_expect_height = core.target_height;
+
+    response::request entry{};
+    entry.start_height = start;
+    entry.total_height = core.target_height;
+    entry.m_block_ids = std::move(hashes);
+    const auto next = crypto::rand<crypto::hash>();
+    entry.m_block_ids.push_back(next);
+    EXPECT_EQ(sync_response<response>(handler, peer, entry), valid ? 1 : LEVIN_ERROR_CONNECTION);
+    EXPECT_EQ(peer.m_requested_objects.size(), valid ? 1u : 0u);
+    EXPECT_EQ(peer.m_requested_objects.count(next), valid ? 1u : 0u);
+    EXPECT_EQ(p2p.fail_score == 0, valid);
+  };
+
+  check(8, {core.alt_top}, true);
+  check(0, {core.main_top}, true);
+  check(1, {core.main_top}, false);
+  check(7, {core.alt_top}, false);
+  check(0, {core.invalid_top}, false);
+  check(0, {core.main_top, core.alt_top}, false);
+}
+
+TEST(cryptonote_protocol_handler, skip_queued_hash_only_at_its_height)
+{
+  using response = cryptonote::NOTIFY_RESPONSE_GET_OBJECTS;
+  known_top_test_core core;
+  core.target_height = 4;
+  target_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<known_top_test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+
+  const auto standby_peer = [](uint8_t host, std::vector<crypto::hash> page)
+  {
+    cryptonote::cryptonote_connection_context peer;
+    set_test_address(peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, host));
+    peer.m_state = cryptonote::cryptonote_connection_context::state_standby;
+    peer.m_callback_request_count = 1;
+    peer.m_remote_blockchain_height = page.size();
+    peer.m_last_response_height = page.size() - 1;
+    peer.m_expected_heights = std::move(page);
+    peer.m_next_needed_offset = 1;
+    return peer;
+  };
+
+  // Keep the parent in flight while a second peer completes the next block.
+  cryptonote::block block{};
+  block.prev_id = crypto::rand<crypto::hash>();
+  block.miner_tx.version = 1;
+  block.miner_tx.vin.push_back(cryptonote::txin_gen{2});
+  const auto hash = cryptonote::get_block_hash(block);
+  auto owner = standby_peer(1, {core.main_top, block.prev_id});
+  auto sender = standby_peer(2, {core.main_top, block.prev_id, hash});
+  p2p.connections = {&owner, &sender};
+  ASSERT_TRUE(handler.on_callback(owner));
+  ASSERT_EQ(owner.m_requested_objects.count(block.prev_id), 1u);
+  ASSERT_TRUE(handler.on_callback(sender));
+  ASSERT_EQ(sender.m_requested_objects.count(hash), 1u);
+  response::request objects{};
+  objects.current_blockchain_height = sender.m_remote_blockchain_height;
+  objects.blocks.resize(1);
+  objects.blocks.front().block = cryptonote::block_to_blob(block);
+  ASSERT_EQ(sync_response<response>(handler, sender, objects), 1);
+  ASSERT_EQ(handler.get_block_queue().have_height(hash), 2u);
+
+  auto matching = standby_peer(3, {core.main_top, block.prev_id, hash});
+  matching.m_next_needed_offset = 2;
+  ASSERT_TRUE(handler.on_callback(matching));
+  EXPECT_EQ(matching.m_last_known_hash, hash);
+
+  auto shifted = standby_peer(4, {core.main_top, block.prev_id, crypto::rand<crypto::hash>(), hash});
+  shifted.m_next_needed_offset = 3;
+  ASSERT_TRUE(handler.on_callback(shifted));
+  EXPECT_EQ(shifted.m_requested_objects.count(hash), 1u);
 }
 
 static void check_standby_peer_retries_missing_fork_suffix(uint64_t chain_height)

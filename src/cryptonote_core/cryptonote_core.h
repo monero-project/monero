@@ -534,11 +534,11 @@ namespace cryptonote
      size_t get_blockchain_total_transactions() const;
 
      /**
-      * @copydoc Blockchain::have_block
+      * @copydoc Blockchain::have_block_unlocked
       *
-      * @note see Blockchain::have_block
+      * @note see Blockchain::have_block_unlocked
       */
-     bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const;
+     bool have_block_unlocked(const crypto::hash& id, int *where = NULL, uint64_t *height = nullptr) const;
      bool have_block(const crypto::hash& id, int *where = NULL) const;
 
      /**
