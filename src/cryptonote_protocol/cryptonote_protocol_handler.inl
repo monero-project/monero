@@ -1103,6 +1103,9 @@ namespace cryptonote
       const bool accepted = m_core.handle_incoming_tx(tx_blob, tx, tx_hash, tvc, tx_relay, true);
       if (!accepted && !tvc.m_no_drop_offense)
       {
+        // Do not request the same invalid public transaction from other announcers.
+        if (tx_relay == relay_method::fluff && m_request_manager.remove_request(tx_hash))
+          req_removed = true;
         LOG_PRINT_CCONTEXT_L1("Tx verification failed, dropping connection");
         drop_connection(context, false, false);
         valid = false;

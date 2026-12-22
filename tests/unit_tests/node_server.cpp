@@ -711,6 +711,31 @@ TEST_F(tx_relay_protocol_test, failed_response_releases_processing_requests)
   EXPECT_EQ(endpoint.notifications.back().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>().t, hashes.t);
 }
 
+TEST_P(tx_relay_partial_response_test, only_public_rejection_cancels_backup_request)
+{
+  const cryptonote::transaction tx{};
+  cryptonote::NOTIFY_TX_POOL_HASH::request inventory{};
+  inventory.t = {cryptonote::get_transaction_hash(tx)};
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, context));
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_TX_POOL_HASH>(inventory, other_context));
+  ASSERT_EQ(1u, endpoint.notifications.size());
+
+  cryptonote::NOTIFY_NEW_TRANSACTIONS::request response{};
+  response.nonce = endpoint.notifications.front().get<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>().n;
+  response.dandelionpp_fluff = GetParam() == cryptonote::relay_method::fluff;
+  response.txs = {cryptonote::tx_to_blob(tx)};
+  core.tx_results = {false};
+  EXPECT_EQ(LEVIN_ERROR_CONNECTION, notify<cryptonote::NOTIFY_NEW_TRANSACTIONS>(response, context));
+  EXPECT_EQ(1u, endpoint.dropped);
+
+  drain_callbacks();
+  ASSERT_EQ(response.dandelionpp_fluff ? 1u : 2u, endpoint.notifications.size());
+  if (!response.dandelionpp_fluff)
+  {
+    EXPECT_EQ(other_context.m_connection_id, endpoint.notifications.back().peer);
+  }
+}
+
 TEST_P(tx_relay_partial_response_test, relays_accepted_prefix_on_parse_failure)
 {
   check_partial_response("invalid transaction", 1);
