@@ -97,8 +97,11 @@ typedef multi_index_container<
     indexed_by<
         // Index 0: by peer_id - all requests for a peer
         hashed_non_unique<member<tx_request, boost::uuids::uuid, &tx_request::peer_id>>,
-        // Index 1: by tx_hash - all requests for a tx
-        hashed_non_unique<member<tx_request, crypto::hash, &tx_request::tx_hash>>,
+        // Index 1: by (tx_hash, in_flight) - look up the active request without scanning queued peers
+        hashed_non_unique<composite_key<tx_request,
+            member<tx_request, crypto::hash, &tx_request::tx_hash>,
+            member<tx_request, bool, &tx_request::in_flight>
+        >>,
         // Index 2: by (peer_id, tx_hash) - unique txs requested
         hashed_unique<composite_key<tx_request,
             member<tx_request, boost::uuids::uuid, &tx_request::peer_id>,
@@ -118,7 +121,7 @@ decltype(auto) get_requests_by_peer_id(container_t&& container) {
 }
 
 template<typename container_t>
-decltype(auto) get_requests_by_tx_hash(container_t&& container) {
+decltype(auto) get_requests_by_tx_and_flight(container_t&& container) {
     return std::forward<container_t>(container).template get<1>();
 }
 
