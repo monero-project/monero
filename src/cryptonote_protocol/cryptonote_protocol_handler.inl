@@ -1605,6 +1605,7 @@ namespace cryptonote
             if (confirmed_height != std::numeric_limits<std::uint64_t>::max() && confirmed_height + 1 != start_height)
             {
               MERROR(context << "Found incorrect height for " << next->parent << " provided by " << span_connection_id);
+              m_block_queue.flush_spans(span_connection_id, true);
               drop_connection(span_connection_id, true);
               if (span_connection_id == context.m_connection_id)
                 return 1;
@@ -3296,7 +3297,6 @@ page_done:
   template<class t_core>
   void t_cryptonote_protocol_handler<t_core>::drop_connection(const boost::uuids::uuid& id, bool add_fail)
   {
-    m_block_queue.flush_spans(id, true);
     m_p2p->for_connection(id, [this, add_fail](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t f)->bool{
       // This _could be_ outside of strand, so careful on actions
       drop_connection(context, add_fail, false);
