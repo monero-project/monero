@@ -82,6 +82,17 @@ namespace cryptonote {
   class blockchain_storage
   {
   public:
+    uint8_t hf_version = 1;
+    std::map<crypto::hash, uint8_t> verified_versions;
+    uint8_t get_current_hard_fork_version() const { return hf_version; }
+    bool get_txpool_tx_meta(const crypto::hash& id, txpool_tx_meta_t& meta) const
+    {
+      const auto it = verified_versions.find(id);
+      if (it == verified_versions.end())
+        return false;
+      meta.nic_verified_hf_version = it->second;
+      return true;
+    }
     bool have_tx(const crypto::hash &id) const { return false; }
   };
 }
@@ -422,6 +433,15 @@ namespace
     {
       const auto it = pool_txs.find(hash);
       return it != pool_txs.end() && cryptonote::matches_category(it->second.second, category);
+    }
+
+    bool get_pool_transaction(const crypto::hash& hash, cryptonote::blobdata& blob,
+        cryptonote::relay_category category) const
+    {
+      if (!pool_has_tx(hash, category))
+        return false;
+      blob = pool_txs.at(hash).first;
+      return true;
     }
 
     cryptonote::blockchain_storage& get_blockchain_storage() { return storage; }
@@ -2833,6 +2853,26 @@ TEST(cryptonote_protocol_handler, public_sync_below_hidden_height_restarts_bulk_
   EXPECT_EQ(public_peer.m_state, cryptonote::cryptonote_connection_context::state_synchronizing);
   EXPECT_EQ(core.target_height, 81u);
   EXPECT_FALSE(core.safe_sync);
+}
+
+TEST_F(tx_relay_protocol_test, pool_response_requires_verification_for_current_fork)
+{
+  const crypto::hash current{1}, stale{2}, missing_meta{3}, private_tx{4};
+  core.pool_txs[current] = {"current", cryptonote::relay_method::fluff};
+  core.pool_txs[stale] = {"stale", cryptonote::relay_method::fluff};
+  core.pool_txs[missing_meta] = {"unknown", cryptonote::relay_method::fluff};
+  core.pool_txs[private_tx] = {"private", cryptonote::relay_method::stem};
+  core.storage.hf_version = 2;
+  core.storage.verified_versions = {{current, 2}, {stale, 1}, {private_tx, 2}};
+
+  cryptonote::NOTIFY_REQUEST_TX_POOL_TXS::request request{};
+  request.n = 42;
+  request.t = {stale, current, missing_meta, private_tx};
+  ASSERT_EQ(1, notify<cryptonote::NOTIFY_REQUEST_TX_POOL_TXS>(request, context));
+  ASSERT_EQ(1u, endpoint.notifications.size());
+  const auto reply = endpoint.notifications.back().get<cryptonote::NOTIFY_NEW_TRANSACTIONS>();
+  EXPECT_EQ(request.n, reply.nonce);
+  EXPECT_EQ(std::vector<cryptonote::blobdata>{"current"}, reply.txs);
 }
 
 TEST_F(tx_relay_protocol_test, inventory_before_handshake_is_ignored)
