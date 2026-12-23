@@ -2650,6 +2650,7 @@ TEST(cryptonote_protocol_handler, hidden_peers_do_not_select_sync_pruning_stripe
     id.data[0] = i + 1;
     set_test_address(peers[i], id, net::tor_address::unknown());
     peers[i].set_state_normal();
+    peers[i].m_remote_blockchain_height = core.target_height;
     p2p.connections.push_back(&peers[i]);
   }
 
@@ -2662,6 +2663,108 @@ TEST(cryptonote_protocol_handler, hidden_peers_do_not_select_sync_pruning_stripe
     set_test_address(peers[i], id, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, i + 1, 18080));
   }
   EXPECT_EQ(handler.get_next_needed_pruning_stripe(), (std::make_pair(1u, 2u)));
+}
+
+TEST(cryptonote_protocol_handler, pruning_stripe_selection_checks_peer_heights)
+{
+  constexpr uint64_t boundary = CRYPTONOTE_PRUNING_STRIPE_SIZE;
+  target_test_core core;
+  core.current_height = boundary - 6;
+  core.target_height = 100000;
+  target_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<target_test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+  handler.set_max_out_peers(epee::net_utils::zone::public_, 12);
+
+  std::array<cryptonote::cryptonote_connection_context, 4> peers;
+  for (size_t i = 0; i < peers.size(); ++i)
+  {
+    auto &peer = peers[i];
+    set_test_address(peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, i + 1));
+    peer.set_state_normal();
+    peer.m_remote_blockchain_height = core.target_height;
+    peer.m_pruning_seed = tools::make_pruning_seed(i < 3 ? 1 : 2, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  }
+
+  // Start looking for stripe 2 once three peers can serve the current block.
+  p2p.connections = {&peers[0], &peers[1], &peers[2]};
+  for (const uint32_t seed : {0u, tools::make_pruning_seed(1, CRYPTONOTE_PRUNING_LOG_STRIPES)})
+  {
+    peers[0].m_pruning_seed = seed;
+    peers[0].m_remote_blockchain_height = core.current_height;
+    EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 1u);
+    peers[0].m_remote_blockchain_height = core.current_height + 1;
+    EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 2u);
+  }
+
+  // The stripe 2 peer must have the first block in that stripe.
+  p2p.connections.push_back(&peers.back());
+  peers.back().m_remote_blockchain_height = boundary;
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 2u);
+  peers.back().m_remote_blockchain_height = boundary + 1;
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 1u);
+}
+
+TEST(cryptonote_protocol_handler, rotate_peers_at_first_unscheduled_height)
+{
+  constexpr uint64_t boundary = CRYPTONOTE_PRUNING_STRIPE_SIZE;
+  for (const uint64_t height : {boundary - 6, boundary, boundary + 1})
+  {
+    SCOPED_TRACE(height);
+    known_top_test_core core;
+    core.current_height = boundary - 6;
+    core.target_height = 100000;
+    struct counting_p2p : target_test_p2p
+    {
+      boost::uuids::uuid dropped{};
+      bool drop_connection(const epee::net_utils::connection_context_base& ctx) override
+      {
+        dropped = ctx.m_connection_id;
+        return true;
+      }
+    } p2p;
+    cryptonote::t_cryptonote_protocol_handler<known_top_test_core> handler{core, &p2p};
+    ASSERT_TRUE(handler.init(make_regtest_options(".")));
+    handler.set_max_out_peers(epee::net_utils::zone::public_, 5);
+
+    // All slots are in use. Three peers serve stripe 1 and one each serves stripes 2 and 3.
+    const std::array<uint32_t, 5> stripes{{1, 1, 1, 2, 3}};
+    std::array<cryptonote::cryptonote_connection_context, 5> peers;
+    for (size_t i = 0; i < peers.size(); ++i)
+    {
+      auto &peer = peers[i];
+      set_test_address(peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, i + 1));
+      peer.set_state_normal();
+      peer.m_pruning_seed = tools::make_pruning_seed(stripes[i], CRYPTONOTE_PRUNING_LOG_STRIPES);
+      peer.m_remote_blockchain_height = stripes[i] == 2 ? height : core.target_height;
+      p2p.connections.push_back(&peer);
+    }
+
+    auto &owner = peers.front();
+    auto &candidate = peers.back();
+    std::vector<crypto::hash> page{core.main_top};
+    for (uint64_t h = core.current_height; h < boundary; ++h)
+      page.push_back(crypto::rand<crypto::hash>());
+    for (auto *peer : {&owner, &candidate})
+    {
+      peer->m_expected_heights_start = core.current_height - 1;
+      peer->m_expected_heights = page;
+      peer->m_next_needed_offset = 1;
+      peer->m_last_response_height = boundary - 1;
+      peer->m_callback_request_count = 1;
+      peer->m_state = cryptonote::cryptonote_connection_context::state_standby;
+    }
+
+    // Schedule the end of stripe 1 without advancing the chain.
+    ASSERT_TRUE(handler.on_callback(owner));
+    ASSERT_EQ(handler.get_block_queue().get_next_needed_height(core.current_height), boundary);
+    ASSERT_EQ(handler.get_next_needed_pruning_stripe().first, 2u);
+    ASSERT_TRUE(p2p.dropped.is_nil());
+
+    // Rotate the stripe 3 peer only if the stripe 2 peer cannot serve the first gap.
+    ASSERT_TRUE(handler.on_callback(candidate));
+    EXPECT_EQ(p2p.dropped, height > boundary ? boost::uuids::nil_uuid() : candidate.m_connection_id);
+  }
 }
 
 TEST(node_server, hidden_peer_selection_ignores_sync_pruning_stripe)
