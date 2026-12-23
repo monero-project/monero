@@ -1182,6 +1182,12 @@ wallet_keys_unlocker::wallet_keys_unlocker(wallet2 &w, const epee::wipeable_stri
 
   w.generate_chacha_key_from_password(*password, key);
 
+  std::unique_lock<std::recursive_timed_mutex> key_encryption_lock(w.m_key_encryption_mutex);
+  if (!w.is_key_encryption_enabled())
+  {
+    should_relock = false;
+    return;
+  }
   boost::lock_guard<boost::mutex> lock(lockers_lock);
   wallet2* w_ptr = std::addressof(w);
   if (lockers_per_wallet[w_ptr]++ > 0)
@@ -1206,6 +1212,7 @@ wallet_keys_unlocker::~wallet_keys_unlocker()
 
   try
   {
+    std::unique_lock<std::recursive_timed_mutex> key_encryption_lock(w.m_key_encryption_mutex);
     boost::lock_guard<boost::mutex> lock(lockers_lock);
     wallet2* w_ptr = std::addressof(w);
     if (lockers_per_wallet[w_ptr] == 0)
@@ -2257,6 +2264,13 @@ size_t wallet2::get_transfer_details(const crypto::key_image &ki) const
   CHECK_AND_ASSERT_THROW_MES(false, "Key image not found");
 }
 //----------------------------------------------------------------------------------------------------
+size_t wallet2::get_output_index(const crypto::public_key &pk) const
+{
+  auto search = m_pub_keys.find(pk);
+  CHECK_AND_ASSERT_THROW_MES(search != m_pub_keys.end(), "Public key not found in owned outputs");
+  return search->second;
+}
+//----------------------------------------------------------------------------------------------------
 bool wallet2::frozen(const transfer_details &td) const
 {
   return td.m_frozen;
@@ -2762,7 +2776,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
             }
 	    LOG_PRINT_L0("Received money: " << print_money(td.amount()) << ", with tx: " << txid);
 	    if (!ignore_callbacks && 0 != m_callback)
-	      m_callback->on_money_received(height, txid, tx, td.m_amount, 0, td.m_subaddr_index, payment_id, spends_one_of_ours(tx), td.m_tx.unlock_time);
+	      m_callback->on_money_received(height, txid, tx, td.m_amount, 0, td.m_subaddr_index, payment_id, spends_one_of_ours(tx), td.m_tx.unlock_time, td.get_public_key());
           }
           total_received_1 += amount;
           notify = true;
@@ -2847,7 +2861,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
 
 	    LOG_PRINT_L0("Received money: " << print_money(td.amount()) << ", with tx: " << txid);
 	    if (!ignore_callbacks && 0 != m_callback)
-	      m_callback->on_money_received(height, txid, tx, td.m_amount, burnt, td.m_subaddr_index, payment_id, spends_one_of_ours(tx), td.m_tx.unlock_time);
+	      m_callback->on_money_received(height, txid, tx, td.m_amount, burnt, td.m_subaddr_index, payment_id, spends_one_of_ours(tx), td.m_tx.unlock_time, td.get_public_key());
           }
           total_received_1 += extra_amount;
           notify = true;
@@ -2904,7 +2918,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       if (!pool)
       {
         if (!ignore_callbacks && 0 != m_callback)
-          m_callback->on_money_spent(height, txid, tx, amount, tx, td.m_subaddr_index);
+          m_callback->on_money_spent(height, txid, tx, amount, tx, td.m_subaddr_index, td.get_public_key());
 
         if (m_background_syncing && m_background_sync_data.txs.find(txid) == m_background_sync_data.txs.end())
         {
@@ -5124,11 +5138,13 @@ void wallet2::setup_keys(const epee::wipeable_string &password)
   crypto::chacha_key key;
   crypto::generate_chacha_key(password.data(), password.size(), key, m_kdf_rounds);
 
+  m_keys_encrypted = false;
   // re-encrypt, but keep viewkey unencrypted
   if (m_ask_password == AskPasswordToDecrypt && !m_unattended && !m_watch_only)
   {
     m_account.encrypt_keys(key);
     m_account.decrypt_viewkey(key);
+    m_keys_encrypted = true;
   }
 
   m_cache_key = derive_cache_key(key, config::HASH_KEY_WALLET_CACHE);
@@ -5782,20 +5798,35 @@ bool wallet2::is_key_encryption_enabled() const
     && !is_background_syncing();
 }
 
+bool wallet2::is_key_encryption_enabled_try_with_lock(std::optional<std::unique_lock<std::recursive_timed_mutex>> &key_encryption_lock_out) const
+{
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex, std::defer_lock);
+  key_encryption_lock_out = std::nullopt;
+  if (lock.try_lock_for(1s))
+    key_encryption_lock_out = std::move(lock);
+  return is_key_encryption_enabled();
+}
+
 void wallet2::encrypt_keys(const crypto::chacha_key &key)
 {
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   verify_password_with_cached_key(key);
+  THROW_WALLET_EXCEPTION_IF(m_keys_encrypted, error::wallet_internal_error, "keys are already encrypted");
 
   m_account.encrypt_keys(key);
   m_account.decrypt_viewkey(key);
+  m_keys_encrypted = true;
 }
 
 void wallet2::decrypt_keys(const crypto::chacha_key &key)
 {
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   verify_password_with_cached_key(key);
+  THROW_WALLET_EXCEPTION_IF(!m_keys_encrypted, error::wallet_internal_error, "keys are already decrypted");
 
   m_account.encrypt_viewkey(key);
   m_account.decrypt_keys(key);
+  m_keys_encrypted = false;
 }
 
 void wallet2::encrypt_keys(const epee::wipeable_string &password)
@@ -8707,7 +8738,7 @@ bool wallet2::load_tx(const std::string &signed_filename, std::vector<tools::wal
   return this->parse_tx_from_str(s, ptx, accept_func);
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<tools::wallet2::pending_tx> &ptx, std::function<bool(const signed_tx_set &)> accept_func)
+bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<tools::wallet2::pending_tx> &ptx, std::function<bool(const signed_tx_set &)> accept_func, tools::wallet2::signed_tx_set *signed_txs_out /* = nullptr */, bool do_handle_key_images /* = true */)
 {
   if (m_multisig)
   {
@@ -8807,29 +8838,43 @@ bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<too
     return false;
   }
 
-  // import key images
-  bool r = this->import_key_images(signed_txs.key_images);
-  if (!r) return false;
-
-  // remember key images for this tx, for when we get those txes from the blockchain
-  for (const auto &e: signed_txs.tx_key_images)
-    m_cold_key_images.insert(e);
-
-  try
+  // allows the Wallet API to just parse the tx
+  // then need to handle key images and final verification after receiving user confirmation
+  if (do_handle_key_images)
   {
-    // extra/redundant validation making sure key images line up
-    for (const auto &ptx : signed_txs.ptx)
-      this->sanity_check_pending_tx(ptx, true, true, std::nullopt, true);
-  }
-  catch (const std::exception &e)
-  {
-    LOG_PRINT_L0("Failed to validate signed transaction (post import): " << e.what());
-    return false;
+    // import key images
+    bool r = this->import_key_images(signed_txs.key_images);
+    if (!r) return false;
+
+    // remember key images for this tx, for when we get those txes from the blockchain
+    insert_cold_key_images(signed_txs.tx_key_images);
+
+    try
+    {
+      // extra/redundant validation making sure key images line up
+      for (const auto &ptx : signed_txs.ptx)
+        this->sanity_check_pending_tx(ptx, true, true, std::nullopt, true);
+    }
+    catch (const std::exception &e)
+    {
+      LOG_PRINT_L0("Failed to validate signed transaction (post import): " << e.what());
+      return false;
+    }
   }
 
   ptx = signed_txs.ptx;
 
+  // Make signed_tx_set available to caller
+  if (signed_txs_out)
+      *signed_txs_out = std::move(signed_txs);
+
   return true;
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::insert_cold_key_images(std::unordered_map<crypto::public_key, crypto::key_image> &cold_key_images)
+{
+    for (const auto &ki: cold_key_images)
+      m_cold_key_images.insert(ki);
 }
 //----------------------------------------------------------------------------------------------------
 std::string wallet2::save_multisig_tx(multisig_tx_set txs)
@@ -8959,7 +9004,7 @@ bool wallet2::parse_multisig_tx_from_str(std::string multisig_tx_st, multisig_tx
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::load_multisig_tx(cryptonote::blobdata s, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func)
+bool wallet2::load_multisig_tx(cryptonote::blobdata s, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func, bool skip_callback /* = false */)
 {
   if(!parse_multisig_tx_from_str(s, exported_txs))
   {
@@ -8970,12 +9015,42 @@ bool wallet2::load_multisig_tx(cryptonote::blobdata s, multisig_tx_set &exported
   LOG_PRINT_L1("Loaded multisig tx unsigned data from binary: " << exported_txs.m_ptx.size() << " transactions");
   for (auto &ptx: exported_txs.m_ptx) LOG_PRINT_L0(cryptonote::obj_to_json_str(ptx.tx));
 
+  if (skip_callback) return true;
+
   if (accept_func && !accept_func(exported_txs))
   {
     LOG_PRINT_L1("Transactions rejected by callback");
     return false;
   }
+  return finish_loading_accepted_multisig_tx(exported_txs);
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::load_multisig_tx_from_file(const std::string &filename, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func, bool skip_callback /* = false */)
+{
+  std::string s;
+  boost::system::error_code errcode;
 
+  if (!boost::filesystem::exists(filename, errcode))
+  {
+    LOG_PRINT_L0("File " << filename << " does not exist: " << errcode);
+    return false;
+  }
+  if (!load_from_file(filename.c_str(), s))
+  {
+    LOG_PRINT_L0("Failed to load from " << filename);
+    return false;
+  }
+
+  if (!load_multisig_tx(s, exported_txs, accept_func, skip_callback))
+  {
+    LOG_PRINT_L0("Failed to parse multisig tx data from " << filename);
+    return false;
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::finish_loading_accepted_multisig_tx(multisig_tx_set &exported_txs)
+{
   const bool is_signed = exported_txs.m_signers.size() >= m_multisig_threshold;
   if (is_signed)
   {
@@ -9006,31 +9081,6 @@ bool wallet2::load_multisig_tx(cryptonote::blobdata s, multisig_tx_set &exported
         m_additional_tx_keys[txid] = ptx.additional_tx_keys;
       }
     }
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool wallet2::load_multisig_tx_from_file(const std::string &filename, multisig_tx_set &exported_txs, std::function<bool(const multisig_tx_set&)> accept_func)
-{
-  std::string s;
-  boost::system::error_code errcode;
-
-  if (!boost::filesystem::exists(filename, errcode))
-  {
-    LOG_PRINT_L0("File " << filename << " does not exist: " << errcode);
-    return false;
-  }
-  if (!load_from_file(filename.c_str(), s))
-  {
-    LOG_PRINT_L0("Failed to load from " << filename);
-    return false;
-  }
-
-  if (!load_multisig_tx(s, exported_txs, accept_func))
-  {
-    LOG_PRINT_L0("Failed to parse multisig tx data from " << filename);
-    return false;
   }
   return true;
 }
@@ -13900,6 +13950,11 @@ crypto::public_key wallet2::get_tx_pub_key_from_received_outs(const tools::walle
 bool wallet2::export_key_images(const std::string &filename, bool all) const
 {
   PERF_TIMER(export_key_images);
+  return save_to_file(filename, export_key_images_to_str(all));
+}
+
+std::string wallet2::export_key_images_to_str(bool all /* = false */) const
+{
   std::pair<uint64_t, std::vector<std::pair<crypto::key_image, crypto::signature>>> ski = export_key_images(all);
   std::string magic(KEY_IMAGE_EXPORT_FILE_MAGIC, strlen(KEY_IMAGE_EXPORT_FILE_MAGIC));
   const cryptonote::account_public_address &keys = get_account().get_keys().m_account_address;
@@ -13923,7 +13978,7 @@ bool wallet2::export_key_images(const std::string &filename, bool all) const
   // encrypt data, keep magic plaintext
   PERF_TIMER(export_key_images_encrypt);
   std::string ciphertext = encrypt_with_view_secret_key(data);
-  return save_to_file(filename, magic + ciphertext);
+  return magic + ciphertext;
 }
 
 //----------------------------------------------------------------------------------------------------
@@ -13988,10 +14043,16 @@ uint64_t wallet2::import_key_images(const std::string &filename, uint64_t &spent
 
   THROW_WALLET_EXCEPTION_IF(!r, error::wallet_internal_error, std::string(tr("failed to read file ")) + filename);
 
+  return import_key_images_from_str(data, spent, unspent);
+}
+
+std::uint64_t wallet2::import_key_images_from_str(const std::string &key_images_str, std::uint64_t &spent, std::uint64_t &unspent)
+{
+  std::string data = key_images_str;
   const size_t magiclen = strlen(KEY_IMAGE_EXPORT_FILE_MAGIC);
   if (data.size() < magiclen || memcmp(data.data(), KEY_IMAGE_EXPORT_FILE_MAGIC, magiclen))
   {
-    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("Bad key image export file magic in ") + filename);
+    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("Bad key image export file magic"));
   }
 
   try
@@ -14001,11 +14062,11 @@ uint64_t wallet2::import_key_images(const std::string &filename, uint64_t &spent
   }
   catch (const std::exception &e)
   {
-    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("Failed to decrypt ") + filename + ": " + e.what());
+    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("Failed to decrypt: ") + e.what());
   }
 
   const size_t headerlen = 4 + 2 * sizeof(crypto::public_key);
-  THROW_WALLET_EXCEPTION_IF(data.size() < headerlen, error::wallet_internal_error, std::string("Bad data size from file ") + filename);
+  THROW_WALLET_EXCEPTION_IF(data.size() < headerlen, error::wallet_internal_error, std::string("Bad data size from file "));
   const uint32_t offset = (uint8_t)data[0] | (((uint8_t)data[1]) << 8) | (((uint8_t)data[2]) << 16) | (((uint8_t)data[3]) << 24);
   crypto::public_key public_spend_key, public_view_key;
   memcpy(&public_spend_key, &data[4], sizeof(public_spend_key));
@@ -14013,13 +14074,13 @@ uint64_t wallet2::import_key_images(const std::string &filename, uint64_t &spent
   const cryptonote::account_public_address &keys = get_account().get_keys().m_account_address;
   if (public_spend_key != keys.m_spend_public_key || public_view_key != keys.m_view_public_key)
   {
-    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string( "Key images from ") + filename + " are for a different account");
+    THROW_WALLET_EXCEPTION(error::wallet_internal_error, std::string("Key images are for a different account"));
   }
   THROW_WALLET_EXCEPTION_IF(offset > m_transfers.size(), error::wallet_internal_error, "Offset larger than known outputs");
 
   const size_t record_size = sizeof(crypto::key_image) + sizeof(crypto::signature);
   THROW_WALLET_EXCEPTION_IF((data.size() - headerlen) % record_size,
-      error::wallet_internal_error, std::string("Bad data size from file ") + filename);
+      error::wallet_internal_error, std::string("Bad data size "));
   size_t nki = (data.size() - headerlen) / record_size;
 
   std::vector<std::pair<crypto::key_image, crypto::signature>> ski;
@@ -14271,7 +14332,7 @@ uint64_t wallet2::import_key_images(const std::vector<std::pair<crypto::key_imag
           LOG_PRINT_L0("Spent money: " << print_money(amount) << ", with tx: " << *spent_txid);
           set_spent(it->second, e.block_height);
           if (m_callback)
-            m_callback->on_money_spent(e.block_height, *spent_txid, spent_tx, amount, spent_tx, td.m_subaddr_index);
+            m_callback->on_money_spent(e.block_height, *spent_txid, spent_tx, amount, spent_tx, td.m_subaddr_index, td.get_public_key());
           if (subaddr_account != (uint32_t)-1 && subaddr_account != td.m_subaddr_index.major)
             LOG_PRINT_L0("WARNING: This tx spends outputs received by different subaddress accounts, which isn't supposed to happen");
           subaddr_account = td.m_subaddr_index.major;
@@ -14317,7 +14378,7 @@ uint64_t wallet2::import_key_images(const std::vector<std::pair<crypto::key_imag
 
 bool wallet2::import_key_images(std::vector<crypto::key_image> key_images, size_t offset, boost::optional<std::unordered_set<size_t>> selected_transfers)
 {
-  if (key_images.size() + offset > m_transfers.size())
+  if (offset > m_transfers.size() || key_images.size() > m_transfers.size() - offset)
   {
     LOG_PRINT_L1("More key images returned that we know outputs for");
     return false;
@@ -14692,6 +14753,8 @@ void wallet2::start_background_sync()
 
   // Wipe the spend key from memory
   m_account.forget_spend_key();
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
+  m_keys_encrypted = false;
 
   MDEBUG("Background sync started at height " << m_background_sync_data.start_height);
 }
@@ -14754,6 +14817,7 @@ void wallet2::stop_background_sync(const epee::wipeable_string &wallet_password,
   }
   m_background_syncing = false;
 
+  std::unique_lock<std::recursive_timed_mutex> lock(m_key_encryption_mutex);
   // Set the plaintext spend key
   m_account.set_spend_key(recovered_spend_key);
 
