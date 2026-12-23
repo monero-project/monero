@@ -991,7 +991,7 @@ namespace nodetool
     if (sam_outbound_disabled && m_network_zones.size() <= 2)
     {
       MERROR("--" << arg_i2p_sam.name << " has outbound disabled (0) but no --" << arg_tx_proxy.name <<
-        " is set for another network; local txes would be silently dropped instead of relayed");
+        " is set for another network; local txes would never be relayed");
       return false;
     }
 
@@ -2507,8 +2507,8 @@ namespace nodetool
     if (origin != enet::zone::invalid)
       return send(*m_network_zones.begin()); // send all txs received via p2p over public network
 
-    if (m_network_zones.size() <= 2)
-      return send(*m_network_zones.rbegin()); // see static asserts below; sends over anonymity network iff enabled
+    if (m_network_zones.size() == 1)
+      return send(*m_network_zones.begin());
 
     /* These checks are to ensure that i2p is highest priority if multiple
        zones are selected. Make sure to update logic if the values cannot be
@@ -2541,7 +2541,7 @@ namespace nodetool
         return send(*network);
     }
 
-    MWARNING("Unable to send " << txs.size() << " transaction(s): anonymity networks had no outgoing connections");
+    MCWARNING("net.p2p.tx", "Unable to send " << txs.size() << " transaction(s): anonymity networks had no outgoing connections");
     return enet::zone::invalid;
   }
   //-----------------------------------------------------------------------------------
