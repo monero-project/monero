@@ -1869,19 +1869,14 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<stri
         } catch (const tools::error::get_outs_error &e) {
             setStatusError((boost::format(tr("failed to get outputs to mix: %s")) % e.what()).str());
         } catch (const tools::error::not_enough_unlocked_money& e) {
-            std::ostringstream writer;
-
-            writer << boost::format(tr("not enough money to transfer, available only %s, sent amount %s")) %
-                      print_money(e.available()) %
-                      print_money(e.tx_amount());
-            setStatusError(writer.str());
+            if (!amount)
+                setStatusError(tr("insufficient unlocked funds to cover the transaction fee"));
+            else
+                setStatusError((boost::format(tr("insufficient unlocked funds to send %s plus the transaction fee (available %s)")) %
+                                print_money(e.tx_amount()) % print_money(e.available())).str());
         } catch (const tools::error::not_enough_money& e) {
-            std::ostringstream writer;
-
-            writer << boost::format(tr("not enough money to transfer, overall balance only %s, sent amount %s")) %
-                      print_money(e.available()) %
-                      print_money(e.tx_amount());
-            setStatusError(writer.str());
+            setStatusError((boost::format(tr("insufficient funds to send %s plus the transaction fee (balance %s)")) %
+                            print_money(e.tx_amount()) % print_money(e.available())).str());
         } catch (const tools::error::tx_not_possible& e) {
             std::ostringstream writer;
 
