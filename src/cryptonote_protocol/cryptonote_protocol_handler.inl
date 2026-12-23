@@ -2279,13 +2279,14 @@ skip:
     {
       unsigned int n_out_peers = 0, n_peers_on_next_stripe = 0;
       m_p2p->for_each_connection([&](cryptonote_connection_context& ctx, nodetool::peerid_type peer_id, uint32_t support_flags)->bool{
+        if (ctx.m_remote_address.get_zone() != epee::net_utils::zone::public_)
+          return true;
         if (!ctx.m_is_income)
           ++n_out_peers;
         if (ctx.m_state >= cryptonote_connection_context::state_synchronizing && tools::get_pruning_stripe(ctx.m_pruning_seed) == next_stripe)
           ++n_peers_on_next_stripe;
         return true;
       });
-      // TODO: investigate tallying by zone and comparing to max out peers by zone
       const unsigned int max_out_peers = get_max_out_peers(epee::net_utils::zone::public_);
       const uint32_t distance = (peer_stripe + (1<<CRYPTONOTE_PRUNING_LOG_STRIPES) - next_stripe) % (1<<CRYPTONOTE_PRUNING_LOG_STRIPES);
       if ((n_out_peers >= max_out_peers && n_peers_on_next_stripe == 0) || (distance > 1 && n_peers_on_next_stripe <= 2) || distance > 2)
@@ -3223,7 +3224,8 @@ page_done:
     unsigned int n_next = 0, n_subsequent = 0, n_others = 0;
     const uint32_t subsequent_pruning_stripe = 1 + next_pruning_stripe % (1<<CRYPTONOTE_PRUNING_LOG_STRIPES);
     m_p2p->for_each_connection([&](const connection_context &context, nodetool::peerid_type peer_id, uint32_t support_flags) {
-      if (context.m_state >= cryptonote_connection_context::state_synchronizing)
+      if (context.m_remote_address.get_zone() == epee::net_utils::zone::public_
+          && context.m_state >= cryptonote_connection_context::state_synchronizing)
       {
         if (context.m_pruning_seed == 0 || tools::get_pruning_stripe(context.m_pruning_seed) == next_pruning_stripe)
           ++n_next;
@@ -3234,7 +3236,6 @@ page_done:
       }
       return true;
     });
-    // TODO: investigate tallying by zone and comparing to max out peers by zone
     const unsigned int max_out_peers = get_max_out_peers(epee::net_utils::zone::public_);
     const bool use_next = (n_next > max_out_peers / 2 && n_subsequent <= 1) || (n_next > 2 && n_subsequent == 0);
     const uint32_t ret_stripe = use_next ? subsequent_pruning_stripe: next_pruning_stripe;

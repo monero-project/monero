@@ -1879,12 +1879,13 @@ namespace nodetool
     {
       ++outer_loop_count;
 
-      const uint32_t next_needed_pruning_stripe = m_payload_handler.get_next_needed_pruning_stripe().second;
+      const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
+      const uint32_t next_needed_pruning_stripe = is_public_zone
+        ? m_payload_handler.get_next_needed_pruning_stripe().second : 0;
 
       // Build a list of all distinct IPv4 /24 and IPv6 /32 groups we are connected to right now; to catch
       // any connection changes, re-build the list for every outer try loop pass
       std::set<peer_group> connected_groups;
-      const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
       if (is_public_zone)
       {
         zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
