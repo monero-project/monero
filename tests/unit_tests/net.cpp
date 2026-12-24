@@ -1158,11 +1158,11 @@ TEST(get_network_address, onion)
 namespace
 {
     static constexpr const char b32_i2p[] =
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopn.b32.i2p";
+        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopa.b32.i2p";
     static constexpr const char b32_i2p_upper[] =
-        "VWW6YBAL4BD7SZMGNCYRUUCPGFKQAHZDDI37KTCEO3AH7NGMCOPN.B32.I2P";
+        "VWW6YBAL4BD7SZMGNCYRUUCPGFKQAHZDDI37KTCEO3AH7NGMCOPA.B32.I2P";
     static constexpr const char b32_i2p_2[] =
-        "xmrto2bturnore26xmrto2bturnore26xmrto2bturnore26xmr2.b32.i2p";
+        "xmrto2bturnore26xmrto2bturnore26xmrto2bturnore26xmrq.b32.i2p";
 
     static constexpr const char standard_i2p[] = "test.i2p";
     static constexpr const char standard_i2p_2[] = "reg.i2p";
@@ -1325,6 +1325,31 @@ TEST(i2p_address, valid_b32)
     EXPECT_FALSE(address2.is_same_host(address3));
     EXPECT_TRUE(address3.less(address2));
     EXPECT_FALSE(address2.less(address3));
+}
+
+TEST(i2p_address, b32_padding_aliases)
+{
+    const net::i2p_address canonical_a = MONERO_UNWRAP(net::i2p_address::make(b32_i2p));
+    const net::i2p_address canonical_q = MONERO_UNWRAP(net::i2p_address::make(b32_i2p_2));
+
+    for (const char c : boost::string_ref{"abcdefghijklmnopqrstuvwxyz234567"})
+    {
+        const bool high = !('a' <= c && c <= 'p');
+        std::string alias{high ? b32_i2p_2 : b32_i2p};
+        alias.at(net::b32_length - 1) = c;
+        const auto address = net::i2p_address::make(alias);
+        ASSERT_TRUE(address.has_value()) << alias;
+        EXPECT_EQ(high ? canonical_q : canonical_a, *address) << alias;
+        EXPECT_STREQ(high ? b32_i2p_2 : b32_i2p, address->host_str()) << alias;
+    }
+
+    std::string upper_alias{b32_i2p_upper};
+    upper_alias.at(net::b32_length - 1) = 'P';
+    EXPECT_EQ(canonical_a, MONERO_UNWRAP(net::i2p_address::make(upper_alias)));
+
+    // human-readable names are left alone
+    const std::string standard = std::string(net::b32_length, 'b') + ".i2p";
+    EXPECT_STREQ(standard.c_str(), MONERO_UNWRAP(net::i2p_address::make(standard)).host_str());
 }
 
 TEST(i2p_address, valid_standard)
@@ -1501,6 +1526,20 @@ TEST(i2p_address, epee_serializev_b32)
     EXPECT_NE(net::i2p_address{}, command.i2p);
     EXPECT_STREQ(b32_i2p, command.i2p.host_str());
     EXPECT_EQ(1u, command.i2p.port());
+
+    // make sure i2p_address::_load clears b32 padding bits
+    {
+        epee::serialization::portable_storage stg{};
+        stg.load_from_binary(epee::to_span(buffer));
+
+        std::string alias{b32_i2p};
+        alias.at(net::b32_length - 1) = 'n';
+        EXPECT_TRUE(stg.set_value("host", std::move(alias), stg.open_section("i2p", nullptr, false)));
+        EXPECT_TRUE(command.load(stg));
+    }
+
+    EXPECT_FALSE(command.i2p.is_unknown());
+    EXPECT_STREQ(b32_i2p, command.i2p.host_str());
 
     // make sure that exceeding max buffer doesn't destroy i2p_address::_load
     {
