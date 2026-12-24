@@ -1212,6 +1212,139 @@ TEST(node_server, anonymous_outbound_handshake_omits_sync_data)
   EXPECT_EQ(request.payload_data.current_height, 0u);
 }
 
+TEST(node_server, rejects_zero_peer_id_in_inbound_handshake)
+{
+  const path_t dir = create_temp_dir("zero-peer-id-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(dir.empty());
+  const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+  ASSERT_TRUE(server.init(make_regtest_options(dir)));
+
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  using handshake = nodetool::COMMAND_HANDSHAKE_T<cryptonote::CORE_SYNC_DATA>;
+  context_t context;
+  static_cast<epee::net_utils::connection_context_base&>(context) =
+    epee::net_utils::connection_context_base{boost::uuids::uuid{}, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 1, 18080), true, false};
+  handshake::request request{};
+  request.node_data.network_id = ::config::NETWORK_ID;
+  request.payload_data.top_id.data[0] = 1;
+  request.payload_data.current_height = 1;
+  const epee::byte_slice in = epee::serialization::store_t_to_binary(request);
+  epee::byte_stream out;
+  epee::levin::levin_commands_handler<context_t>& handler = server;
+  EXPECT_EQ(handler.invoke(handshake::ID, {in.data(), in.size()}, out, context), 1);
+  EXPECT_EQ(context.peer_id, 0u);
+  EXPECT_EQ(context.m_state, cryptonote::cryptonote_connection_context::state_before_handshake);
+
+  context_t valid_context;
+  static_cast<epee::net_utils::connection_context_base&>(valid_context) =
+    epee::net_utils::connection_context_base{boost::uuids::uuid{}, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, 2, 18080), true, false};
+  request.node_data.peer_id = 42;
+  const epee::byte_slice valid_in = epee::serialization::store_t_to_binary(request);
+  epee::byte_stream valid_out;
+  EXPECT_EQ(handler.invoke(handshake::ID, {valid_in.data(), valid_in.size()}, valid_out, valid_context), 1);
+  EXPECT_EQ(valid_context.peer_id, 42u);
+  EXPECT_NE(valid_context.m_state, cryptonote::cryptonote_connection_context::state_before_handshake);
+  handshake::response response{};
+  ASSERT_TRUE(epee::serialization::load_t_from_binary(response, {valid_out.data(), valid_out.size()}));
+  EXPECT_NE(response.node_data.peer_id, 0u);
+  EXPECT_TRUE(server.deinit());
+}
+
+TEST(node_server, rejects_zero_peer_id_in_outbound_handshake)
+{
+  const auto try_handshake = [](nodetool::peerid_type peer_id) {
+    const path_t dir = create_temp_dir("outbound-peer-id-%%%%%%%%%%%%%%%%");
+    if (dir.empty())
+      return std::pair<bool, bool>{false, false};
+    const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::acceptor peer{io, {boost::asio::ip::address_v4::loopback(), 0}};
+    test_core pr_core;
+    cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+    Server server(cprotocol);
+    cprotocol.set_p2p_endpoint(&server);
+    auto vm = make_regtest_options(dir);
+    vm.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+    vm.find(nodetool::arg_out_peers.name)->second = boost::program_options::variable_value(int64_t(1), false);
+    vm.find(nodetool::arg_p2p_allow_local_ip.name)->second = boost::program_options::variable_value(true, false);
+    vm.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+    vm.find(nodetool::arg_p2p_add_exclusive_node.name)->second = boost::program_options::variable_value(
+      std::vector<std::string>{"127.0.0.1:" + std::to_string(peer.local_endpoint().port())}, false);
+    if (!server.init(vm))
+      return std::pair<bool, bool>{false, false};
+
+    using handshake = nodetool::COMMAND_HANDSHAKE_T<cryptonote::CORE_SYNC_DATA>;
+    boost::asio::ip::tcp::socket socket{io};
+    epee::levin::bucket_head2 head{};
+    std::string body;
+    epee::byte_slice reply;
+    bool sent = false;
+    bool connected_at_reply = false;
+    peer.async_accept(socket, [&](const ec_t& ec) {
+      if (ec)
+        return;
+      boost::asio::async_read(socket, boost::asio::buffer(&head, sizeof(head)), [&](const ec_t& ec, std::size_t) {
+        if (ec || SWAP32LE(head.m_command) != uint32_t(handshake::ID) || SWAP64LE(head.m_cb) > 1024 * 1024)
+          return;
+        body.resize(SWAP64LE(head.m_cb));
+        boost::asio::async_read(socket, boost::asio::buffer(body), [&](const ec_t& ec, std::size_t) {
+          if (ec)
+            return;
+          handshake::request request{};
+          if (!epee::serialization::load_t_from_binary(request, body))
+            return;
+          connected_at_reply = server.get_public_connections_count() != 0;
+          handshake::response response{};
+          response.node_data.network_id = ::config::NETWORK_ID;
+          response.node_data.peer_id = peer_id;
+          response.node_data.support_flags = P2P_SUPPORT_FLAGS;
+          response.payload_data.current_height = 1;
+          response.payload_data.top_id.data[0] = 1;
+          epee::levin::message_writer writer{};
+          const epee::byte_slice payload = epee::serialization::store_t_to_binary(response);
+          writer.buffer.write({payload.data(), payload.size()});
+          reply = writer.finalize_response(handshake::ID, 1);
+          boost::asio::async_write(socket, boost::asio::buffer(reply.data(), reply.size()),
+            [&](const ec_t& ec, std::size_t) { sent = !ec; });
+        });
+      });
+    });
+    std::thread worker{[&server]{ server.run(); }};
+    io.run_for(std::chrono::seconds{10});
+
+    bool outcome = false;
+    for (unsigned i = 0; sent && i < 200; ++i)
+    {
+      if (peer_id)
+      {
+        auto& endpoint = static_cast<nodetool::i_p2p_endpoint<cryptonote::cryptonote_connection_context>&>(server);
+        endpoint.for_each_connection([&](auto&, nodetool::peerid_type id, uint32_t) {
+          outcome |= id == peer_id;
+          return true;
+        });
+      }
+      else
+        outcome = server.get_public_connections_count() == 0;
+      if (outcome)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    server.send_stop_signal();
+    worker.join();
+    server.deinit();
+    return std::pair<bool, bool>{sent && connected_at_reply, outcome};
+  };
+
+  EXPECT_EQ(try_handshake(0), (std::pair<bool, bool>{true, true}));
+  EXPECT_EQ(try_handshake(42), (std::pair<bool, bool>{true, true}));
+}
+
 TEST(ban, add)
 {
   test_core pr_core;
@@ -2510,6 +2643,7 @@ TEST(node_server, race_condition)
       ::config::NETWORK_ID,
       19083,
     }};
+    msg.node_data.peer_id = 42;
     epee::net_utils::async_invoke_remote_command2<typename messages::handshake::response>(
       context,
       messages::handshake::ID,
