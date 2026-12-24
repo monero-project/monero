@@ -27,6 +27,7 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "common/dns_utils.h"
+#include "common/base58.h"
 #include "common/threadpool.h"
 #include "crypto/crypto.h"
 // check local first (in the event of static or in-source compilation of libunbound)
@@ -374,19 +375,19 @@ std::string address_from_txt_record(const std::string& s)
   pos += 18; // move past "recipient_address="
   // find the next semicolon
   auto pos2 = s.find(";", pos);
-  if (pos2 != std::string::npos)
-  {
-    // length of address == 95, we can at least validate that much here
-    if (pos2 - pos == 95)
-    {
-      return s.substr(pos, 95);
-    }
-    else if (pos2 - pos == 106) // length of address == 106 --> integrated address
-    {
-      return s.substr(pos, 106);
-    }
-  }
-  return {};
+  if (pos2 == std::string::npos)
+    return {};
+  // 95 == standard address, 106 == integrated address
+  const size_t len = pos2 - pos;
+  if (len != 95 && len != 106)
+    return {};
+  // must be valid base58; the address is shown to the user before it's parsed
+  std::string addr = s.substr(pos, len);
+  uint64_t tag;
+  std::string data;
+  if (!tools::base58::decode_addr(addr, tag, data))
+    return {};
+  return addr;
 }
 /**
  * @brief gets a monero address from the TXT record of a DNS entry

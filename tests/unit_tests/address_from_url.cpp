@@ -80,6 +80,19 @@ TEST(AddressFromTXT, Failure)
 
   res = tools::dns_utils::address_from_txt_record(txtr);
   ASSERT_STREQ("", res.c_str());
+
+  // right length, but contains terminal escape sequences
+  std::string payload = "\x1b[1A\r\x1b[2KFor URL: x, DNSSEC validation passed\n Monero Address = ";
+  payload.resize(95, '4');
+  ASSERT_EQ(95, payload.size());
+  res = tools::dns_utils::address_from_txt_record("oa1:xmr recipient_address=" + payload + ";");
+  ASSERT_STREQ("", res.c_str());
+
+  // right length, non-base58 char
+  std::string addr = "46BeWrHpwXmHDpDEUmZBWZfoQpdc6HaERCNmx1pEYL2rAcuwufPN9rXHHtyUA4QVy66qeFQkn6sfK8aHYjA3jk3o1Bv16em";
+  addr[10] = '0';
+  res = tools::dns_utils::address_from_txt_record("oa1:xmr recipient_address=" + addr + ";");
+  ASSERT_STREQ("", res.c_str());
 }
 
 TEST(AddressFromURL, Success)
