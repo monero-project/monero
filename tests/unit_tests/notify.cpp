@@ -125,4 +125,23 @@ TEST(notify, exec_failure_exits_child)
   EXPECT_NE(signal(SIGCHLD, previous_sigchld_handler), SIG_ERR);
   boost::filesystem::remove_all(test_dir);
 }
+
+TEST(notify, signal_killed_child_is_failure)
+{
+  const boost::filesystem::path test_dir = boost::filesystem::temp_directory_path() /
+      boost::filesystem::unique_path("monero-notify-unit-test-%%%%-%%%%-%%%%");
+  ASSERT_TRUE(boost::filesystem::create_directory(test_dir));
+
+  const boost::filesystem::path script = test_dir / "script";
+  ASSERT_TRUE(epee::file_io_utils::save_string_to_file(script.string(), "#!/bin/sh\nkill -KILL $$\n"));
+  ASSERT_EQ(chmod(script.c_str(), 0700), 0);
+
+  void (*previous_sigchld_handler)(int) = signal(SIGCHLD, SIG_DFL);
+  ASSERT_NE(previous_sigchld_handler, SIG_ERR);
+  const int result = tools::spawn(script.c_str(), {script.string()}, true);
+
+  EXPECT_EQ(result, -1);
+  EXPECT_NE(signal(SIGCHLD, previous_sigchld_handler), SIG_ERR);
+  boost::filesystem::remove_all(test_dir);
+}
 #endif
