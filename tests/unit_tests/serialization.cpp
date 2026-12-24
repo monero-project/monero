@@ -1090,7 +1090,7 @@ TEST(Serialization, unsigned_tx_set_transfer_count_versions)
     if (version == 0)
     {
       std::pair<size_t, tools::wallet2::transfer_container> transfers{3, {}};
-      ASSERT_TRUE(::serialization::serialize(ar, transfers));
+      ASSERT_TRUE(::serialization::serialize(ar, transfers, /*versioned=*/false));
     }
     else if (version == 1)
     {

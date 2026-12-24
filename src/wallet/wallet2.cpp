@@ -15174,8 +15174,13 @@ size_t wallet2::import_outputs_from_archive(epee::span<const uint8_t> body)
       try
       {
         binary_archive<false> ar{body};
-        if (::serialization::serialize(ar, outputs))
-          if (::serialization::check_stream_state(ar))
+        size_t n_elems = 0;
+        ar.serialize_varint(n_elems);
+        ar.serialize_varint(std::get<0>(outputs));
+        ar.serialize_varint(std::get<1>(outputs));
+        if (3 == n_elems
+              && do_serialize(ar, std::get<2>(outputs), /*versioned=*/false)
+              && ::serialization::check_stream_state(ar))
             loaded = true;
       }
       catch (...) {}
