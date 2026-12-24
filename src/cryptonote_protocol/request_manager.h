@@ -46,6 +46,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -89,9 +90,15 @@ private:
   struct connection_statistics
   {
     std::atomic<uint64_t> cur_nonce = 0;
-    uint64_t last_scored_nonce = 0;
     uint64_t completed_rounds = 0;
     uint64_t missed_rounds = 0;
+    // A round outlives its hashes if another source delivers them first.
+    struct request_round
+    {
+      uint64_t first_nonce;
+      clock::time_point sent;
+    };
+    std::optional<request_round> pending;
     std::atomic<size_t> in_flight_requests = 0;
     std::atomic<size_t> n_queued_requests = 0;
   };
@@ -100,12 +107,8 @@ private:
 public:
   struct tx_request_t
   {
-    const uint64_t nonce;
+    uint64_t nonce = 0;
     std::vector<crypto::hash> tx_hashes;
-
-    tx_request_t(request_manager& rm, const boost::uuids::uuid &peer_id)
-      : nonce(rm.bump_nonce(peer_id))
-      {};
   };
 
   request_manager(const std::size_t max_in_flight,
@@ -136,8 +139,8 @@ public:
   // Remove all queued and in-flight requests for this transaction, returning whether any were found.
   bool remove_request(const crypto::hash &tx_hash);
 
-  // Protect this peer/nonce's requests from timeouts. Returns true if marked;
-  // unknown nonces and oversized responses return false.
+  // Score a matching reply even if the hashes were already received elsewhere.
+  // Return true only if there are requests marked for finish_processing_txs.
   bool start_processing_txs(const boost::uuids::uuid &peer_id, uint64_t nonce, std::size_t n_txs);
 
   // Remove remaining marked requests, returning true if any were removed.
@@ -148,16 +151,13 @@ public:
   tx_request_t fly_available_requests(const boost::uuids::uuid &peer_id, bool is_income = false);
 
 private:
-  // Bump the tx request nonce for that peer
-  uint64_t bump_nonce(const boost::uuids::uuid &peer_id);
-
   // Removes a tx request that has already been found in the container
   // Returns the iterator pointing to the next elem in the container
   template<typename T, typename U>
   T erase_tx_request(T &it, U &container);
 
-  // Called under m_mutex. Returns true if this timeout warrants dropping the peer.
-  bool record_round(const boost::uuids::uuid &peer_id, uint64_t nonce, bool timed_out);
+  // Called under m_mutex for a pending round. Returns true if the peer should be dropped.
+  bool record_round(const boost::uuids::uuid &peer_id, connection_statistics &stats, bool timed_out);
 
   // Called under m_mutex with capacity on the candidate connection.
   void try_fly(const tx_request &request, tx_request_t &batch, bool is_income, clock::time_point now);

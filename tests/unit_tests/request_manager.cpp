@@ -93,7 +93,7 @@ TEST(request_manager, cancel_syncing_peer_requests)
     EXPECT_EQ(req_manager.enqueue_requests({crypto::hash{4}}, peer).tx_hashes.size(), 1);
 }
 //----------------------------------------------------------------------------------------------------------------------
-TEST(request_manager, canceled_or_satisfied_requests_preserve_completed_history)
+TEST(request_manager, canceled_requests_preserve_completed_history)
 {
     const size_t sample_size = P2P_MIN_SAMPLE_SIZE_FOR_DROPPING;
     request_manager req_manager(1, 0);
@@ -112,6 +112,7 @@ TEST(request_manager, canceled_or_satisfied_requests_preserve_completed_history)
         const auto resumed = req_manager.fly_available_requests(peer);
         ASSERT_EQ(resumed.tx_hashes.size(), 1);
         ASSERT_TRUE(req_manager.remove_request(hash)); // obtained elsewhere
+        req_manager.cancel_peer_requests(peer); // cancel the outstanding round too
         EXPECT_FALSE(req_manager.start_processing_txs(peer, resumed.nonce, 0));
     }
     ASSERT_EQ(req_manager.enqueue_requests({hash}, peer).tx_hashes.size(), 1);
@@ -540,6 +541,133 @@ TEST_F(request_manager_timing, cooldown_history_is_bounded_per_connection)
     // The limit is two entries for this connection. The oldest has been evicted.
     EXPECT_EQ(manager.enqueue_requests({hash, other, newest}, first).tx_hashes, std::vector<crypto::hash>{hash});
     EXPECT_EQ(manager.enqueue_requests({newest}, second).tx_hashes, std::vector<crypto::hash>{newest});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, silent_peer_is_dropped_when_backups_deliver)
+{
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        now += std::chrono::seconds{5};
+        const auto backup = manager.enqueue_requests({hash}, second);
+        ASSERT_EQ(backup.tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+        ASSERT_TRUE(manager.remove_request(hash));
+
+        // The delivered transaction is no longer queued anywhere.
+        EXPECT_FALSE(manager.remove_request(hash));
+        now += std::chrono::milliseconds{24999};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+        now += std::chrono::milliseconds{1};
+        const auto dropped = manager.remove_stale_requests();
+        EXPECT_EQ(dropped.count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+        EXPECT_EQ(dropped.count(second), 0);
+        EXPECT_TRUE(manager.remove_stale_requests().empty()); // counted once
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, slow_peer_is_kept_when_backups_deliver)
+{
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto primary = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(primary.tx_hashes.size(), 1);
+        now += std::chrono::seconds{5};
+        const auto backup = manager.enqueue_requests({hash}, second);
+        ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+        ASSERT_TRUE(manager.remove_request(hash));
+
+        now += std::chrono::seconds{3};
+        EXPECT_FALSE(manager.start_processing_txs(first, primary.nonce, 1));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+
+    // The slow replies must count as successes. After as many misses the
+    // peer has missed half its rounds, below the disconnect threshold.
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, reply_to_later_batch_settles_overlapping_round)
+{
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto earlier = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(earlier.tx_hashes.size(), 1);
+        EXPECT_EQ(manager.fly_available_requests(first).nonce, 0);
+        now += std::chrono::seconds{1};
+        const auto later = manager.enqueue_requests({other}, first);
+        ASSERT_EQ(later.tx_hashes.size(), 1);
+        EXPECT_EQ(later.nonce, earlier.nonce + 1);
+        ASSERT_TRUE(manager.remove_request(other));
+        ASSERT_TRUE(manager.remove_request(hash));
+        EXPECT_FALSE(manager.start_processing_txs(first, later.nonce, 0));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, reply_from_previous_round_only_completes_its_own_request)
+{
+    uint64_t previous = 0;
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        if (previous != 0)
+        {
+            // This batch is only 25 seconds old, but its round already timed out.
+            ASSERT_TRUE(manager.start_processing_txs(first, previous, 1));
+            ASSERT_TRUE(manager.remove_request(other));
+        }
+
+        now += std::chrono::seconds{5};
+        const auto later = manager.enqueue_requests({other}, first);
+        ASSERT_EQ(later.tx_hashes.size(), 1);
+        previous = later.nonce;
+        now += std::chrono::seconds{25};
+        EXPECT_EQ(manager.remove_stale_requests().count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, invalid_replies_do_not_clear_unanswered_round)
+{
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto request = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(request.tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce - 1, 1));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce + 1, 1));
+        EXPECT_FALSE(manager.start_processing_txs(second, request.nonce, 1));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce, 3));
+        now += std::chrono::seconds{30};
+        EXPECT_EQ(manager.remove_stale_requests().count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, unanswered_request_does_not_outlive_connection_or_sync)
+{
+    for (const bool disconnect : {false, true})
+    {
+        for (size_t round = 0; round < 2 * P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+        {
+            ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+            ASSERT_TRUE(manager.remove_request(hash));
+            if (disconnect)
+                manager.remove_peer(first);
+            else
+                manager.cancel_peer_requests(first);
+            now += std::chrono::seconds{30};
+            EXPECT_TRUE(manager.remove_stale_requests().empty());
+        }
+    }
 }
 //----------------------------------------------------------------------------------------------------------------------
 TEST(request_manager, overlapping_requests_count_as_one_missed_round)

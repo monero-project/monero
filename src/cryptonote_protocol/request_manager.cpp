@@ -39,13 +39,6 @@
 #include <cstddef>
 #include <cstdint>
 
-uint64_t request_manager::bump_nonce(const boost::uuids::uuid &peer_id) {
-  std::lock_guard<std::recursive_mutex> lock(m_mutex);
-  if (++m_connection_stats[peer_id].cur_nonce == 0)
-    ++m_connection_stats[peer_id].cur_nonce;
-  return m_connection_stats[peer_id].cur_nonce;
-}
-
 bool request_manager::remove_peer(const boost::uuids::uuid &peer_id) {
   MINFO("Removing all requests for disconnected peer: " << peer_id);
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -78,7 +71,7 @@ void request_manager::cancel_peer_requests(const boost::uuids::uuid &peer_id) {
 
   const auto stats = m_connection_stats.find(peer_id);
   if (stats != m_connection_stats.end()) {
-    stats->second.last_scored_nonce = stats->second.cur_nonce;
+    stats->second.pending.reset();
     stats->second.in_flight_requests = 0;
   }
 }
@@ -93,6 +86,14 @@ std::unordered_set<boost::uuids::uuid> request_manager::remove_stale_requests() 
       it = m_omissions.erase(it);
     else
       ++it;
+  }
+  // Score each connection once, even if all of its hashes have left the queue.
+  for (auto& [peer_id, stats] : m_connection_stats) {
+    if (!stats.pending)
+      continue;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats.pending->sent);
+    if (elapsed.count() >= m_request_timeout && record_round(peer_id, stats, true))
+      drop_peers_out.insert(peer_id);
   }
   for (auto it = m_requested_txs.begin(); it != m_requested_txs.end();) {
     // Stale means it's been in flight for longer than the allowed timeout
@@ -112,8 +113,6 @@ std::unordered_set<boost::uuids::uuid> request_manager::remove_stale_requests() 
           << " from peer " << it->peer_id
           << ", age: " << elapsed.count() << "ms");
 
-    if (record_round(it->peer_id, it->nonce, true))
-      drop_peers_out.insert(it->peer_id);
     remember_omission(*it, now);
     it = erase_tx_request(it, m_requested_txs);
     ++removed;
@@ -174,11 +173,21 @@ void request_manager::try_fly(const tx_request &request, tx_request_t &batch, bo
     }
   }
 
+  auto& stats = m_connection_stats.at(request.peer_id);
+  if (batch.tx_hashes.empty()) {
+    // Only nonempty batches consume a nonce, so every nonce in the round
+    // corresponds to a request even after its last hash leaves the queue.
+    if (++stats.cur_nonce == 0)
+      ++stats.cur_nonce;
+    batch.nonce = stats.cur_nonce;
+    if (!stats.pending)
+      stats.pending = {batch.nonce, now};
+  }
   const bool sent = by_tx.modify(by_tx.iterator_to(request), [&](tx_request &tx) {
     tx.fly(batch.nonce, now, next_backup);
   });
   CHECK_AND_ASSERT_MES_NO_RET(sent, "Failed to fly tx request");
-  ++m_connection_stats.at(request.peer_id).in_flight_requests;
+  ++stats.in_flight_requests;
   batch.tx_hashes.push_back(request.tx_hash);
   MINFO("Requesting from peer: " << request.peer_id << " the transaction: " << request.tx_hash);
 }
@@ -187,8 +196,8 @@ request_manager::tx_request_t request_manager::enqueue_requests(const std::vecto
     const boost::uuids::uuid &peer_id, const bool allow_flight, const bool is_income) {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-  tx_request_t tx_req(*this, peer_id);
-  auto &stats = m_connection_stats.at(peer_id);
+  tx_request_t tx_req;
+  auto &stats = m_connection_stats[peer_id];
   auto& by_peer_and_tx = get_requests_by_peer_and_tx(m_requested_txs);
   const auto now = m_now();
   for (const auto &tx_hash : tx_hashes)
@@ -214,9 +223,9 @@ request_manager::tx_request_t request_manager::enqueue_requests(const std::vecto
 request_manager::tx_request_t request_manager::fly_available_requests(const boost::uuids::uuid &peer_id, const bool is_income) {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-  tx_request_t tx_req(*this, peer_id);
+  tx_request_t tx_req;
   const auto now = m_now();
-  const auto& stats = m_connection_stats.at(peer_id);
+  const auto& stats = m_connection_stats[peer_id];
   auto& by_peer = get_requests_by_peer_id(m_requested_txs);
   auto range = by_peer.equal_range(peer_id);
   for (auto it = range.first; it != range.second; ++it)
@@ -263,9 +272,17 @@ bool request_manager::start_processing_txs(const boost::uuids::uuid &peer_id, co
   if (nonce == 0)
     return false;
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
+  const auto peer = m_connection_stats.find(peer_id);
+  if (peer == m_connection_stats.end())
+    return false;
+  auto& stats = peer->second;
+  // Compare distances from the latest nonce so the range works across wraparound.
+  const uint64_t issued = stats.cur_nonce;
+  const bool in_round = stats.pending && issued - nonce <= issued - stats.pending->first_nonce;
   auto& by_peer_and_nonce = get_requests_by_peer_and_nonce(m_requested_txs);
   auto range = by_peer_and_nonce.equal_range(boost::make_tuple(peer_id, nonce));
-  if (range.first == range.second)
+  const bool processing = range.first != range.second;
+  if (!in_round && !processing)
     return false;
 
   CHECK_AND_ASSERT_MES(n_txs <= m_max_in_flight, false, "Too many txs in response");
@@ -277,8 +294,9 @@ bool request_manager::start_processing_txs(const boost::uuids::uuid &peer_id, co
     const bool r = by_peer_and_nonce.modify(it, [now](tx_request &request) { request.start_processing(now); });
     CHECK_AND_ASSERT_MES(r, false, "Failed to mark tx request as processing");
   }
-  record_round(peer_id, nonce, false);
-  return true;
+  if (in_round)
+    record_round(peer_id, stats, false);
+  return processing;
 }
 
 bool request_manager::finish_processing_txs(const boost::uuids::uuid &peer_id, const uint64_t nonce) {
@@ -302,14 +320,9 @@ bool request_manager::finish_processing_txs(const boost::uuids::uuid &peer_id, c
   return req_removed;
 }
 
-bool request_manager::record_round(const boost::uuids::uuid &peer_id, uint64_t nonce, bool timed_out) {
-  auto& stats = m_connection_stats.at(peer_id);
-  const uint64_t issued = stats.cur_nonce;
+bool request_manager::record_round(const boost::uuids::uuid &peer_id, connection_statistics &stats, bool timed_out) {
   // The first reply or timeout settles all requests already sent on this connection.
-  // Compare distances from the latest nonce so the cutoff also works across wraparound.
-  if (issued - nonce >= issued - stats.last_scored_nonce)
-    return false;
-  stats.last_scored_nonce = issued;
+  stats.pending.reset();
   ++stats.completed_rounds;
   if (!timed_out)
     return false;
