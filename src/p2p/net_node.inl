@@ -42,7 +42,9 @@
 #include <atomic>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "version.h"
@@ -1842,35 +1844,8 @@ namespace nodetool
       return address.host_str();
     };
 
-    // Get the current list of known peers of the desired kind, ordered by 'last_seen'.
-    // Deduplicate ports right away, i.e. if we know several peers on the same host address but
-    // with different ports, take only one of them, to avoid giving such peers undue weight
-    // and make it impossible to game peer selection by advertising on a large number of ports.
-    // Making this list also insulates us from any changes that may happen to the original list
-    // while we are working here, and allows an easy retry in the inner try loop.
     std::vector<peerlist_entry> peers;
-    std::unordered_set<std::string> hosts;
-    size_t total_peers_size = 0;
-    zone.m_peerlist.foreach(use_white_list, [this, &peers, &hosts, &total_peers_size, &get_host_string](const peerlist_entry &peer)
-    {
-      ++total_peers_size;
-      if (should_skip_connect_address(peer.adr, m_use_ipv6))
-        return true;
-
-      const std::string host_string = get_host_string(peer.adr);
-      if (hosts.insert(host_string).second)
-      {
-        peers.push_back(peer);
-      }
-      // else ignore this additional peer on the same IP number
-
-      return true;
-    });
-
-    const size_t peers_size = peers.size();
-    MDEBUG("Looking at " << peers_size << " port-deduplicated peers out of " << total_peers_size
-      << ", i.e. dropping " << (total_peers_size - peers_size));
-
+    std::optional<uint32_t> peers_stripe;
     std::set<epee::net_utils::network_address> tried_addresses;
 
     // Outer try loop, with up to 3 attempts to actually connect to a suitable randomly chosen candidate
@@ -1880,6 +1855,30 @@ namespace nodetool
       ++outer_loop_count;
 
       const uint32_t next_needed_pruning_stripe = m_payload_handler.get_next_needed_pruning_stripe().second;
+
+      // Reuse the snapshot across retries unless the requested stripe changes.
+      if (peers_stripe != next_needed_pruning_stripe)
+      {
+        peers.clear();
+        std::unordered_set<std::string> hosts;
+        size_t total_peers_size = 0;
+        zone.m_peerlist.foreach(use_white_list, [&](const peerlist_entry &peer)
+        {
+          ++total_peers_size;
+          if (should_skip_connect_address(peer.adr, m_use_ipv6))
+            return true;
+          if (next_needed_pruning_stripe != 0 && peer.pruning_seed != 0 &&
+              tools::get_pruning_stripe(peer.pruning_seed) != next_needed_pruning_stripe)
+            return true;
+
+          // Keep the first eligible port in last_seen order so each host gets one chance.
+          if (hosts.insert(get_host_string(peer.adr)).second)
+            peers.push_back(peer);
+          return true;
+        });
+        peers_stripe = next_needed_pruning_stripe;
+        MDEBUG("Looking at " << peers.size() << " eligible port-deduplicated peers out of " << total_peers_size);
+      }
 
       // Build a list of all distinct IPv4 /24 and IPv6 /32 groups we are connected to right now; to catch
       // any connection changes, re-build the list for every outer try loop pass
@@ -1899,9 +1898,7 @@ namespace nodetool
       std::vector<peerlist_entry> filtered;
 
       // Inner try loop: Find candidates first with subnet deduplication, if none found again without.
-      // Finding none happens if all candidates are from subnets we are already connected to and/or
-      // they don't offer the needed stripe when pruning. Only actually loop and deduplicate if we are
-      // in the public zone because private zones don't have subnets.
+      // Only deduplicate in the public zone because private zones don't have subnets.
       for (int step = 0; step < 2; ++step)
       {
         if ((step == 1) && !is_public_zone)
@@ -1936,12 +1933,12 @@ namespace nodetool
           });
 
           const size_t subnet_peers_size = subnet_peers.size();
-          MDEBUG("Looking at " << subnet_peers_size << " subnet-deduplicated peers out of " << peers_size
-            << ", i.e. dropping " << (peers_size - subnet_peers_size));
+          MDEBUG("Looking at " << subnet_peers_size << " subnet-deduplicated peers out of " << peers.size()
+            << ", i.e. dropping " << (peers.size() - subnet_peers_size));
         } // deduplicate
         // else, for step 1 / second pass of inner try loop, take all peers from all subnets
 
-        // Take as many candidates as we need and care about stripes if pruning
+        // Put exact stripe matches first when a stripe is requested.
         const size_t limit = use_white_list ? 20 : std::numeric_limits<size_t>::max();
         for (const peerlist_entry &peer : candidate_peers) {
           if (filtered.size() >= limit)
@@ -1952,9 +1949,8 @@ namespace nodetool
 
           if (next_needed_pruning_stripe == 0 || peer.pruning_seed == 0)
             filtered.push_back(peer);
-          else if (next_needed_pruning_stripe == tools::get_pruning_stripe(peer.pruning_seed))
+          else
             filtered.insert(filtered.begin(), peer);
-          // else wrong stripe, skip
         }
 
         if (!filtered.empty())
