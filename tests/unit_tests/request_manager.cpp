@@ -93,7 +93,7 @@ TEST(request_manager, cancel_syncing_peer_requests)
     EXPECT_EQ(req_manager.enqueue_requests({crypto::hash{4}}, peer).tx_hashes.size(), 1);
 }
 //----------------------------------------------------------------------------------------------------------------------
-TEST(request_manager, canceled_or_satisfied_requests_preserve_completed_history)
+TEST(request_manager, canceled_requests_preserve_completed_history)
 {
     const size_t sample_size = P2P_MIN_SAMPLE_SIZE_FOR_DROPPING;
     request_manager req_manager(1, 0);
@@ -112,6 +112,7 @@ TEST(request_manager, canceled_or_satisfied_requests_preserve_completed_history)
         const auto resumed = req_manager.fly_available_requests(peer);
         ASSERT_EQ(resumed.tx_hashes.size(), 1);
         ASSERT_TRUE(req_manager.remove_request(hash)); // obtained elsewhere
+        req_manager.cancel_peer_requests(peer); // cancel the outstanding round too
         EXPECT_FALSE(req_manager.start_processing_txs(peer, resumed.nonce, 0));
     }
     ASSERT_EQ(req_manager.enqueue_requests({hash}, peer).tx_hashes.size(), 1);
@@ -220,6 +221,452 @@ TEST(request_manager, multiple_peers)
 
         ASSERT_EQ(tx_hashes.size(), 1);
         ASSERT_EQ(tx_hashes.front(), hash);
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST(request_manager, shared_hash_has_one_active_source_after_disconnect)
+{
+    request_manager requests(1);
+    const std::vector<crypto::hash> hashes{crypto::hash{1}};
+    const auto first = uuid_from_char(1), second = uuid_from_char(2), third = uuid_from_char(3);
+    ASSERT_EQ(requests.enqueue_requests(hashes, first).tx_hashes, hashes);
+    ASSERT_TRUE(requests.enqueue_requests(hashes, second).tx_hashes.empty());
+    ASSERT_TRUE(requests.enqueue_requests(hashes, third).tx_hashes.empty());
+
+    ASSERT_TRUE(requests.remove_peer(first));
+    EXPECT_EQ(requests.fly_available_requests(second).tx_hashes, hashes);
+    EXPECT_TRUE(requests.fly_available_requests(third).tx_hashes.empty());
+    EXPECT_TRUE(requests.remove_request(hashes.front()));
+    EXPECT_FALSE(requests.remove_peer(second));
+    EXPECT_FALSE(requests.remove_peer(third));
+}
+//----------------------------------------------------------------------------------------------------------------------
+namespace
+{
+    struct request_manager_timing : testing::Test
+    {
+        std::chrono::steady_clock::time_point now{};
+        request_manager manager{2, 30000, 4, 3600000, [this] { return now; }};
+        const boost::uuids::uuid first = uuid_from_char(1), second = uuid_from_char(2), third = uuid_from_char(3);
+        const crypto::hash hash{1}, other{2};
+    };
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, stagger_by_candidate_direction)
+{
+    const auto initial = manager.enqueue_requests({hash, other}, first);
+    ASSERT_EQ(initial.tx_hashes.size(), 2);
+    EXPECT_TRUE(manager.enqueue_requests({hash}, second).tx_hashes.empty());
+    EXPECT_TRUE(manager.enqueue_requests({hash, other}, third, true, true).tx_hashes.empty());
+
+    now += std::chrono::milliseconds{4999};
+    EXPECT_TRUE(manager.fly_available_requests(second).tx_hashes.empty());
+    now += std::chrono::milliseconds{1};
+    EXPECT_TRUE(manager.fly_available_requests(third, true).tx_hashes.empty());
+    EXPECT_EQ(manager.fly_available_requests(second).tx_hashes, std::vector<crypto::hash>{hash});
+    now += std::chrono::milliseconds{4999};
+    EXPECT_TRUE(manager.fly_available_requests(third, true).tx_hashes.empty());
+    now += std::chrono::milliseconds{1};
+    // Both the second backup for hash and the first backup for other are due.
+    EXPECT_EQ(manager.enqueue_requests({hash, other}, third, true, true).tx_hashes, initial.tx_hashes);
+
+    // Neither a duplicate announcement nor the backup changes the original nonce.
+    EXPECT_TRUE(manager.enqueue_requests({hash, other}, first).tx_hashes.empty());
+    EXPECT_TRUE(manager.start_processing_txs(first, initial.nonce, 2));
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, either_response_can_complete_both_requests)
+{
+    for (const bool backup_first : {false, true})
+    {
+        const auto primary = manager.enqueue_requests({hash, other}, first);
+        ASSERT_EQ(primary.tx_hashes.size(), 2);
+        now += std::chrono::seconds{5};
+        const auto backup = manager.enqueue_requests({hash, other}, second);
+        ASSERT_EQ(backup.tx_hashes.size(), 2);
+        EXPECT_TRUE(manager.enqueue_requests({hash, other}, third).tx_hashes.empty());
+
+        const auto& winner = backup_first ? second : first;
+        const auto& loser = backup_first ? first : second;
+        const auto nonce = backup_first ? backup.nonce : primary.nonce;
+        ASSERT_TRUE(manager.start_processing_txs(winner, nonce, 2));
+        EXPECT_TRUE(manager.remove_request(hash));
+        EXPECT_TRUE(manager.remove_request(other));
+        EXPECT_FALSE(manager.finish_processing_txs(winner, nonce));
+        EXPECT_FALSE(manager.start_processing_txs(loser, backup_first ? primary.nonce : backup.nonce, 2));
+        EXPECT_TRUE(manager.fly_available_requests(third).tx_hashes.empty());
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, overlapping_replies_release_both_peers)
+{
+    const auto primary = manager.enqueue_requests({hash}, first);
+    now += std::chrono::seconds{5};
+    const auto backup = manager.enqueue_requests({hash}, second);
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 1));
+    ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+
+    // Both replies reached validation before either completed the request.
+    ASSERT_TRUE(manager.remove_request(hash));
+    EXPECT_FALSE(manager.finish_processing_txs(first, primary.nonce));
+    EXPECT_FALSE(manager.finish_processing_txs(second, backup.nonce));
+    for (const auto& peer : {first, second})
+    {
+        EXPECT_EQ(manager.enqueue_requests({hash, other}, peer).tx_hashes.size(), 2);
+        EXPECT_TRUE(manager.remove_request(hash));
+        EXPECT_TRUE(manager.remove_request(other));
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, partial_backup_preserves_primary_batch)
+{
+    const auto primary = manager.enqueue_requests({hash, other}, first);
+    now += std::chrono::seconds{5};
+    const auto backup = manager.enqueue_requests({hash, other}, second);
+    ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+    ASSERT_TRUE(manager.remove_request(hash));
+    EXPECT_TRUE(manager.finish_processing_txs(second, backup.nonce));
+    EXPECT_TRUE(manager.enqueue_requests({other}, third).tx_hashes.empty());
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 1));
+    EXPECT_TRUE(manager.remove_request(other));
+    EXPECT_FALSE(manager.finish_processing_txs(first, primary.nonce));
+    EXPECT_TRUE(manager.fly_available_requests(third).tx_hashes.empty());
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, silent_inbound_sources_do_not_block_later_announcers)
+{
+    const auto fourth = uuid_from_char(4), fifth = uuid_from_char(5);
+    const auto primary = manager.enqueue_requests({hash}, first, true, true);
+    ASSERT_EQ(primary.tx_hashes.size(), 1);
+    for (const auto& peer : {second, third, fourth, fifth})
+        ASSERT_TRUE(manager.enqueue_requests({hash}, peer, true, true).tx_hashes.empty());
+
+    now += std::chrono::milliseconds{9999};
+    EXPECT_TRUE(manager.fly_available_requests(second, true).tx_hashes.empty());
+    now += std::chrono::milliseconds{1};
+    ASSERT_EQ(manager.enqueue_requests({hash}, second, true, true).tx_hashes.size(), 1);
+    for (const auto& peer : {third, fourth})
+    {
+        now += std::chrono::milliseconds{4999};
+        EXPECT_TRUE(manager.enqueue_requests({hash}, peer, true, true).tx_hashes.empty());
+        now += std::chrono::milliseconds{1};
+        ASSERT_EQ(manager.fly_available_requests(peer, true).tx_hashes.size(), 1);
+        EXPECT_TRUE(manager.fly_available_requests(fifth, true).tx_hashes.empty());
+    }
+
+    // At 25s a fifth inbound peer can deliver before any of the four time out.
+    now += std::chrono::seconds{5};
+    const auto response = manager.fly_available_requests(fifth, true);
+    ASSERT_EQ(response.tx_hashes, std::vector<crypto::hash>{hash});
+    ASSERT_TRUE(manager.start_processing_txs(fifth, response.nonce, 1));
+    ASSERT_TRUE(manager.remove_request(hash));
+    EXPECT_FALSE(manager.finish_processing_txs(fifth, response.nonce));
+    now += std::chrono::milliseconds{4999};
+    EXPECT_FALSE(manager.start_processing_txs(first, primary.nonce, 0));
+    for (const auto& peer : {first, second, third, fourth, fifth})
+        EXPECT_FALSE(manager.remove_peer(peer));
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, disconnecting_backup_preserves_next_deadline)
+{
+    ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+    now += std::chrono::seconds{5};
+    ASSERT_EQ(manager.enqueue_requests({hash}, second).tx_hashes.size(), 1);
+    ASSERT_TRUE(manager.enqueue_requests({hash}, third).tx_hashes.empty());
+    ASSERT_TRUE(manager.remove_peer(second));
+
+    // The primary still carries the deadline set when the backup started.
+    now += std::chrono::milliseconds{4999};
+    EXPECT_TRUE(manager.fly_available_requests(third).tx_hashes.empty());
+    now += std::chrono::milliseconds{1};
+    EXPECT_EQ(manager.fly_available_requests(third).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, late_empty_reply_preserves_next_backup_deadline)
+{
+    const auto primary = manager.enqueue_requests({hash}, first, true, true);
+    ASSERT_EQ(primary.tx_hashes.size(), 1);
+    now += std::chrono::seconds{25};
+    ASSERT_EQ(manager.enqueue_requests({hash}, second, true, true).tx_hashes.size(), 1);
+    ASSERT_TRUE(manager.enqueue_requests({hash}, third, true, true).tx_hashes.empty());
+
+    // The primary replies empty just before its timeout and announces again.
+    now += std::chrono::milliseconds{4999};
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 0));
+    ASSERT_TRUE(manager.finish_processing_txs(first, primary.nonce));
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first, true, true).tx_hashes.empty());
+    EXPECT_TRUE(manager.fly_available_requests(third, true).tx_hashes.empty());
+
+    // Only the primary is on cooldown. The queue can still use the third peer.
+    now += std::chrono::milliseconds{1};
+    EXPECT_TRUE(manager.remove_stale_requests().empty());
+    EXPECT_TRUE(manager.fly_available_requests(first, true).tx_hashes.empty());
+    EXPECT_EQ(manager.fly_available_requests(third, true).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, later_requests_do_not_extend_timeouts)
+{
+    const auto primary = manager.enqueue_requests({hash}, first);
+    now += std::chrono::seconds{5};
+    const auto backup = manager.enqueue_requests({hash}, second);
+    ASSERT_EQ(backup.tx_hashes.size(), 1);
+    now += std::chrono::seconds{25};
+    EXPECT_TRUE(manager.remove_stale_requests().empty());
+    EXPECT_FALSE(manager.start_processing_txs(first, primary.nonce, 0));
+    EXPECT_EQ(manager.enqueue_requests({hash}, third).tx_hashes, std::vector<crypto::hash>{hash});
+    ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 0));
+    ASSERT_TRUE(manager.finish_processing_txs(second, backup.nonce));
+    EXPECT_TRUE(manager.fly_available_requests(third).tx_hashes.empty());
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, outstanding_requests_per_hash_are_bounded_between_timeout_checks)
+{
+    for (char i = 1; i <= 6; ++i)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, uuid_from_char(i)).tx_hashes.size(), 1);
+        now += std::chrono::seconds{5};
+    }
+
+    // The first request is due to expire, but cleanup has not run yet.
+    const auto seventh = uuid_from_char(7);
+    EXPECT_EQ(manager.enqueue_requests({hash, other}, seventh).tx_hashes, std::vector<crypto::hash>{other});
+    EXPECT_TRUE(manager.fly_available_requests(seventh).tx_hashes.empty());
+    EXPECT_TRUE(manager.remove_stale_requests().empty());
+    EXPECT_EQ(manager.fly_available_requests(seventh).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, processing_any_response_pauses_backups)
+{
+    const auto primary = manager.enqueue_requests({hash, other}, first);
+    now += std::chrono::seconds{5};
+    const auto backup = manager.enqueue_requests({hash, other}, second);
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 0));
+    now += std::chrono::seconds{5};
+    EXPECT_TRUE(manager.enqueue_requests({hash, other}, third).tx_hashes.empty());
+    ASSERT_TRUE(manager.finish_processing_txs(first, primary.nonce));
+    ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+    EXPECT_TRUE(manager.fly_available_requests(third).tx_hashes.empty());
+    ASSERT_TRUE(manager.remove_request(hash));
+    ASSERT_TRUE(manager.finish_processing_txs(second, backup.nonce));
+    EXPECT_EQ(manager.fly_available_requests(third).tx_hashes, std::vector<crypto::hash>{other});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, processing_and_sync_cancellation)
+{
+    const auto primary = manager.enqueue_requests({hash}, first);
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 1));
+    now += std::chrono::seconds{10};
+    EXPECT_TRUE(manager.enqueue_requests({hash}, second).tx_hashes.empty());
+    manager.cancel_peer_requests(first);
+    EXPECT_EQ(manager.fly_available_requests(second).tx_hashes, std::vector<crypto::hash>{hash});
+    EXPECT_TRUE(manager.fly_available_requests(first).tx_hashes.empty());
+    now += std::chrono::seconds{5};
+    EXPECT_EQ(manager.fly_available_requests(first).tx_hashes, std::vector<crypto::hash>{hash});
+    EXPECT_FALSE(manager.finish_processing_txs(first, primary.nonce));
+    ASSERT_TRUE(manager.remove_peer(first));
+    EXPECT_TRUE(manager.enqueue_requests({hash}, third).tx_hashes.empty());
+    manager.cancel_peer_requests(second);
+    EXPECT_EQ(manager.fly_available_requests(third).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, partial_response_only_delays_omitted_hash_at_that_peer)
+{
+    const auto request = manager.enqueue_requests({hash, other}, first);
+    ASSERT_TRUE(manager.start_processing_txs(first, request.nonce, 1));
+    ASSERT_TRUE(manager.remove_request(hash));
+    ASSERT_TRUE(manager.finish_processing_txs(first, request.nonce));
+    EXPECT_EQ(manager.enqueue_requests({hash, other}, first).tx_hashes, std::vector<crypto::hash>{hash});
+    EXPECT_EQ(manager.enqueue_requests({other}, second).tx_hashes, std::vector<crypto::hash>{other});
+    ASSERT_TRUE(manager.remove_request(other));
+    EXPECT_EQ(manager.enqueue_requests({other}, first).tx_hashes, std::vector<crypto::hash>{other});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, reannouncement_does_not_extend_cooldown)
+{
+    const auto request = manager.enqueue_requests({hash, other}, first);
+    ASSERT_TRUE(manager.start_processing_txs(first, request.nonce, 0));
+    ASSERT_TRUE(manager.finish_processing_txs(first, request.nonce));
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first).tx_hashes.empty());
+    now += std::chrono::milliseconds{29999};
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first).tx_hashes.empty());
+    EXPECT_TRUE(manager.fly_available_requests(first).tx_hashes.empty());
+    now += std::chrono::milliseconds{1};
+    // Only the re-announced hash can be retried.
+    const auto retry = manager.fly_available_requests(first);
+    EXPECT_EQ(retry.tx_hashes, std::vector<crypto::hash>{hash});
+    EXPECT_NE(retry.nonce, request.nonce);
+    EXPECT_TRUE(manager.remove_stale_requests().empty());
+    EXPECT_EQ(manager.enqueue_requests({other}, first).tx_hashes, std::vector<crypto::hash>{other});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, timeout_cooldown_survives_sync_but_not_disconnect)
+{
+    ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+    now += std::chrono::seconds{30};
+    EXPECT_TRUE(manager.remove_stale_requests().empty());
+    manager.cancel_peer_requests(first);
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first).tx_hashes.empty());
+    EXPECT_TRUE(manager.remove_peer(first));
+    EXPECT_EQ(manager.enqueue_requests({hash}, first).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, overlapping_omissions_are_independent)
+{
+    const auto primary = manager.enqueue_requests({hash}, first);
+    now += std::chrono::seconds{5};
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first).tx_hashes.empty());
+    const auto backup = manager.enqueue_requests({hash}, second);
+    ASSERT_TRUE(manager.start_processing_txs(first, primary.nonce, 0));
+    ASSERT_TRUE(manager.finish_processing_txs(first, primary.nonce));
+    ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 0));
+    ASSERT_TRUE(manager.finish_processing_txs(second, backup.nonce));
+
+    EXPECT_TRUE(manager.enqueue_requests({hash}, first).tx_hashes.empty());
+    EXPECT_TRUE(manager.enqueue_requests({hash}, second).tx_hashes.empty());
+    ASSERT_TRUE(manager.remove_peer(first));
+    EXPECT_TRUE(manager.fly_available_requests(second).tx_hashes.empty());
+    EXPECT_EQ(manager.enqueue_requests({hash}, third).tx_hashes, std::vector<crypto::hash>{hash});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, cooldown_history_is_bounded_per_connection)
+{
+    const crypto::hash newest{3};
+    for (const auto& omitted : {hash, other, newest})
+    {
+        const auto request = manager.enqueue_requests({omitted}, first);
+        ASSERT_TRUE(manager.start_processing_txs(first, request.nonce, 0));
+        ASSERT_TRUE(manager.finish_processing_txs(first, request.nonce));
+        now += std::chrono::seconds{1};
+    }
+    // The limit is two entries for this connection. The oldest has been evicted.
+    EXPECT_EQ(manager.enqueue_requests({hash, other, newest}, first).tx_hashes, std::vector<crypto::hash>{hash});
+    EXPECT_EQ(manager.enqueue_requests({newest}, second).tx_hashes, std::vector<crypto::hash>{newest});
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, silent_peer_is_dropped_when_backups_deliver)
+{
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        now += std::chrono::seconds{5};
+        const auto backup = manager.enqueue_requests({hash}, second);
+        ASSERT_EQ(backup.tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+        ASSERT_TRUE(manager.remove_request(hash));
+
+        // The delivered transaction is no longer queued anywhere.
+        EXPECT_FALSE(manager.remove_request(hash));
+        now += std::chrono::milliseconds{24999};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+        now += std::chrono::milliseconds{1};
+        const auto dropped = manager.remove_stale_requests();
+        EXPECT_EQ(dropped.count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+        EXPECT_EQ(dropped.count(second), 0);
+        EXPECT_TRUE(manager.remove_stale_requests().empty()); // counted once
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, slow_peer_is_kept_when_backups_deliver)
+{
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto primary = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(primary.tx_hashes.size(), 1);
+        now += std::chrono::seconds{5};
+        const auto backup = manager.enqueue_requests({hash}, second);
+        ASSERT_TRUE(manager.start_processing_txs(second, backup.nonce, 1));
+        ASSERT_TRUE(manager.remove_request(hash));
+
+        now += std::chrono::seconds{3};
+        EXPECT_FALSE(manager.start_processing_txs(first, primary.nonce, 1));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+
+    // The slow replies must count as successes. After as many misses the
+    // peer has missed half its rounds, below the disconnect threshold.
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, reply_to_later_batch_settles_overlapping_round)
+{
+    for (size_t round = 0; round < P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto earlier = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(earlier.tx_hashes.size(), 1);
+        EXPECT_EQ(manager.fly_available_requests(first).nonce, 0);
+        now += std::chrono::seconds{1};
+        const auto later = manager.enqueue_requests({other}, first);
+        ASSERT_EQ(later.tx_hashes.size(), 1);
+        EXPECT_EQ(later.nonce, earlier.nonce + 1);
+        ASSERT_TRUE(manager.remove_request(other));
+        ASSERT_TRUE(manager.remove_request(hash));
+        EXPECT_FALSE(manager.start_processing_txs(first, later.nonce, 0));
+        now += std::chrono::seconds{30};
+        EXPECT_TRUE(manager.remove_stale_requests().empty());
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, reply_from_previous_round_only_completes_its_own_request)
+{
+    uint64_t previous = 0;
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        if (previous != 0)
+        {
+            // This batch is only 25 seconds old, but its round already timed out.
+            ASSERT_TRUE(manager.start_processing_txs(first, previous, 1));
+            ASSERT_TRUE(manager.remove_request(other));
+        }
+
+        now += std::chrono::seconds{5};
+        const auto later = manager.enqueue_requests({other}, first);
+        ASSERT_EQ(later.tx_hashes.size(), 1);
+        previous = later.nonce;
+        now += std::chrono::seconds{25};
+        EXPECT_EQ(manager.remove_stale_requests().count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, invalid_replies_do_not_clear_unanswered_round)
+{
+    for (size_t round = 1; round <= P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+    {
+        const auto request = manager.enqueue_requests({hash}, first);
+        ASSERT_EQ(request.tx_hashes.size(), 1);
+        ASSERT_TRUE(manager.remove_request(hash));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce - 1, 1));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce + 1, 1));
+        EXPECT_FALSE(manager.start_processing_txs(second, request.nonce, 1));
+        EXPECT_FALSE(manager.start_processing_txs(first, request.nonce, 3));
+        now += std::chrono::seconds{30};
+        EXPECT_EQ(manager.remove_stale_requests().count(first), round == P2P_MIN_SAMPLE_SIZE_FOR_DROPPING);
+    }
+}
+//----------------------------------------------------------------------------------------------------------------------
+TEST_F(request_manager_timing, unanswered_request_does_not_outlive_connection_or_sync)
+{
+    for (const bool disconnect : {false, true})
+    {
+        for (size_t round = 0; round < 2 * P2P_MIN_SAMPLE_SIZE_FOR_DROPPING; ++round)
+        {
+            ASSERT_EQ(manager.enqueue_requests({hash}, first).tx_hashes.size(), 1);
+            ASSERT_TRUE(manager.remove_request(hash));
+            if (disconnect)
+                manager.remove_peer(first);
+            else
+                manager.cancel_peer_requests(first);
+            now += std::chrono::seconds{30};
+            EXPECT_TRUE(manager.remove_stale_requests().empty());
+        }
     }
 }
 //----------------------------------------------------------------------------------------------------------------------
