@@ -38,6 +38,7 @@
 #include "subaddress_account.h"
 #include "common_defines.h"
 #include "common/util.h"
+#include "scope_guard.h"
 #include "multisig/multisig_account.h"
 
 #include "mnemonics/electrum-words.h"
