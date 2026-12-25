@@ -8152,26 +8152,6 @@ size_t wallet2::pop_best_value(std::vector<size_t> &unused_indices, const std::v
   return pop_best_value_from(m_transfers, unused_indices, selected_transfers, smallest);
 }
 //----------------------------------------------------------------------------------------------------
-// Select random input sources for transaction.
-// returns:
-//    direct return: amount of money found
-//    modified reference: selected_transfers, a list of iterators/indices of input sources
-uint64_t wallet2::select_transfers(uint64_t needed_money, std::vector<size_t> unused_transfers_indices, std::vector<size_t>& selected_transfers) const
-{
-  uint64_t found_money = 0;
-  selected_transfers.reserve(unused_transfers_indices.size());
-  while (found_money < needed_money && !unused_transfers_indices.empty())
-  {
-    size_t idx = pop_best_value(unused_transfers_indices, selected_transfers);
-
-    const transfer_container::const_iterator it = m_transfers.begin() + idx;
-    selected_transfers.push_back(idx);
-    found_money += it->amount();
-  }
-
-  return found_money;
-}
-//----------------------------------------------------------------------------------------------------
 void wallet2::add_unconfirmed_tx(const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount_in, const std::vector<cryptonote::tx_destination_entry> &dests, const crypto::hash &payment_id, uint64_t change_amount, uint32_t subaddr_account, const std::set<uint32_t>& subaddr_indices)
 {
   unconfirmed_transfer_details& utd = m_unconfirmed_txs[txid];
