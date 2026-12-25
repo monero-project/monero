@@ -12732,7 +12732,10 @@ bool wallet2::check_spend_proof(const crypto::hash &txid, const std::string &mes
     // copy pointers
     std::vector<const crypto::public_key *> p_output_keys;
     for (const COMMAND_RPC_GET_OUTPUTS_BIN::outkey &out : res.outs)
+    {
+      THROW_WALLET_EXCEPTION_IF(!crypto::check_key(out.key), error::wallet_internal_error, "Daemon returned invalid output public key");
       p_output_keys.push_back(&out.key);
+    }
 
     // check this ring
     if (!crypto::check_ring_signature(sig_prefix_hash, in_key->k_image, p_output_keys.data(), p_output_keys.size(), sig_iter->data()))
