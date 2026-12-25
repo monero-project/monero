@@ -113,8 +113,7 @@ public:
   tx_request_t enqueue_requests(const std::vector<crypto::hash> &tx_hashes, const boost::uuids::uuid &id,
       bool allow_flight = true);
 
-  // Remove current in-flight request for a transaction, if present
-  // true: found, false: not found or none in-flight
+  // Remove all queued and in-flight requests for this transaction, returning whether any were found.
   bool remove_request(const crypto::hash &tx_hash);
 
   // Protect this peer/nonce's requests from timeouts. Returns true if marked;
