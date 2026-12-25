@@ -139,6 +139,58 @@ namespace
     ASSERT_FALSE(m_block_not_too_big);
   }
 
+#if SIZE_MAX > UINT32_MAX // the huge-median paths need a 64-bit size_t
+  // regression tests for the 64-bit overflow in the size-penalty product
+  // (2*median_weight - current_block_weight) * current_block_weight, see #11674
+  TEST_F(block_reward_and_current_block_weight, handles_median_weight_eq_4gb)
+  {
+    const size_t m = size_t(1) << 32;
+    do_test(m, m + 1);                                       // (m-1)(m+1) = 2^64 - 1, no overflow
+    ASSERT_TRUE(m_block_not_too_big);
+    ASSERT_EQ(m_block_reward, UINT64_C(17592186044414));
+  }
+
+  TEST_F(block_reward_and_current_block_weight, handles_median_weight_gt_4gb)
+  {
+    const size_t m = (size_t(1) << 32) + 1;
+    do_test(m, m + 1);                                       // (m-1)(m+1) > 2^64, overflow
+    ASSERT_TRUE(m_block_not_too_big);
+    ASSERT_EQ(m_block_reward, UINT64_C(17592186044414));     // wrapped to 8191 before the fix
+  }
+
+  TEST_F(block_reward_and_current_block_weight, handles_median_weight_eq_8gb)
+  {
+    const size_t m = size_t(1) << 33;
+    do_test(m, 3 * (size_t(1) << 32));                       // penalty product = 3*2^64
+    ASSERT_TRUE(m_block_not_too_big);
+    ASSERT_EQ(m_block_reward, UINT64_C(13194139533311));     // wrapped to 0 before the fix
+  }
+
+  TEST_F(block_reward_and_current_block_weight, handles_median_weight_eq_2p63)
+  {
+    const size_t m = size_t(1) << 63;                        // 2*m wraps in 64 bits
+    do_test(m, m + 1);
+    ASSERT_TRUE(m_block_not_too_big);                        // was rejected before the fix
+    ASSERT_EQ(m_block_reward, UINT64_C(17592186044414));
+  }
+
+  TEST_F(block_reward_and_current_block_weight, rejects_block_weight_gt_2_median_weight_near_2p63)
+  {
+    const size_t m = (size_t(1) << 63) - 1;
+    do_test(m, SIZE_MAX);                                    // w > 2*m, must still be rejected
+    ASSERT_FALSE(m_block_not_too_big);
+  }
+
+  TEST_F(block_reward_and_current_block_weight, handles_huge_median_tail_emission_v16)
+  {
+    bool not_too_big;
+    uint64_t reward;
+    not_too_big = get_block_reward(10171368148, 13438322349, UINT64_C(9802148787258916864), reward, 16);
+    ASSERT_TRUE(not_too_big);
+    ASSERT_EQ(reward, UINT64_C(14787265697650));             // wrapped to 87658571584 before the fix
+  }
+#endif
+
   //--------------------------------------------------------------------------------------------------------------------
   class block_reward_and_last_block_weights : public ::testing::Test
   {

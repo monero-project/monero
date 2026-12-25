@@ -39,6 +39,8 @@
 #include "int-util.h"
 #include "common/dns_utils.h"
 
+#include <boost/multiprecision/cpp_int.hpp>
+
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "cn"
 
@@ -103,26 +105,20 @@ namespace cryptonote {
       return true;
     }
 
-    if(current_block_weight > 2 * median_weight) {
-      MERROR("Block cumulative weight is too big: " << current_block_weight << ", expected less than " << 2 * median_weight);
+    if (current_block_weight - median_weight > median_weight) {
+      MERROR("Block cumulative weight is too big: " << current_block_weight << ", expected less than twice the median weight");
       return false;
     }
 
-    uint64_t product_hi;
-    // BUGFIX: 32-bit saturation bug (e.g. ARM7), the result was being
-    // treated as 32-bit by default.
-    uint64_t multiplicand = 2 * median_weight - current_block_weight;
-    multiplicand *= current_block_weight;
-    uint64_t product_lo = mul128(base_reward, multiplicand, &product_hi);
+    const size_t multiplicand = median_weight - (current_block_weight - median_weight);
+    const boost::multiprecision::uint256_t numerator =
+      boost::multiprecision::uint256_t(base_reward) * multiplicand * current_block_weight;
+    const boost::multiprecision::uint256_t denominator =
+      boost::multiprecision::uint256_t(median_weight) * median_weight;
+    const boost::multiprecision::uint256_t quotient = numerator / denominator;
+    assert(quotient < base_reward);
 
-    uint64_t reward_hi;
-    uint64_t reward_lo;
-    div128_64(product_hi, product_lo, median_weight, &reward_hi, &reward_lo, NULL, NULL);
-    div128_64(reward_hi, reward_lo, median_weight, &reward_hi, &reward_lo, NULL, NULL);
-    assert(0 == reward_hi);
-    assert(reward_lo < base_reward);
-
-    reward = reward_lo;
+    reward = quotient.convert_to<uint64_t>();
     return true;
   }
   //------------------------------------------------------------------------------------
