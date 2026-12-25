@@ -2900,7 +2900,10 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       subaddr_account = td.m_subaddr_index.major;
       subaddr_indices.insert(td.m_subaddr_index.minor);
       LOG_PRINT_L0("Spent money: " << print_money(amount) << ", with tx: " << txid);
-      set_spent(it->second, height);
+      // Rescanning a pending transaction for incoming outputs must preserve
+      // any confirmed spend of its inputs.
+      if (!pool || !is_spent(td) || !m_unconfirmed_txs.count(txid))
+        set_spent(it->second, height);
       if (!pool)
       {
         if (!ignore_callbacks && 0 != m_callback)
@@ -2989,6 +2992,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
     }
   }
 
+  const bool known_outgoing = pool && m_unconfirmed_txs.count(txid);
   uint64_t fee = miner_tx ? 0 : tx.version == 1 ? tx_money_spent_in_ins - get_outs_money_amount(tx) : tx.rct_signatures.txnFee;
 
   if (tx_money_spent_in_ins > 0)
@@ -3018,6 +3022,8 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       THROW_WALLET_EXCEPTION_IF(i == m_unconfirmed_txs.end(), error::wallet_internal_error,
         "unconfirmed tx wasn't found: " + string_tools::pod_to_hex(txid));
       i->second.m_amount_out = get_outgoing_amount(tx, tx_money_spent_in_ins);
+      // Incremental updates won't report it again, so don't let it time out
+      i->second.m_state = wallet2::unconfirmed_transfer_details::pending_in_pool;
     }
   }
 
@@ -3080,6 +3086,11 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
     if (pool && all_same)
       notify = false;
   }
+  else if (known_outgoing)
+  {
+    // only change from a pool tx we already track
+    notify = false;
+  }
 
   if (notify)
   {
@@ -3091,6 +3102,11 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_unconfirmed(const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t height)
 {
+  // A mined transaction can return to the pool after a reorg. Pool selection
+  // precedes block processing, so forget it on confirmation, before any detach.
+  m_scanned_pool_txs[0].erase(txid);
+  m_scanned_pool_txs[1].erase(txid);
+
   if (m_unconfirmed_txs.empty())
     return;
 
@@ -3390,7 +3406,16 @@ void wallet2::pull_blocks(bool first, bool try_incremental, uint64_t start_heigh
 
   if (first && !m_background_syncing)
   {
-    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE)
+    // The first returned block is our common ancestor. If it predates our
+    // tip, select pool transactions for the replacement chain before detach.
+    const bool reorg = blocks.size() > 1 && !m_blockchain.empty() && blocks_start_height < m_blockchain.size() - 1;
+    if (reorg)
+      clear_scanned_pool_txs();
+
+    // An incremental update omits transactions that returned to the pool before
+    // we could notice the reorg, so query the whole pool in that case.
+    const bool incomplete = reorg && res.pool_info_extent == COMMAND_RPC_GET_BLOCKS_FAST::INCREMENTAL;
+    if (res.pool_info_extent != COMMAND_RPC_GET_BLOCKS_FAST::NONE && !incomplete)
     {
       process_pool_info_extent(res, process_pool_txs, true);
     }
@@ -3782,6 +3807,27 @@ void wallet2::remove_obsolete_pool_txs(const std::vector<crypto::hash> &tx_hashe
 
 void wallet2::remove_obsolete_pool_txs(const std::unordered_set<crypto::hash> &tx_hashes, bool remove_if_found)
 {
+  // A removed transaction can be added back, even in the same incremental
+  // update. Forget it for every wallet before selecting the additions.
+  for (auto &scanned : m_scanned_pool_txs)
+  {
+    if (remove_if_found)
+    {
+      for (const auto &txid : tx_hashes)
+        scanned.erase(txid);
+    }
+    else
+    {
+      for (auto it = scanned.begin(); it != scanned.end(); )
+      {
+        if (tx_hashes.count(*it))
+          ++it;
+        else
+          it = scanned.erase(it);
+      }
+    }
+  }
+
   // remove pool txes to us that aren't in the pool anymore (remove_if_found = false),
   // or remove pool txes to us that were reported as removed (remove_if_found = true)
   std::unordered_multimap<crypto::hash, wallet2::pool_payment_details>::iterator uit = m_unconfirmed_payments.begin();
@@ -3799,54 +3845,39 @@ void wallet2::remove_obsolete_pool_txs(const std::unordered_set<crypto::hash> &t
 }
 
 //----------------------------------------------------------------------------------------------------
-// Code that is common to 'update_pool_state_by_pool_query' and 'update_pool_state_from_pool_data':
-// Check whether a tx in the pool is worthy of processing because we did not see it
-// yet or because it is "interesting" out of special circumstances
-bool wallet2::accept_pool_tx_for_processing(const crypto::hash &txid, const std::unordered_set<crypto::hash> &payments_tx_hashes)
+bool wallet2::is_pool_tx_scanned(const crypto::hash &txid) const
 {
-  const bool txid_found_in_up = payments_tx_hashes.count(txid) > 0;
-  if (m_scanned_pool_txs[0].find(txid) != m_scanned_pool_txs[0].end() || m_scanned_pool_txs[1].find(txid) != m_scanned_pool_txs[1].end())
-  {
-    // if it's for us, we want to keep track of whether we saw a double spend, so don't bail out
-    if (!txid_found_in_up)
-    {
-      LOG_PRINT_L2("Already seen " << txid << ", and not for us, skipped");
-      return false;
-    }
-  }
-  if (!txid_found_in_up)
-  {
-    LOG_PRINT_L1("Found new pool tx: " << txid);
-    const auto i = m_unconfirmed_txs.find(txid);
-    bool sent_by_us = i != m_unconfirmed_txs.end();
-    if (sent_by_us)
-    {
-      const unconfirmed_transfer_details& utd = i->second;
-      for (const auto& dst : utd.m_dests)
-      {
-        auto subaddr_index = m_subaddresses.find(dst.addr.m_spend_public_key);
-        if (subaddr_index != m_subaddresses.end() && subaddr_index->second.major != utd.m_subaddr_account)
-        {
-          // Payment to ourselves at a different subaddress account:
-          // process it so the receiving account can show the incoming pool tx.
-          sent_by_us = false;
-          break;
-        }
-      }
-    }
-    if (!sent_by_us)
-    {
-      return true;
-    }
-    else
-    {
-      LOG_PRINT_L1("We sent that one");
-      return false;
-    }
-  }
-  else {
+  return m_scanned_pool_txs[0].count(txid) || m_scanned_pool_txs[1].count(txid);
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::clear_scanned_pool_txs()
+{
+  for (auto &scanned : m_scanned_pool_txs)
+    scanned.clear();
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::accept_pool_tx_for_processing(const crypto::hash &txid, const std::unordered_set<crypto::hash> &payments_tx_hashes) const
+{
+  if (payments_tx_hashes.count(txid))
     return false;
+
+  LOG_PRINT_L1("Found new pool tx: " << txid);
+  const auto i = m_unconfirmed_txs.find(txid);
+  // An outgoing payment recovered from the pool has no saved destinations.
+  // Scan its outputs too, since another account may be the recipient.
+  if (i == m_unconfirmed_txs.end() || i->second.m_dests.empty())
+    return true;
+
+  // Process payments to ourselves so the receiving account can show the incoming pool tx.
+  const unconfirmed_transfer_details &utd = i->second;
+  for (const auto &dst : utd.m_dests)
+  {
+    const auto subaddr_index = m_subaddresses.find(dst.addr.m_spend_public_key);
+    if (subaddr_index != m_subaddresses.end() && subaddr_index->second.major != utd.m_subaddr_account)
+      return true;
   }
+  LOG_PRINT_L1("We sent that one");
+  return false;
 }
 //----------------------------------------------------------------------------------------------------
 // Code that is common to 'update_pool_state_by_pool_query' and 'update_pool_state_from_pool_data':
@@ -4030,17 +4061,12 @@ void wallet2::update_pool_state_by_pool_query(std::vector<std::tuple<cryptonote:
 
   MTRACE("update_pool_state_by_pool_query done second loop");
 
-  std::unordered_set<crypto::hash> payments_tx_hashes;
-  payments_tx_hashes.reserve(m_unconfirmed_payments.size());
-  for (const auto &p: m_unconfirmed_payments)
-    payments_tx_hashes.insert(p.second.m_pd.m_tx_hash);
-
-  // gather txids of new pool txes to us
+  // Filtering by ownership here would tell the daemon which transactions we sent.
   std::vector<crypto::hash> txids;
   txids.reserve(res.tx_hashes.size());
   for (const auto &txid: res.tx_hashes)
   {
-    if (accept_pool_tx_for_processing(txid, payments_tx_hashes))
+    if (!is_pool_tx_scanned(txid))
       txids.push_back(txid);
   }
 
@@ -4098,30 +4124,22 @@ void wallet2::update_pool_state_from_pool_data(bool incremental, const std::vect
     MDEBUG("Resulting state of that entry: " << pit->second.m_state);
   }
 
-  // Collect all pool txs that are "interesting" i.e. mostly those that we don't know about yet;
-  // if we work incrementally and thus see only new pool txs since last time we asked it should
-  // be rare that we know already about one of those, but check nevertheless
+  // Queue the same transactions as the legacy pool query, but also check
+  // double-spend reports for payments we have already scanned.
   process_txs.clear();
-  std::unordered_set<crypto::hash> payments_tx_hashes;
-  payments_tx_hashes.reserve(m_unconfirmed_payments.size());
-  for (const auto &p: m_unconfirmed_payments)
-    payments_tx_hashes.insert(p.second.m_pd.m_tx_hash);
-  std::unordered_map<crypto::hash, bool> double_spend_seen;
+  std::unordered_set<crypto::hash> double_spend_seen;
   for (const auto &pool_tx: added_pool_txs)
   {
     const crypto::hash &txid = std::get<1>(pool_tx);
-    if (payments_tx_hashes.count(txid))
-      double_spend_seen.emplace(txid, std::get<2>(pool_tx));
-    if (accept_pool_tx_for_processing(txid, payments_tx_hashes))
-    {
+    if (std::get<2>(pool_tx))
+      double_spend_seen.insert(txid);
+    if (!is_pool_tx_scanned(txid))
       process_txs.push_back(pool_tx);
-    }
   }
   for (auto &payment : m_unconfirmed_payments)
   {
-    const auto it = double_spend_seen.find(payment.second.m_pd.m_tx_hash);
-    if (it != double_spend_seen.end())
-      payment.second.m_double_spend_seen |= it->second;
+    if (double_spend_seen.count(payment.second.m_pd.m_tx_hash))
+      payment.second.m_double_spend_seen = true;
   }
 
   MTRACE("update_pool_state_from_pool_data end");
@@ -4135,6 +4153,11 @@ void wallet2::process_pool_state(const std::vector<std::tuple<cryptonote::transa
     if (!complete)
       reset_pool_info_query_time();
   });
+  std::unordered_set<crypto::hash> payments_tx_hashes;
+  payments_tx_hashes.reserve(m_unconfirmed_payments.size());
+  for (const auto &p: m_unconfirmed_payments)
+    payments_tx_hashes.insert(p.second.m_pd.m_tx_hash);
+
   const time_t now = time(NULL);
   for (const auto &e: txs)
   {
@@ -4161,8 +4184,15 @@ void wallet2::process_pool_state(const std::vector<std::tuple<cryptonote::transa
       reset_pool_info_query_time();
       continue;
     }
-    process_new_transaction(tx_hash, tx, std::vector<uint64_t>(), 0, 0, now, false, true, double_spend_seen, {});
-    m_scanned_pool_txs[0].insert(tx_hash);
+    if (accept_pool_tx_for_processing(tx_hash, payments_tx_hashes))
+      process_new_transaction(tx_hash, tx, std::vector<uint64_t>(), 0, 0, now, false, true, double_spend_seen, {});
+  }
+
+  // Only commit after the whole batch succeeds. Include every fetched hash
+  // regardless of whether the wallet needed to process its transaction.
+  for (const auto &e : txs)
+  {
+    m_scanned_pool_txs[0].insert(std::get<1>(e));
     if (m_scanned_pool_txs[0].size() > 5000)
     {
       std::swap(m_scanned_pool_txs[0], m_scanned_pool_txs[1]);
@@ -4313,8 +4343,7 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
   {
     // We want to process the whole pool again, in case we identify received outputs in the chain we might have spent in the pool
     reset_pool_info_query_time();
-    m_scanned_pool_txs[0].clear();
-    m_scanned_pool_txs[1].clear();
+    clear_scanned_pool_txs();
     // Clear unconfirmed (received) payments because the data is 100% recovered when scanning
     m_unconfirmed_payments.clear();
     // Don't clear unconfirmed (sent) txs because some data is not recover-able when scanning (dests)
@@ -4629,6 +4658,9 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
   LOG_PRINT_L0("Detaching blockchain on height " << height);
   detached_blockchain_data dbd;
 
+  // Standalone pool queries may have seen transactions still confirmed on the old chain.
+  clear_scanned_pool_txs();
+
   size_t transfers_detached = 0;
 
   for (size_t i = 0; i < m_transfers.size(); ++i)
@@ -4764,8 +4796,7 @@ bool wallet2::clear()
   m_additional_tx_keys.clear();
   m_confirmed_txs.clear();
   m_unconfirmed_payments.clear();
-  m_scanned_pool_txs[0].clear();
-  m_scanned_pool_txs[1].clear();
+  clear_scanned_pool_txs();
   m_address_book.clear();
   m_subaddresses.clear();
   m_subaddress_labels.clear();
@@ -4789,8 +4820,7 @@ void wallet2::clear_soft(bool keep_key_images)
   m_payments.clear();
   m_confirmed_txs.clear();
   m_unconfirmed_payments.clear();
-  m_scanned_pool_txs[0].clear();
-  m_scanned_pool_txs[1].clear();
+  clear_scanned_pool_txs();
   reset_pool_info_query_time();
   m_skip_to_height = 0;
   m_background_sync_data = background_sync_data_t{};
