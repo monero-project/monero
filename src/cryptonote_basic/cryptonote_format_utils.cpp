@@ -1841,19 +1841,28 @@ namespace cryptonote
     return false;
   }
   //---------------------------------------------------------------
+  int get_randomx_variant_for_hf_version(const std::uint8_t hf_version)
+  {
+    return (hf_version >= HF_VERSION_RANDOMX_V2) ? RX_VARIANT_2 : RX_VARIANT_1;
+  }
+  //---------------------------------------------------------------
   crypto::hash get_block_longhash(const blobdata_ref block_hashing_blob,
     const uint64_t height,
     const uint8_t major_version,
-    const crypto::hash &seed_hash)
+    const crypto::hash &seed_hash,
+    crypto::hash &intermediate_hash_out)
   {
     crypto::hash res;
 
     if (height == 202612 && get_block_longhash_202612(block_hashing_blob, res))
-      return res;
-
-    if (major_version >= RX_BLOCK_VERSION) // RandomX
     {
-      crypto::rx_slow_hash(seed_hash.data, block_hashing_blob.data(), block_hashing_blob.size(), res.data);
+      // set to historic 202612 blockID
+    }
+    else if (major_version >= RX_BLOCK_VERSION) // RandomX
+    {
+      const int rx_variant = get_randomx_variant_for_hf_version(major_version);
+      crypto::rx_slow_hash(seed_hash.data, rx_variant,
+        block_hashing_blob.data(), block_hashing_blob.size(), res.data);
     }
     else // CryptoNight
     {
@@ -1863,7 +1872,23 @@ namespace cryptonote
       crypto::cn_slow_hash(block_hashing_blob.data(), block_hashing_blob.size(), res, pow_variant, height);
     }
 
+    // Add an intermediate hash step for applicable HF versions. Doing so
+    // establishes a pre-image hash value to the final PoW hash that is quick to
+    // verify. If not applicable, set to PoW hash.
+    intermediate_hash_out = res;
+    if (major_version >= HF_VERSION_POW_COMMITMENT)
+      crypto::rx_commitment(block_hashing_blob.data(), block_hashing_blob.size(), res.data, res.data);
+
     return res;
+  }
+  //---------------------------------------------------------------
+  crypto::hash get_block_longhash(const blobdata_ref block_hashing_blob,
+    const uint64_t height,
+    const uint8_t major_version,
+    const crypto::hash &seed_hash)
+  {
+    crypto::hash intermediate_hash;
+    return get_block_longhash(block_hashing_blob, height, major_version, seed_hash, intermediate_hash);
   }
   //---------------------------------------------------------------
   bool is_valid_decomposed_amount(uint64_t amount)
