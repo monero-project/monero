@@ -79,6 +79,7 @@
 #include <climits>
 #else
 #include <fcntl.h>
+#include <termios.h>
 #include <unistd.h>
 #include <thread>
 #endif
@@ -4036,6 +4037,7 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
 {
   const epee::scope_guard scope_exit_handler([&](){
     m_electrum_seed.wipe();
+    m_recovery_key.scrub();
   });
 
   const std::string wallet_dir = command_line::get_arg(vm, arg_wallet_dir);
@@ -10856,6 +10858,10 @@ int main(int argc, char* argv[])
 
   cryptonote::simple_wallet w;
   const bool r = w.init(*vm);
+#ifndef _WIN32
+  // Drop unread input, e.g. the rest of a multi-line seed, so it can't reach the shell.
+  if (!r && isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
+#endif
   CHECK_AND_ASSERT_MES(r, 1, sw::tr("Failed to initialize wallet"));
 
   std::vector<std::string> command = command_line::get_arg(*vm, arg_command);

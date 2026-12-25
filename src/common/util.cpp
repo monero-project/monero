@@ -529,6 +529,9 @@ namespace tools
 
   bool on_startup()
   {
+    // Keep secrets read from stdin out of stdio's unwiped buffer.
+    setvbuf(stdin, NULL, _IONBF, 0);
+
     mlog_configure("", true);
 
     setup_crash_dump();
