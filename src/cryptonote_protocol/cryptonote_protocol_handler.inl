@@ -983,6 +983,8 @@ namespace cryptonote
       return 1;
     }
 
+    const auto& blockchain = m_core.get_blockchain_storage();
+    const uint8_t hf_version = blockchain.get_current_hard_fork_version();
     std::unordered_set<crypto::hash> seen;
     for (const auto &tx_hash : arg.t)
     {
@@ -993,6 +995,10 @@ namespace cryptonote
       cryptonote::blobdata tx_blob;
       if (m_core.get_pool_transaction(tx_hash, tx_blob, cryptonote::relay_category::broadcasted))
       {
+        // Pool revalidation after a hard fork runs asynchronously.
+        txpool_tx_meta_t meta{};
+        if (!blockchain.get_txpool_tx_meta(tx_hash, meta) || meta.nic_verified_hf_version != hf_version)
+          continue;
         txs.push_back(std::move(tx_blob));
       }
       else
