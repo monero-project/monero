@@ -4130,6 +4130,10 @@ void wallet2::update_pool_state_from_pool_data(bool incremental, const std::vect
 void wallet2::process_pool_state(const std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &txs)
 {
   MTRACE("process_pool_state start");
+  const epee::scope_guard keys_reencryptor([this]() {
+    m_encrypt_keys_after_refresh.reset();
+  });
+
   bool complete = false;
   const epee::scope_guard reset_pool_on_failure([&]() {
     if (!complete)
