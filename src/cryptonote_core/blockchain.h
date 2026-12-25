@@ -411,10 +411,11 @@ namespace cryptonote
      *
      * @param id the hash to search for
      * @param where the type of block, if non NULL
+     * @param height if non NULL, set for main and alternative chain blocks
      *
      * @return true if the block is known, else false
      */
-    bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const;
+    bool have_block_unlocked(const crypto::hash& id, int *where = NULL, uint64_t *height = nullptr) const;
     bool have_block(const crypto::hash& id, int *where = NULL) const;
 
     /**

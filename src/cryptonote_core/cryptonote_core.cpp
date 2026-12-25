@@ -1473,9 +1473,9 @@ namespace cryptonote
     return m_mempool.get_transactions_count(include_sensitive_txes);
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::have_block_unlocked(const crypto::hash& id, int *where) const
+  bool core::have_block_unlocked(const crypto::hash& id, int *where, uint64_t *height) const
   {
-    return m_blockchain_storage.have_block_unlocked(id, where);
+    return m_blockchain_storage.have_block_unlocked(id, where, height);
   }
   //-----------------------------------------------------------------------------------------------
   bool core::have_block(const crypto::hash& id, int *where) const

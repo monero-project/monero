@@ -2775,7 +2775,7 @@ void Blockchain::flush_invalid_blocks()
   m_invalid_blocks.clear();
 }
 //------------------------------------------------------------------
-bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where) const
+bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where, uint64_t *height) const
 {
   // WARNING: this function does not take m_blockchain_lock, and thus should only call read only
   // m_db functions which do not depend on one another (ie, no getheight + gethash(height-1)), as
@@ -2783,17 +2783,19 @@ bool Blockchain::have_block_unlocked(const crypto::hash& id, int *where) const
   // protected by m_invalid_blocks_lock). The caller must lock if it is otherwise needed.
   LOG_PRINT_L3("Blockchain::" << __func__);
 
-  if(m_db->block_exists(id))
+  if(m_db->block_exists(id, height))
   {
     LOG_PRINT_L2("block " << id << " found in main chain");
     if (where) *where = HAVE_BLOCK_MAIN_CHAIN;
     return true;
   }
 
-  if(m_db->get_alt_block(id, NULL, NULL))
+  alt_block_data_t data;
+  if(m_db->get_alt_block(id, height ? &data : nullptr, nullptr))
   {
     LOG_PRINT_L2("block " << id << " found in alternative chains");
     if (where) *where = HAVE_BLOCK_ALT_CHAIN;
+    if (height) *height = data.height;
     return true;
   }
 
