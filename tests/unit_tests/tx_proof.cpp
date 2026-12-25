@@ -35,6 +35,7 @@ extern "C" {
 }
 #include "crypto/hash.h"
 #include <boost/optional.hpp>
+#include <string>
 
 static inline unsigned char *operator &(crypto::ec_point &point) {
     return &reinterpret_cast<unsigned char &>(point);
@@ -43,6 +44,10 @@ static inline unsigned char *operator &(crypto::ec_point &point) {
 static inline unsigned char *operator &(crypto::ec_scalar &scalar) {
     return &reinterpret_cast<unsigned char &>(scalar);
   }
+
+// included after the operator& declarations above: the serialisation templates
+// it pulls in call operator& on crypto types and only find it by ordinary lookup
+#include "wallet/wallet2.h"
 
 TEST(tx_proof, prove_verify_v2)
 {
@@ -128,4 +133,44 @@ TEST(tx_proof, prove_verify_v2)
     ASSERT_FALSE(crypto::check_tx_proof(prefix_hash, R_G, A, boost::none, D, sig, 2));
     crypto::generate_tx_proof_v1(prefix_hash, R_B, A, B, D, r, sig);
     ASSERT_FALSE(crypto::check_tx_proof(prefix_hash, R_B, A, B, D, sig, 2));
+}
+
+namespace
+{
+  // true if check_tx_proof rejected sig_str at the header, before looking at the tx
+  bool rejected_at_header(const std::string &sig_str)
+  {
+    const tools::wallet2 w;
+    const cryptonote::transaction tx;
+    const cryptonote::account_public_address address{};
+    uint64_t received = 0;
+    try
+    {
+      w.check_tx_proof(tx, address, false, "", sig_str, received);
+    }
+    catch (const tools::error::wallet_internal_error &e)
+    {
+      return std::string(e.what()) == "Signature header check error";
+    }
+    catch (const std::exception &)
+    {
+      return false;
+    }
+    return false;
+  }
+}
+
+TEST(tx_proof, reject_malformed_header)
+{
+    // shorter than the version suffix: used to throw std::out_of_range out of std::string::substr
+    EXPECT_TRUE(rejected_at_header(""));
+    EXPECT_TRUE(rejected_at_header("In"));
+    EXPECT_TRUE(rejected_at_header("Out"));
+    EXPECT_TRUE(rejected_at_header("InProof"));
+
+    // header-length junk: used to pass, because the expected header was sliced off sig_str itself
+    EXPECT_TRUE(rejected_at_header("NotAProof"));
+    EXPECT_TRUE(rejected_at_header("InProofV3"));
+    EXPECT_TRUE(rejected_at_header("OutProofV3"));
+    EXPECT_TRUE(rejected_at_header("OutProofXX"));
 }
