@@ -182,6 +182,11 @@ private:
   public:
     static constexpr const std::chrono::seconds rpc_timeout = std::chrono::minutes(3) + std::chrono::seconds(30);
 
+    // fee maxima at reward MONEY_SUPPLY >> 19 and Mnw = Mlw = 300000,
+    // rounded up to two significant digits. Also used to bound older fee paths.
+    static constexpr std::array<uint64_t, 4> MAX_2021_FEES_PER_BYTE = {1200000, 4700000, 19000000, 240000000};
+    static constexpr std::array<uint64_t, 5> MAX_2026_FEES_PER_BYTE = {1200000, 4600000, 19000000, 73000000, 120000000};
+
     using RefreshType = wallet2_basic::RefreshType;
     static constexpr RefreshType RefreshFull = wallet2_basic::RefreshFull;
     static constexpr RefreshType RefreshOptimizeCoinbase = wallet2_basic::RefreshOptimizeCoinbase;
@@ -1334,8 +1339,21 @@ private:
 
     uint8_t get_current_hard_fork();
     void get_hard_fork_info(uint8_t version, uint64_t &earliest_height);
+    /**
+     * @brief Determine if daemon's blockchain is past a certain fork version
+     * @param version - fork version
+     * @param early_blocks - threshold of blocks for which the the fork can be away from activation
+     * @return true iff daemon's blockchain is past the fork version, within said threshold
+     */
     bool use_fork_rules(uint8_t version, int64_t early_blocks = 0);
-    fee_algorithm get_fee_algorithm();
+    /**
+     * @brief Determine if wallet's cached blockchain is past a certain fork version, according to its own fork table
+     * @param version - fork version
+     * @param early_blocks - threshold of blocks for which the the fork can be away from activation
+     * @return true iff wallet's cached blockchain is past the fork version, within said threshold
+     */
+    bool use_fork_rules_offline(uint8_t version, int64_t early_blocks = 0) const;
+    fee_algorithm get_fee_algorithm(bool offline = false);
 
     std::string get_wallet_file() const;
     std::string get_keys_file() const;
