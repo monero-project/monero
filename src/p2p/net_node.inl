@@ -2546,6 +2546,13 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
+  void node_server<t_payload_net_handler>::on_tx_pool_hash(const epee::net_utils::connection_context_base& context, const std::vector<crypto::hash>& hashes)
+  {
+    network_zone& zone = m_network_zones.at(context.m_remote_address.get_zone());
+    zone.m_notifier.on_tx_pool_hash(context.m_connection_id, hashes);
+  }
+  //-----------------------------------------------------------------------------------
+  template<class t_payload_net_handler>
   void node_server<t_payload_net_handler>::callback(p2p_connection_context& context)
   {
     m_payload_handler.on_callback(context);
