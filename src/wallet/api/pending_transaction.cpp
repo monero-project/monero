@@ -218,6 +218,8 @@ std::string PendingTransactionImpl::multisigSignData() {
             throw std::runtime_error("wallet is not multisig");
         }
 
+        boost::lock_guard<boost::mutex> guard(m_wallet.m_refreshMutex2);
+
         tools::wallet2::multisig_tx_set txSet;
         txSet.m_ptx = m_pending_tx;
         txSet.m_signers = m_signers;
@@ -234,6 +236,8 @@ std::string PendingTransactionImpl::multisigSignData() {
 
 void PendingTransactionImpl::signMultisigTx() {
     try {
+        boost::lock_guard<boost::mutex> guard(m_wallet.m_refreshMutex2);
+
         std::vector<crypto::hash> ignore;
 
         tools::wallet2::multisig_tx_set txSet;

@@ -8836,6 +8836,16 @@ std::string wallet2::save_multisig_tx(multisig_tx_set txs)
 {
   LOG_PRINT_L0("saving " << txs.m_ptx.size() << " multisig transactions");
 
+  for (const auto &ptx: txs.m_ptx)
+    for (const size_t idx: ptx.construction_data.selected_transfers)
+      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
+        "Multisig transaction references a transfer that is no longer in the wallet");
+
+  // Validate the selected outputs against the current wallet before serializing
+  // anything or clearing their one-time nonces. In particular, a pending
+  // transaction can outlive a reorg that removes its selected transfers.
+  this->sanity_check_pending_tx_set(txs.m_ptx, false, true, std::nullopt, true);
+
   // zero out some data we don't want to share
   for (auto &ptx: txs.m_ptx)
   {
@@ -15252,6 +15262,8 @@ void wallet2::clear_multisig_k_and_store(const multisig_tx_set &txs)
   {
     for (size_t idx: ptx.construction_data.selected_transfers)
     {
+      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
+        "Multisig transaction references a transfer that is no longer in the wallet");
       std::vector<rct::key> &multisig_k = m_transfers[idx].m_multisig_k;
       if (multisig_k.empty())
         continue;
