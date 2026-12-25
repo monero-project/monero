@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <stdint.h>
 #include <string>
 #include <utility>
@@ -17,18 +18,17 @@ public:
   };
 
 public:
-  TimingsDatabase();
-  TimingsDatabase(const std::string &filename, const bool load_previous = false);
+  explicit TimingsDatabase(const std::string &filename);
   ~TimingsDatabase();
 
   const instance* get_most_recent(const char *name) const;
   void add(const char *name, const instance &data);
-  bool save(const bool print_current_time = true);
 
 private:
-  bool load();
+  void load();
+  void save();
 
-private:
   std::string filename;
   std::vector<std::pair<std::string, instance>> instances;
+  size_t loaded_instances = 0;
 };
