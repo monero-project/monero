@@ -40,9 +40,10 @@ namespace misc_utils
 	inline bool get_gmt_time(time_t t, struct tm &tm)
 	{
 #ifdef _WIN32
-		return gmtime_s(&tm, &t);
+		// Microsoft gmtime_s returns errno_t, which is zero on success
+		return gmtime_s(&tm, &t) == 0;
 #else
-		return gmtime_r(&t, &tm);
+		return gmtime_r(&t, &tm) != NULL;
 #endif
 	}
 
@@ -50,7 +51,8 @@ namespace misc_utils
 	{
 		char tmpbuf[200] = {0};
 		struct tm pt;
-		get_gmt_time(time_, pt);
+		if (!get_gmt_time(time_, pt))
+			return std::string();
 		strftime(tmpbuf, 199, "%a, %d %b %Y %H:%M:%S GMT", &pt);
 		return tmpbuf;
 	}

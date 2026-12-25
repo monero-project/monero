@@ -288,7 +288,11 @@ plot 'stats.csv' index "DATA" using (timecolumn(1,"%Y-%m-%d")):4 with lines, '' 
       return 1;
     }
     time_t tt = blk.timestamp;
-    epee::misc_utils::get_gmt_time(tt, currtm);
+    if (!epee::misc_utils::get_gmt_time(tt, currtm))
+    {
+      LOG_PRINT_L0("Bad block timestamp from db");
+      return 1;
+    }
     if (!prevtm.tm_year)
       prevtm = currtm;
     // catch change of day
