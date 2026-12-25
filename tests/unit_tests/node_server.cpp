@@ -41,7 +41,9 @@
 #include "unit_tests_utils.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
+#include <ctime>
 #include <thread>
 
 #define MAKE_IPV4_ADDRESS(a,b,c,d) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),0}
@@ -2658,6 +2660,79 @@ namespace
     static_cast<epee::net_utils::connection_context_base&>(context) =
       epee::net_utils::connection_context_base{id, address, false, false};
   }
+}
+
+TEST(cryptonote_protocol_handler, hidden_peers_do_not_select_sync_pruning_stripe)
+{
+  target_test_core core;
+  core.target_height = 100000;
+  target_test_p2p p2p;
+  cryptonote::t_cryptonote_protocol_handler<target_test_core> handler{core, &p2p};
+  ASSERT_TRUE(handler.init(make_regtest_options(".")));
+  handler.set_max_out_peers(epee::net_utils::zone::public_, 12);
+
+  std::array<cryptonote::cryptonote_connection_context, 3> peers;
+  for (size_t i = 0; i < peers.size(); ++i)
+  {
+    boost::uuids::uuid id{};
+    id.data[0] = i + 1;
+    set_test_address(peers[i], id, net::tor_address::unknown());
+    peers[i].set_state_normal();
+    p2p.connections.push_back(&peers[i]);
+  }
+
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe(), (std::make_pair(1u, 1u)));
+
+  for (size_t i = 0; i < peers.size(); ++i)
+  {
+    boost::uuids::uuid id{};
+    id.data[0] = i + 1;
+    set_test_address(peers[i], id, MAKE_IPV4_ADDRESS_PORT(203, 0, 113, i + 1, 18080));
+  }
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe(), (std::make_pair(1u, 2u)));
+}
+
+TEST(node_server, hidden_peer_selection_ignores_sync_pruning_stripe)
+{
+  const path_t dir = create_temp_dir("hidden-pruning-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(dir.empty());
+  const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+  target_test_core core;
+  core.target_height = 100000;
+  cryptonote::t_cryptonote_protocol_handler<target_test_core> protocol{core, nullptr};
+  nodetool::node_server<decltype(protocol)> server{protocol};
+  protocol.set_p2p_endpoint(&server);
+
+  auto vm = make_regtest_options(dir);
+  vm.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+  vm.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+  vm.find(nodetool::arg_tx_proxy.name)->second = boost::program_options::variable_value(std::vector<std::string>{"tor,127.0.0.1:9050,1"}, false);
+  ASSERT_TRUE(server.init(vm));
+  const epee::scope_guard deinit{[&server]{ server.deinit(); }};
+  ASSERT_EQ(protocol.get_next_needed_pruning_stripe().second, 1u);
+
+  auto& tor = server.add_zone(epee::net_utils::zone::tor);
+  auto peer = make_peer(MONERO_UNWRAP(net::tor_address::make("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion", 18080)), 1, std::time(nullptr));
+  peer.pruning_seed = tools::make_pruning_seed(2, CRYPTONOTE_PRUNING_LOG_STRIPES);
+  ASSERT_TRUE(tor.m_peerlist.append_with_peer_white(peer));
+  ASSERT_EQ(tor.m_peerlist.get_white_peers_count(), 1u);
+
+  static std::atomic<bool> attempted{false};
+  attempted = false;
+  using context_t = nodetool::p2p_connection_context_t<cryptonote::cryptonote_connection_context>;
+  tor.m_connect = [](auto&, const auto& remote, auto) -> boost::optional<context_t> {
+    if (remote.get_zone() == epee::net_utils::zone::tor && remote.port() == 18080)
+      attempted = true;
+    return boost::none;
+  };
+
+  std::thread worker{[&server]{ server.run(); }};
+  for (unsigned int i = 0; i < 50 && !attempted; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  server.send_stop_signal();
+  worker.join();
+  EXPECT_TRUE(attempted);
 }
 
 static void check_standby_peer_retries_missing_fork_suffix(uint64_t chain_height)
