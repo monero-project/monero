@@ -31,8 +31,10 @@
 #include "memwipe.h"
 #include "misc_log_ex.h"
 #include "wipeable_string.h"
+#include "static_string.h"
+using namespace epee::literals;
 
-static constexpr const char hex[] = u8"0123456789abcdef";
+static constexpr const auto& hex = u8"0123456789abcdef"_u8c;
 
 namespace
 {

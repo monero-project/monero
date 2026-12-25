@@ -31,6 +31,7 @@
 #define MONERO_TRANSPORT_H
 
 
+#include <utility>
 #include <boost/asio.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/array.hpp>
