@@ -36,11 +36,14 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
+#include <boost/filesystem.hpp>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #include "gtest/gtest.h"
+#include "file_io_utils.h"
 #include "int-util.h"
+#include "misc_log_ex.h"
 #include "net/http_server_handlers_map2.h"
 #include "net/http_server_impl_base.h"
 #include "scope_guard.h"
@@ -578,4 +581,39 @@ TEST(http_server, rpc_incomplete_request_expires)
   context.run_for(std::chrono::seconds{12});
   EXPECT_EQ(connection_t::WASTED, connection->get_status());
   context.stop();
+}
+
+TEST(http_server, ipv6_bind_log_uses_brackets)
+{
+  boost::asio::io_context io;
+  boost::system::error_code ec;
+  boost::asio::ip::tcp::acceptor probe(io);
+  probe.open(boost::asio::ip::tcp::v6(), ec);
+  if (!ec)
+    probe.bind({boost::asio::ip::address_v6::loopback(), 0}, ec);
+  if (ec)
+    GTEST_SKIP() << "IPv6 loopback is unavailable: " << ec.message();
+  probe.close();
+
+  const boost::filesystem::path log_path =
+    boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("monero-http-ipv6-log-%%%%-%%%%");
+  const std::string prev_categories = mlog_get_categories();
+  mlog_configure(log_path.string(), false, 0);
+  mlog_set_categories("global:INFO");
+  const epee::scope_guard restore_log([&]() {
+    mlog_configure(mlog_get_default_log_path("unit_tests.log"), true);
+    mlog_set_categories(prev_categories.c_str());
+#ifndef _WIN32
+    boost::system::error_code remove_ec;
+    boost::filesystem::remove(log_path, remove_ec);
+#endif
+  });
+
+  http_server server{};
+  ASSERT_TRUE(server.init(nullptr, "0", "127.0.0.1", "::1", true, false));
+  EXPECT_TRUE(server.deinit());
+
+  std::string log_contents;
+  ASSERT_TRUE(epee::file_io_utils::load_file_to_string(log_path.string(), log_contents));
+  EXPECT_NE(std::string::npos, log_contents.find("Binding on [::1] (IPv6):0"));
 }
