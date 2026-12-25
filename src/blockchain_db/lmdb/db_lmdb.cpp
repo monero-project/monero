@@ -510,10 +510,11 @@ void mdb_txn_safe::increment_txns(int i)
 #define TXN_PREFIX_RDONLY() \
   MDB_txn *m_txn; \
   mdb_txn_cursors *m_cursors; \
-  mdb_txn_safe auto_txn; \
+  const bool nested_txn = txn_active_on_this_thread(); \
+  mdb_txn_safe auto_txn(!nested_txn); \
   bool my_rtxn = block_rtxn_start(&m_txn, &m_cursors); \
   if (my_rtxn) auto_txn.m_tinfo = m_tinfo.get(); \
-  else auto_txn.uncheck()
+  else if (!nested_txn) auto_txn.uncheck()
 #define TXN_POSTFIX_RDONLY()
 
 #define TXN_POSTFIX_SUCCESS() \
@@ -4790,9 +4791,9 @@ bool BlockchainLMDB::batch_start(uint64_t batch_num_blocks, uint64_t batch_bytes
     throw0(DB_ERROR("batch transaction attempted, but m_write_txn already in use"));
   check_open();
 
-  m_writer = boost::this_thread::get_id();
   check_and_resize_for_batch(batch_num_blocks, batch_bytes);
 
+  m_writer = std::this_thread::get_id();
   m_write_batch_txn = new mdb_txn_safe();
 
   // NOTE: need to make sure it's destroyed properly when done
@@ -4800,6 +4801,7 @@ bool BlockchainLMDB::batch_start(uint64_t batch_num_blocks, uint64_t batch_bytes
   {
     delete m_write_batch_txn;
     m_write_batch_txn = nullptr;
+    m_writer = std::thread::id();
     throw0(DB_ERROR(lmdb_error("Failed to create a transaction for the db: ", mdb_res).c_str()));
   }
   // indicates this transaction is for batch transactions, but not whether it's
@@ -4829,7 +4831,7 @@ void BlockchainLMDB::batch_commit()
     throw1(DB_ERROR("batch transaction not in progress"));
   if (m_write_batch_txn == nullptr)
     throw1(DB_ERROR("batch transaction not in progress"));
-  if (m_writer != boost::this_thread::get_id())
+  if (m_writer != std::this_thread::get_id())
     throw1(DB_ERROR("batch transaction owned by other thread"));
 
   check_open();
@@ -4844,6 +4846,7 @@ void BlockchainLMDB::batch_commit()
   m_write_txn = nullptr;
   delete m_write_batch_txn;
   m_write_batch_txn = nullptr;
+  m_writer = std::thread::id();
   memset(&m_wcursors, 0, sizeof(m_wcursors));
 }
 
@@ -4854,6 +4857,7 @@ void BlockchainLMDB::cleanup_batch()
   delete m_write_batch_txn;
   m_write_batch_txn = nullptr;
   m_batch_active = false;
+  m_writer = std::thread::id();
   memset(&m_wcursors, 0, sizeof(m_wcursors));
 }
 
@@ -4866,7 +4870,7 @@ void BlockchainLMDB::batch_stop()
     throw1(DB_ERROR("batch transaction not in progress"));
   if (m_write_batch_txn == nullptr)
     throw1(DB_ERROR("batch transaction not in progress"));
-  if (m_writer != boost::this_thread::get_id())
+  if (m_writer != std::this_thread::get_id())
     throw1(DB_ERROR("batch transaction owned by other thread"));
   check_open();
   LOG_PRINT_L3("batch transaction: committing...");
@@ -4895,7 +4899,7 @@ void BlockchainLMDB::batch_abort()
     throw1(DB_ERROR("batch transaction not in progress"));
   if (m_write_batch_txn == nullptr)
     throw1(DB_ERROR("batch transaction not in progress"));
-  if (m_writer != boost::this_thread::get_id())
+  if (m_writer != std::this_thread::get_id())
     throw1(DB_ERROR("batch transaction owned by other thread"));
   check_open();
   // for destruction of batch transaction
@@ -4905,6 +4909,7 @@ void BlockchainLMDB::batch_abort()
   delete m_write_batch_txn;
   m_write_batch_txn = nullptr;
   m_batch_active = false;
+  m_writer = std::thread::id();
   memset(&m_wcursors, 0, sizeof(m_wcursors));
   LOG_PRINT_L3("batch transaction: aborted");
 }
@@ -4925,7 +4930,7 @@ bool BlockchainLMDB::block_rtxn_start(MDB_txn **mtxn, mdb_txn_cursors **mcur) co
 {
   bool ret = false;
   mdb_threadinfo *tinfo;
-  if (m_write_txn && m_writer == boost::this_thread::get_id()) {
+  if (m_writer == std::this_thread::get_id() && m_write_txn) {
     *mtxn = m_write_txn->m_txn;
     *mcur = (mdb_txn_cursors *)&m_wcursors;
     return ret;
@@ -4967,12 +4972,20 @@ void BlockchainLMDB::block_rtxn_stop() const
   mdb_txn_safe::increment_txns(-1);
 }
 
+bool BlockchainLMDB::txn_active_on_this_thread() const
+{
+  if (m_writer == std::this_thread::get_id() && m_write_txn)
+    return true;
+  const mdb_threadinfo *tinfo = m_tinfo.get();
+  return tinfo && tinfo->m_ti_rflags.m_rf_txn && mdb_txn_env(tinfo->m_ti_rtxn) == m_env;
+}
+
 bool BlockchainLMDB::block_rtxn_start() const
 {
   MDB_txn *mtxn;
   mdb_txn_cursors *mcur;
   /* auto_txn is only used for the create gate */
-  mdb_txn_safe auto_txn;
+  mdb_txn_safe auto_txn(!txn_active_on_this_thread());
   bool ret = block_rtxn_start(&mtxn, &mcur);
   if (ret)
     auto_txn.increment_txns(1); /* remember there is an active readtxn */
@@ -4993,12 +5006,13 @@ void BlockchainLMDB::block_wtxn_start()
     throw0(DB_ERROR_TXN_START((std::string("Attempted to start new write txn when write txn already exists in ")+__FUNCTION__).c_str()));
   if (! m_batch_active)
   {
-    m_writer = boost::this_thread::get_id();
+    m_writer = std::this_thread::get_id();
     m_write_txn = new mdb_txn_safe();
     if (auto mdb_res = lmdb_txn_begin(m_env, NULL, 0, *m_write_txn))
     {
       delete m_write_txn;
       m_write_txn = nullptr;
+      m_writer = std::thread::id();
       throw0(DB_ERROR_TXN_START(lmdb_error("Failed to create a transaction for the db: ", mdb_res).c_str()));
     }
     memset(&m_wcursors, 0, sizeof(m_wcursors));
@@ -5008,7 +5022,7 @@ void BlockchainLMDB::block_wtxn_start()
         mdb_txn_reset(m_tinfo->m_ti_rtxn);
       memset(&m_tinfo->m_ti_rflags, 0, sizeof(m_tinfo->m_ti_rflags));
     }
-  } else if (m_writer != boost::this_thread::get_id())
+  } else if (m_writer != std::this_thread::get_id())
     throw0(DB_ERROR_TXN_START((std::string("Attempted to start new write txn when batch txn already exists in ")+__FUNCTION__).c_str()));
 }
 
@@ -5017,7 +5031,7 @@ void BlockchainLMDB::block_wtxn_stop()
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   if (!m_write_txn)
     throw0(DB_ERROR_TXN_START((std::string("Attempted to stop write txn when no such txn exists in ")+__FUNCTION__).c_str()));
-  if (m_writer != boost::this_thread::get_id())
+  if (m_writer != std::this_thread::get_id())
     throw0(DB_ERROR_TXN_START((std::string("Attempted to stop write txn from the wrong thread in ")+__FUNCTION__).c_str()));
   {
     if (! m_batch_active)
@@ -5029,6 +5043,7 @@ void BlockchainLMDB::block_wtxn_stop()
 
       delete m_write_txn;
       m_write_txn = nullptr;
+      m_writer = std::thread::id();
       memset(&m_wcursors, 0, sizeof(m_wcursors));
 	}
   }
@@ -5039,13 +5054,14 @@ void BlockchainLMDB::block_wtxn_abort()
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   if (!m_write_txn)
     throw0(DB_ERROR_TXN_START((std::string("Attempted to abort write txn when no such txn exists in ")+__FUNCTION__).c_str()));
-  if (m_writer != boost::this_thread::get_id())
+  if (m_writer != std::this_thread::get_id())
     throw0(DB_ERROR_TXN_START((std::string("Attempted to abort write txn from the wrong thread in ")+__FUNCTION__).c_str()));
 
   if (! m_batch_active)
   {
     delete m_write_txn;
     m_write_txn = nullptr;
+    m_writer = std::thread::id();
     memset(&m_wcursors, 0, sizeof(m_wcursors));
   }
 }
