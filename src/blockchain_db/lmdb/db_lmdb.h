@@ -322,6 +322,8 @@ public:
 
   void add_alt_block(const crypto::hash &blkid, const cryptonote::alt_block_data_t &data, const cryptonote::blobdata_ref &blob) override;
   bool get_alt_block(const crypto::hash &blkid, alt_block_data_t *data, cryptonote::blobdata *blob) override;
+  bool get_alt_block_weights(const crypto::hash &blkid, alt_block_weights &weights, block_header *header = nullptr) const override;
+  void set_alt_block_weights(const crypto::hash &blkid, const alt_block_weights &weights) override;
   void remove_alt_block(const crypto::hash &blkid) override;
   uint64_t get_alt_block_count() override;
   void drop_alt_blocks() override;
@@ -545,6 +547,7 @@ private:
   MDB_dbi m_txpool_blob;
 
   MDB_dbi m_alt_blocks;
+  MDB_dbi m_alt_block_weights = 0; // May be absent in a read-only database.
 
   MDB_dbi m_hf_starting_heights;
   MDB_dbi m_hf_versions;

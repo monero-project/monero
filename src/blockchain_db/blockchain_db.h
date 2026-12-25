@@ -150,6 +150,13 @@ struct alt_block_data_t
   uint64_t already_generated_coins;
 };
 
+struct alt_block_weights
+{
+  uint64_t weight;
+  uint64_t long_term_weight;
+  uint64_t next_limit;
+};
+
 /**
  * @brief a struct containing txpool per transaction metadata
  */
@@ -1814,6 +1821,12 @@ public:
    * @return true if the block was found in the alternative blocks list, false otherwise
    */
   virtual bool get_alt_block(const crypto::hash &blkid, alt_block_data_t *data, cryptonote::blobdata *blob) = 0;
+
+  //! Fetch verified weights and optionally the header. Return false if the block or its weights are unavailable.
+  virtual bool get_alt_block_weights(const crypto::hash &blkid, alt_block_weights &weights, block_header *header = nullptr) const = 0;
+
+  //! Store verified weights for an existing alternative block in the caller's write transaction.
+  virtual void set_alt_block_weights(const crypto::hash &blkid, const alt_block_weights &weights) = 0;
 
   /**
    * @brief remove an alternative block

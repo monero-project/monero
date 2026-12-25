@@ -105,13 +105,15 @@ namespace cryptonote
      * @tx_relay how the transaction was received
      * @param tx_weight the transaction's weight
      * @param valid_input_verification_id a previously valid verID if non-null
+     * @param block_txids transactions to exclude from pruning during this insertion
      * @return True on successful processing, including unchanged duplicates.
      *   See \p tvc for verification, pool insertion and relay status.
      */
     bool add_tx(transaction &tx, const crypto::hash &id, const cryptonote::blobdata &blob,
       size_t tx_weight, tx_verification_context& tvc, relay_method tx_relay, bool relayed,
       uint8_t version, uint8_t nic_verified_hf_version = 0,
-      const crypto::hash &valid_input_verification_id = crypto::null_hash);
+      const crypto::hash &valid_input_verification_id = crypto::null_hash,
+      const std::unordered_set<crypto::hash> *block_txids = nullptr);
 
     /**
      * @brief add a transaction to the transaction pool
@@ -574,7 +576,7 @@ namespace cryptonote
      *
      * if bytes is 0, use m_txpool_max_weight
      */
-    void prune(size_t bytes = 0);
+    void prune(size_t bytes = 0, const std::unordered_set<crypto::hash> *block_txids = nullptr);
 
     void add_tx_to_transient_lists(const crypto::hash& txid, double fee, time_t receive_time, bool sensitive);
     void remove_tx_from_transient_lists(const cryptonote::sorted_tx_container::iterator& sorted_it, const crypto::hash& txid, bool sensitive);

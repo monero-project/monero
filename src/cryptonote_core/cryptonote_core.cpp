@@ -716,8 +716,13 @@ namespace cryptonote
     r = m_miner.init(vm, m_nettype);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize miner instance");
 
-    if (!keep_alt_blocks && !m_blockchain_storage.get_db().is_read_only())
-      m_blockchain_storage.get_db().drop_alt_blocks();
+    if (!m_blockchain_storage.get_db().is_read_only())
+    {
+      if (keep_alt_blocks)
+        m_blockchain_storage.restore_alt_block_weights();
+      else
+        m_blockchain_storage.get_db().drop_alt_blocks();
+    }
 
     if (prune_blockchain)
     {
@@ -1380,10 +1385,16 @@ namespace cryptonote
 
     bvc = {};
 
-    if (!check_incoming_block_size(block_blob))
+    const auto size_result = check_incoming_block_size(block_blob);
+    if (size_result == block_size_result::rejected)
     {
       bvc.m_verifivation_failed = true;
       return false;
+    }
+    if (size_result == block_size_result::unknown_parent)
+    {
+      bvc.m_marked_as_orphaned = true;
+      return true;
     }
 
     if (((size_t)-1) <= 0xffffffff && block_blob.size() >= 0x3fffffff)
@@ -1442,20 +1453,23 @@ namespace cryptonote
       update_miner_blocktemplate);
   }
   //-----------------------------------------------------------------------------------------------
-  // Used by the RPC server to check the size of an incoming
-  // block_blob
-  bool core::check_incoming_block_size(const blobdata& block_blob) const
+  bool core::is_within_current_block_blob_size_limit(size_t size) const
   {
-    // note: we assume block weight is always >= block blob size, so we check incoming
-    // blob size against the block weight limit, which acts as a sanity check without
-    // having to parse/weigh first; in fact, since the block blob is the block header
-    // plus the tx hashes, the weight will typically be much larger than the blob size
-    if(block_blob.size() > m_blockchain_storage.get_current_cumulative_block_weight_limit() + BLOCK_SIZE_SANITY_LEEWAY)
-    {
-      LOG_PRINT_L1("WRONG BLOCK BLOB, sanity check failed on size " << block_blob.size() << ", rejected");
-      return false;
-    }
-    return true;
+    const uint64_t limit = m_blockchain_storage.get_current_cumulative_block_weight_limit();
+    return size <= BLOCK_SIZE_SANITY_LEEWAY || size - BLOCK_SIZE_SANITY_LEEWAY <= limit;
+  }
+  //-----------------------------------------------------------------------------------------------
+  block_size_result core::check_incoming_block_size(const blobdata& block_blob) const
+  {
+    if (is_within_current_block_blob_size_limit(block_blob.size()))
+      return block_size_result::allowed;
+
+    block_header header{};
+    binary_archive<false> ar{epee::strspan<uint8_t>(block_blob)};
+    if (::serialization::serialize_noeof(ar, header))
+      return m_blockchain_storage.check_block_weight_for_parent(header.prev_id, block_blob.size() - BLOCK_SIZE_SANITY_LEEWAY);
+    LOG_PRINT_L1("WRONG BLOCK BLOB, sanity check failed on size " << block_blob.size() << ", rejected");
+    return block_size_result::rejected;
   }
   //-----------------------------------------------------------------------------------------------
   crypto::hash core::get_tail_id() const
