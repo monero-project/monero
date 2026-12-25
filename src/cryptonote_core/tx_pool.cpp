@@ -725,6 +725,9 @@ namespace cryptonote
       if (meta.nic_verified_hf_version != hf_version)
         return true;
 
+      if (tx_relay_method == relay_method::block && meta.max_used_block_id == null_hash)
+        return true;
+
       // Do binary search for our pool TXID in given list, skip to next if already present
       const auto hash_it = std::lower_bound(hashes.cbegin(), hashes.cend(), txid);
       if (hash_it != hashes.cend() && *hash_it == txid)
@@ -979,6 +982,9 @@ namespace cryptonote
           case relay_method::local:
           case relay_method::fluff:
           case relay_method::block:
+            // Block transactions may enter the pool with failed or skipped input checks.
+            if (tx_relay == relay_method::block && meta.max_used_block_id == null_hash)
+              return true;
             if (!meta.relayed)
               break; // if it hasn't been relayed yet, relay it
             if (now - meta.last_relayed_time <= get_relay_delay(meta.last_relayed_time, meta.receive_time))
