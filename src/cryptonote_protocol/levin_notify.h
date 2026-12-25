@@ -100,6 +100,9 @@ namespace levin
     //! \return Status information for zone selection.
     status get_status() const noexcept;
 
+    //! Check the configured noise limit independently of current connections.
+    bool tx_too_large_for_noise(const blobdata& tx) const;
+
     //! Probe for new outbound connection - skips if not needed.
     void new_out_connection();
 
@@ -130,7 +133,8 @@ namespace levin
           node is the source. Dandelion++ will use this to map a source to a
           particular stem.
 
-      \return True iff the notification is queued for sending. */
+      \return True if all transactions were queued for sending. An oversized
+        transaction does not prevent other transactions from being queued. */
     bool send_txs(std::vector<blobdata> txs, std::vector<crypto::hash> &&tx_hashes, const boost::uuids::uuid& source, relay_method tx_relay);
   };
 } // levin

@@ -1680,6 +1680,32 @@ TEST(node_server, bind_same_p2p_port)
   EXPECT_TRUE(init(new_node(), port_another));
 }
 
+TEST(node_server, local_tx_noise_limit)
+{
+  const path_t dir = create_temp_dir("noise-limit-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(dir.empty());
+  const epee::scope_guard cleanup([&dir]{ remove_tree(dir); });
+
+  const auto check_limit = [&dir](std::vector<std::string> proxies, bool limited) {
+    test_core pr_core;
+    cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core, NULL);
+    Server server(cprotocol);
+    cprotocol.set_p2p_endpoint(&server);
+
+    auto vm = make_regtest_options(dir);
+    vm.find(nodetool::arg_tx_proxy.name)->second = boost::program_options::variable_value(std::move(proxies), false);
+    ASSERT_TRUE(server.init(vm));
+    EXPECT_FALSE(server.tx_too_large_for_relay(cryptonote::blobdata(60703, 'x')));
+    EXPECT_EQ(limited, server.tx_too_large_for_relay(cryptonote::blobdata(60704, 'x')));
+    EXPECT_TRUE(server.deinit());
+  };
+
+  check_limit({}, false);
+  check_limit({"tor,127.0.0.1:9050"}, true);
+  check_limit({"i2p,127.0.0.1:4447,disable_noise"}, false);
+  check_limit({"tor,127.0.0.1:9050,disable_noise", "i2p,127.0.0.1:4447"}, true);
+}
+
 TEST(node_server, bracketed_ipv6_bind_address)
 {
   const path_t dir = create_temp_dir("ipv6-bind-%%%%%%%%%%%%%%%%");

@@ -669,7 +669,7 @@ namespace tools
     struct tx_rejected : public transfer_error
     {
       explicit tx_rejected(std::string&& loc, const cryptonote::transaction& tx, const std::string& status, const std::string& reason)
-        : transfer_error(std::move(loc), "transaction was rejected by daemon")
+        : transfer_error(std::move(loc), reason.empty() ? "transaction was rejected by daemon" : "transaction was rejected by daemon: " + reason)
         , m_tx(tx)
         , m_status(status)
         , m_reason(reason)
@@ -686,10 +686,6 @@ namespace tools
         ss << transfer_error::to_string() << ", status = " << m_status << ", tx:\n";
         cryptonote::transaction tx = m_tx;
         ss << cryptonote::obj_to_json_str(tx);
-        if (!m_reason.empty())
-        {
-          ss << " (" << m_reason << ")";
-        }
         return ss.str();
       }
 

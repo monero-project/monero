@@ -1076,8 +1076,21 @@ namespace cryptonote
       return true;
     }
 
+    // Reject before pool admission so a failed submission cannot be retried
+    // by the pool. Already broadcast or mined transactions need no relay.
     tx_verification_context tvc{};
-    if(!m_core.handle_incoming_tx(tx_blob, tx, txid, tvc, (req.do_not_relay ? relay_method::none : relay_method::local), false) || tvc.m_verifivation_failed)
+    if (!req.do_not_relay && m_p2p.tx_too_large_for_relay(tx_blob))
+    {
+      if (!m_core.pool_has_tx(txid, relay_category::broadcasted) && !m_core.get_blockchain_storage().have_tx(txid))
+      {
+        res.status = "Failed";
+        res.reason = "Transaction too large to relay.";
+        res.too_big = true;
+        res.not_relayed = true;
+        return true;
+      }
+    }
+    else if(!m_core.handle_incoming_tx(tx_blob, tx, txid, tvc, (req.do_not_relay ? relay_method::none : relay_method::local), false) || tvc.m_verifivation_failed)
     {
       res.status = "Failed";
       std::string reason = "";
@@ -2914,6 +2927,14 @@ namespace cryptonote
       {
         if (!res.status.empty()) res.status += ", ";
         res.status += std::string("transaction isn't verified for the current HF version: ") + str;
+        failed = true;
+        continue;
+      }
+
+      if (m_p2p.tx_too_large_for_relay(txblob))
+      {
+        if (!res.status.empty()) res.status += ", ";
+        res.status += std::string("transaction too large to relay: ") + str;
         failed = true;
         continue;
       }
