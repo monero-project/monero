@@ -47,6 +47,8 @@
 
 namespace daemonize {
 
+using cryptonote::core_rpc_server;
+
 namespace {
   const char *get_address_type_name(epee::net_utils::address_type address_type)
   {
@@ -185,29 +187,60 @@ t_rpc_command_executor::~t_rpc_command_executor()
   }
 }
 
+template <typename Req, typename Res>
+bool t_rpc_command_executor::invoke(Req& req, Res& res, const char* path, rpc_handler<Req, Res> handler, const std::string& fail_msg)
+{
+  if (m_is_rpc)
+    return m_rpc_client->rpc_request(req, res, path, fail_msg);
+  if ((m_rpc_server->*handler)(req, res, nullptr) && res.status == CORE_RPC_STATUS_OK)
+    return true;
+  tools::fail_msg_writer() << make_error(fail_msg, res.status);
+  return false;
+}
+
+template <typename Req, typename Res>
+bool t_rpc_command_executor::invoke(Req& req, Res& res, const char* method, json_rpc_handler<Req, Res> handler, const std::string& fail_msg)
+{
+  if (m_is_rpc)
+    return m_rpc_client->json_rpc_request(req, res, method, fail_msg);
+  epee::json_rpc::error error;
+  if ((m_rpc_server->*handler)(req, res, error, nullptr) && res.status == CORE_RPC_STATUS_OK)
+    return true;
+  tools::fail_msg_writer() << (error.message.empty() ? make_error(fail_msg, res.status) : error.message);
+  return false;
+}
+
+bool t_rpc_command_executor::get_mining_status(cryptonote::COMMAND_RPC_MINING_STATUS::response& res, bool& has_info, bool& busy, const std::string& fail_msg)
+{
+  cryptonote::COMMAND_RPC_MINING_STATUS::request req;
+  has_info = true;
+  busy = false;
+  if (m_is_rpc)
+  {
+    // mining info is only available in unrestricted RPC mode
+    has_info = m_rpc_client->rpc_request(req, res, "/mining_status", fail_msg);
+    return true;
+  }
+  if (!m_rpc_server->on_mining_status(req, res))
+  {
+    tools::fail_msg_writer() << fail_msg;
+    return false;
+  }
+  busy = res.status == CORE_RPC_STATUS_BUSY;
+  if (busy || res.status == CORE_RPC_STATUS_OK)
+    return true;
+  tools::fail_msg_writer() << make_error(fail_msg, res.status);
+  return false;
+}
+
 bool t_rpc_command_executor::print_peer_list(bool white, bool gray, size_t limit, bool pruned_only, bool publicrpc_only) {
   cryptonote::COMMAND_RPC_GET_PEER_LIST::request req;
   cryptonote::COMMAND_RPC_GET_PEER_LIST::response res;
 
-  std::string failure_message = "Couldn't retrieve peer list";
-
   req.include_blocked = true;
 
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_peer_list", failure_message.c_str()))
-    {
-      return false;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_peer_list(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << failure_message;
-      return false;
-    }
-  }
+  if (!invoke(req, res, "/get_peer_list", &core_rpc_server::on_get_peer_list, "Couldn't retrieve peer list"))
+    return false;
 
   if (white)
   {
@@ -236,26 +269,11 @@ bool t_rpc_command_executor::print_peer_list_stats() {
   cryptonote::COMMAND_RPC_GET_PEER_LIST::request req;
   cryptonote::COMMAND_RPC_GET_PEER_LIST::response res;
 
-  std::string failure_message = "Couldn't retrieve peer list";
-
   req.public_only = false;
   req.include_blocked = true;
 
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_peer_list", failure_message.c_str()))
-    {
-      return false;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_peer_list(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << failure_message;
-      return false;
-    }
-  }
+  if (!invoke(req, res, "/get_peer_list", &core_rpc_server::on_get_peer_list, "Couldn't retrieve peer list"))
+    return false;
 
   tools::msg_writer()
     << "White list size: " << res.white_list.size() << "/" << P2P_LOCAL_WHITE_PEERLIST_LIMIT << " (" << res.white_list.size() *  100.0 / P2P_LOCAL_WHITE_PEERLIST_LIMIT << "%)" << std::endl
@@ -268,23 +286,8 @@ bool t_rpc_command_executor::save_blockchain() {
   cryptonote::COMMAND_RPC_SAVE_BC::request req;
   cryptonote::COMMAND_RPC_SAVE_BC::response res;
 
-  std::string fail_message = "Couldn't save blockchain";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/save_bc", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_save_bc(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/save_bc", &core_rpc_server::on_save_bc, "Couldn't save blockchain"))
+    return true;
 
   tools::success_msg_writer() << "Blockchain saved";
 
@@ -296,22 +299,8 @@ bool t_rpc_command_executor::show_hash_rate() {
   cryptonote::COMMAND_RPC_SET_LOG_HASH_RATE::response res;
   req.visible = true;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/set_log_hash_rate", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_set_log_hash_rate(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-    }
-  }
+  if (!invoke(req, res, "/set_log_hash_rate", &core_rpc_server::on_set_log_hash_rate, "Unsuccessful"))
+    return true;
 
   tools::success_msg_writer() << "Hash rate logging is on";
 
@@ -323,23 +312,8 @@ bool t_rpc_command_executor::hide_hash_rate() {
   cryptonote::COMMAND_RPC_SET_LOG_HASH_RATE::response res;
   req.visible = false;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/set_log_hash_rate", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_set_log_hash_rate(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/set_log_hash_rate", &core_rpc_server::on_set_log_hash_rate, "Unsuccessful"))
+    return true;
 
   tools::success_msg_writer() << "Hash rate logging is off";
 
@@ -350,23 +324,8 @@ bool t_rpc_command_executor::show_difficulty() {
   cryptonote::COMMAND_RPC_GET_INFO::request req;
   cryptonote::COMMAND_RPC_GET_INFO::response res;
 
-  std::string fail_message = "Problem fetching info";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/getinfo", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_info(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message.c_str(), res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/getinfo", &core_rpc_server::on_get_info, "Problem fetching info"))
+    return true;
 
   tools::success_msg_writer() <<   "BH: " << res.height
                               << ", TH: " << res.top_block_hash
@@ -442,56 +401,18 @@ bool t_rpc_command_executor::show_status() {
   cryptonote::COMMAND_RPC_GET_INFO::response ires;
   cryptonote::COMMAND_RPC_HARD_FORK_INFO::request hfreq;
   cryptonote::COMMAND_RPC_HARD_FORK_INFO::response hfres;
-  cryptonote::COMMAND_RPC_MINING_STATUS::request mreq;
   cryptonote::COMMAND_RPC_MINING_STATUS::response mres;
-  epee::json_rpc::error error_resp;
-  bool has_mining_info = true;
+  bool has_mining_info, mining_busy;
 
-  std::string fail_message = "Problem fetching info";
+  const std::string fail_message = "Problem fetching info";
 
   hfreq.version = 0;
-  bool mining_busy = false;
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(ireq, ires, "/getinfo", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->json_rpc_request(hfreq, hfres, "hard_fork_info", fail_message.c_str()))
-    {
-      return true;
-    }
-    // mining info is only available non unrestricted RPC mode
-    has_mining_info = m_rpc_client->rpc_request(mreq, mres, "/mining_status", fail_message.c_str());
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_info(ireq, ires) || ires.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, ires.status);
-      return true;
-    }
-    if (!m_rpc_server->on_hard_fork_info(hfreq, hfres, error_resp) || hfres.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, hfres.status);
-      return true;
-    }
-    if (!m_rpc_server->on_mining_status(mreq, mres))
-    {
-      tools::fail_msg_writer() << fail_message.c_str();
-      return true;
-    }
-
-    if (mres.status == CORE_RPC_STATUS_BUSY)
-    {
-      mining_busy = true;
-    }
-    else if (mres.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, mres.status);
-      return true;
-    }
-  }
+  if (!invoke(ireq, ires, "/getinfo", &core_rpc_server::on_get_info, fail_message))
+    return true;
+  if (!invoke(hfreq, hfres, "hard_fork_info", &core_rpc_server::on_hard_fork_info, fail_message))
+    return true;
+  if (!get_mining_status(mres, has_mining_info, mining_busy, fail_message))
+    return true;
 
   std::time_t uptime = std::time(nullptr) - ires.start_time;
   uint64_t net_height = ires.target_height > ires.height ? ires.target_height : ires.height;
@@ -527,37 +448,11 @@ bool t_rpc_command_executor::show_status() {
 }
 
 bool t_rpc_command_executor::mining_status() {
-  cryptonote::COMMAND_RPC_MINING_STATUS::request mreq;
   cryptonote::COMMAND_RPC_MINING_STATUS::response mres;
-  epee::json_rpc::error error_resp;
-  bool has_mining_info = true;
+  bool has_mining_info, mining_busy;
 
-  std::string fail_message = "Problem fetching info";
-
-  bool mining_busy = false;
-  if (m_is_rpc)
-  {
-    // mining info is only available non unrestricted RPC mode
-    has_mining_info = m_rpc_client->rpc_request(mreq, mres, "/mining_status", fail_message.c_str());
-  }
-  else
-  {
-    if (!m_rpc_server->on_mining_status(mreq, mres))
-    {
-      tools::fail_msg_writer() << fail_message.c_str();
-      return true;
-    }
-
-    if (mres.status == CORE_RPC_STATUS_BUSY)
-    {
-      mining_busy = true;
-    }
-    else if (mres.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, mres.status);
-      return true;
-    }
-  }
+  if (!get_mining_status(mres, has_mining_info, mining_busy, "Problem fetching info"))
+    return true;
 
   if (!has_mining_info)
   {
@@ -605,25 +500,9 @@ bool t_rpc_command_executor::mining_status() {
 bool t_rpc_command_executor::print_connections() {
   cryptonote::COMMAND_RPC_GET_CONNECTIONS::request req;
   cryptonote::COMMAND_RPC_GET_CONNECTIONS::response res;
-  epee::json_rpc::error error_resp;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "get_connections", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_connections(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "get_connections", &core_rpc_server::on_get_connections, "Unsuccessful"))
+    return true;
 
   int host_field_width = 15;
   for (const auto &conn : res.connections)
@@ -681,30 +560,10 @@ bool t_rpc_command_executor::print_net_stats()
 
   std::string fail_message = "Unsuccessful";
 
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(net_stats_req, net_stats_res, "/get_net_stats", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->rpc_request(limit_req, limit_res, "/get_limit", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_net_stats(net_stats_req, net_stats_res) || net_stats_res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, net_stats_res.status);
-      return true;
-    }
-    if (!m_rpc_server->on_get_limit(limit_req, limit_res) || limit_res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, limit_res.status);
-      return true;
-    }
-  }
+  if (!invoke(net_stats_req, net_stats_res, "/get_net_stats", &core_rpc_server::on_get_net_stats, fail_message))
+    return true;
+  if (!invoke(limit_req, limit_res, "/get_limit", &core_rpc_server::on_get_limit, fail_message))
+    return true;
 
   uint64_t seconds = (uint64_t)time(NULL) - net_stats_res.start_time;
   uint64_t average = seconds > 0 ? net_stats_res.total_bytes_in / seconds : 0;
@@ -737,7 +596,6 @@ bool t_rpc_command_executor::print_net_stats()
 bool t_rpc_command_executor::print_blockchain_info(int64_t start_block_index, uint64_t end_block_index) {
   cryptonote::COMMAND_RPC_GET_BLOCK_HEADERS_RANGE::request req;
   cryptonote::COMMAND_RPC_GET_BLOCK_HEADERS_RANGE::response res;
-  epee::json_rpc::error error_resp;
   std::string fail_message = "Problem fetching info";
 
   // negative: relative to the end
@@ -745,21 +603,8 @@ bool t_rpc_command_executor::print_blockchain_info(int64_t start_block_index, ui
   {
     cryptonote::COMMAND_RPC_GET_INFO::request ireq;
     cryptonote::COMMAND_RPC_GET_INFO::response ires;
-    if (m_is_rpc)
-    {
-      if (!m_rpc_client->rpc_request(ireq, ires, "/getinfo", fail_message.c_str()))
-      {
-        return true;
-      }
-    }
-    else
-    {
-      if (!m_rpc_server->on_get_info(ireq, ires) || ires.status != CORE_RPC_STATUS_OK)
-      {
-        tools::fail_msg_writer() << make_error(fail_message, ires.status);
-        return true;
-      }
-    }
+    if (!invoke(ireq, ires, "/getinfo", &core_rpc_server::on_get_info, fail_message))
+      return true;
     if ((uint64_t)-start_block_index >= ires.height)
     {
       tools::fail_msg_writer() << "start offset is larger than blockchain height";
@@ -774,21 +619,8 @@ bool t_rpc_command_executor::print_blockchain_info(int64_t start_block_index, ui
   req.fill_pow_hash = false;
 
   fail_message = "Failed calling getblockheadersrange";
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "getblockheadersrange", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_block_headers_range(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "getblockheadersrange", &core_rpc_server::on_get_block_headers_range, fail_message))
+    return true;
 
   bool first = true;
   for (auto & header : res.headers)
@@ -812,23 +644,8 @@ bool t_rpc_command_executor::set_log_level(int8_t level) {
   cryptonote::COMMAND_RPC_SET_LOG_LEVEL::response res;
   req.level = level;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/set_log_level", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_set_log_level(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/set_log_level", &core_rpc_server::on_set_log_level, "Unsuccessful"))
+    return true;
 
   tools::success_msg_writer() << "Log level is now " << std::to_string(level);
 
@@ -840,23 +657,8 @@ bool t_rpc_command_executor::set_log_categories(const std::string &categories) {
   cryptonote::COMMAND_RPC_SET_LOG_CATEGORIES::response res;
   req.categories = categories;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/set_log_categories", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_set_log_categories(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/set_log_categories", &core_rpc_server::on_set_log_categories, "Unsuccessful"))
+    return true;
 
   tools::success_msg_writer() << "Log categories are now " << res.categories;
 
@@ -867,23 +669,8 @@ bool t_rpc_command_executor::print_height() {
   cryptonote::COMMAND_RPC_GET_HEIGHT::request req;
   cryptonote::COMMAND_RPC_GET_HEIGHT::response res;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/getheight", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_height(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/getheight", &core_rpc_server::on_get_height, "Unsuccessful"))
+    return true;
 
   tools::success_msg_writer() << boost::lexical_cast<std::string>(res.height);
 
@@ -893,28 +680,12 @@ bool t_rpc_command_executor::print_height() {
 bool t_rpc_command_executor::print_block_by_hash(crypto::hash block_hash, bool include_hex) {
   cryptonote::COMMAND_RPC_GET_BLOCK::request req;
   cryptonote::COMMAND_RPC_GET_BLOCK::response res;
-  epee::json_rpc::error error_resp;
 
   req.hash = epee::string_tools::pod_to_hex(block_hash);
   req.fill_pow_hash = true;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "getblock", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_block(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "getblock", &core_rpc_server::on_get_block, "Unsuccessful"))
+    return true;
 
   if (include_hex)
     tools::success_msg_writer() << res.blob << std::endl;
@@ -927,28 +698,12 @@ bool t_rpc_command_executor::print_block_by_hash(crypto::hash block_hash, bool i
 bool t_rpc_command_executor::print_block_by_height(uint64_t height, bool include_hex) {
   cryptonote::COMMAND_RPC_GET_BLOCK::request req;
   cryptonote::COMMAND_RPC_GET_BLOCK::response res;
-  epee::json_rpc::error error_resp;
 
   req.height = height;
   req.fill_pow_hash = true;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "getblock", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_block(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "getblock", &core_rpc_server::on_get_block, "Unsuccessful"))
+    return true;
 
   if (include_hex)
     tools::success_msg_writer() << res.blob << std::endl;
@@ -965,27 +720,12 @@ bool t_rpc_command_executor::print_transaction(crypto::hash transaction_hash,
   cryptonote::COMMAND_RPC_GET_TRANSACTIONS::request req;
   cryptonote::COMMAND_RPC_GET_TRANSACTIONS::response res;
 
-  std::string fail_message = "Problem fetching transaction";
-
   req.txs_hashes.push_back(epee::string_tools::pod_to_hex(transaction_hash));
   req.decode_as_json = false;
   req.split = true;
   req.prune = false;
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/gettransactions", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_transactions(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/gettransactions", &core_rpc_server::on_get_transactions, "Problem fetching transaction"))
+    return true;
 
   if (1 == res.txs.size())
   {
@@ -1079,24 +819,9 @@ bool t_rpc_command_executor::is_key_image_spent(const crypto::key_image &ki) {
   cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::request req;
   cryptonote::COMMAND_RPC_IS_KEY_IMAGE_SPENT::response res;
 
-  std::string fail_message = "Problem checking key image";
-
   req.key_images.push_back(epee::string_tools::pod_to_hex(ki));
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/is_key_image_spent", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_is_key_image_spent(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/is_key_image_spent", &core_rpc_server::on_is_key_image_spent, "Problem checking key image"))
+    return true;
 
   if (1 == res.spent_status.size())
   {
@@ -1115,23 +840,8 @@ bool t_rpc_command_executor::print_transaction_pool_long() {
   cryptonote::COMMAND_RPC_GET_TRANSACTION_POOL::request req;
   cryptonote::COMMAND_RPC_GET_TRANSACTION_POOL::response res;
 
-  std::string fail_message = "Problem fetching transaction pool";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_transaction_pool", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_transaction_pool(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/get_transaction_pool", &core_rpc_server::on_get_transaction_pool, "Problem fetching transaction pool"))
+    return true;
 
   if (res.transactions.empty() && res.spent_key_images.empty())
   {
@@ -1201,23 +911,8 @@ bool t_rpc_command_executor::print_transaction_pool_short() {
   cryptonote::COMMAND_RPC_GET_TRANSACTION_POOL::request req;
   cryptonote::COMMAND_RPC_GET_TRANSACTION_POOL::response res;
 
-  std::string fail_message = "Problem fetching transaction pool";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_transaction_pool", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_transaction_pool(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/get_transaction_pool", &core_rpc_server::on_get_transaction_pool, "Problem fetching transaction pool"))
+    return true;
 
   if (res.transactions.empty())
   {
@@ -1256,31 +951,11 @@ bool t_rpc_command_executor::print_transaction_pool_stats() {
 
   std::string fail_message = "Problem fetching transaction pool stats";
 
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_transaction_pool_stats", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->rpc_request(ireq, ires, "/getinfo", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    res.pool_stats = {};
-    if (!m_rpc_server->on_get_transaction_pool_stats(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-    if (!m_rpc_server->on_get_info(ireq, ires) || ires.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, ires.status);
-      return true;
-    }
-  }
+  res.pool_stats = {};
+  if (!invoke(req, res, "/get_transaction_pool_stats", &core_rpc_server::on_get_transaction_pool_stats, fail_message))
+    return true;
+  if (!invoke(ireq, ires, "/getinfo", &core_rpc_server::on_get_info, fail_message))
+    return true;
 
   size_t n_transactions = res.pool_stats.txs_total;
   const uint64_t now = time(NULL);
@@ -1340,25 +1015,11 @@ bool t_rpc_command_executor::start_mining(cryptonote::account_public_address add
   req.threads_count = num_threads;
   req.do_background_mining = do_background_mining;
   req.ignore_battery = ignore_battery;
-  
-  std::string fail_message = "Mining did not start";
 
-  if (m_is_rpc)
-  {
-    if (m_rpc_client->rpc_request(req, res, "/start_mining", fail_message.c_str()))
-    {
-      tools::success_msg_writer() << "Mining started";
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_start_mining(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/start_mining", &core_rpc_server::on_start_mining, "Mining did not start"))
+    return true;
 
+  tools::success_msg_writer() << "Mining started";
   return true;
 }
 
@@ -1366,23 +1027,8 @@ bool t_rpc_command_executor::stop_mining() {
   cryptonote::COMMAND_RPC_STOP_MINING::request req;
   cryptonote::COMMAND_RPC_STOP_MINING::response res;
 
-  std::string fail_message = "Mining did not stop";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/stop_mining", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_stop_mining(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/stop_mining", &core_rpc_server::on_stop_mining, "Mining did not stop"))
+    return true;
 
   tools::success_msg_writer() << "Mining stopped";
   return true;
@@ -1392,22 +1038,12 @@ bool t_rpc_command_executor::generate_blocks(const std::string& address, uint64_
 {
   cryptonote::COMMAND_RPC_GENERATEBLOCKS::request req;
   cryptonote::COMMAND_RPC_GENERATEBLOCKS::response res;
-  epee::json_rpc::error error_resp;
   req.wallet_address = address;
   req.amount_of_blocks = amount;
   req.starting_nonce = starting_nonce;
 
-  const std::string fail_message = "Failed to generate blocks";
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "generateblocks", fail_message))
-      return true;
-  }
-  else if (!m_rpc_server->on_generateblocks(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-  {
-    tools::fail_msg_writer() << (error_resp.message.empty() ? make_error(fail_message, res.status) : error_resp.message);
+  if (!invoke(req, res, "generateblocks", &core_rpc_server::on_generateblocks, "Failed to generate blocks"))
     return true;
-  }
 
   tools::success_msg_writer() << "Generated " << res.blocks.size()
                               << (res.blocks.size() == 1 ? " block" : " blocks")
@@ -1434,23 +1070,8 @@ bool t_rpc_command_executor::stop_daemon()
 //# endif
 
   // Stop via RPC
-  std::string fail_message = "Daemon did not stop";
-
-  if (m_is_rpc)
-  {
-    if(!m_rpc_client->rpc_request(req, res, "/stop_daemon", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_stop_daemon(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/stop_daemon", &core_rpc_server::on_stop_daemon, "Daemon did not stop"))
+    return true;
 
   tools::success_msg_writer() << "Stop signal sent";
 
@@ -1482,23 +1103,8 @@ bool t_rpc_command_executor::get_limit()
   cryptonote::COMMAND_RPC_GET_LIMIT::request req;
   cryptonote::COMMAND_RPC_GET_LIMIT::response res;
 
-  std::string failure_message = "Couldn't get limit";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_limit", failure_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_limit(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(failure_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/get_limit", &core_rpc_server::on_get_limit, "Couldn't get limit"))
+    return true;
 
   tools::msg_writer() << "limit-down is " << res.limit_down << " kB/s";
   tools::msg_writer() << "limit-up is " << res.limit_up << " kB/s";
@@ -1513,23 +1119,8 @@ bool t_rpc_command_executor::set_limit(int64_t limit_down, int64_t limit_up)
   req.limit_down = limit_down;
   req.limit_up = limit_up;
 
-  std::string failure_message = "Couldn't set limit";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/set_limit", failure_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_set_limit(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(failure_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/set_limit", &core_rpc_server::on_set_limit, "Couldn't set limit"))
+    return true;
 
   tools::msg_writer() << "Set limit-down to " << res.limit_down << " kB/s";
   tools::msg_writer() << "Set limit-up to " << res.limit_up << " kB/s";
@@ -1541,23 +1132,8 @@ bool t_rpc_command_executor::get_limit_up()
   cryptonote::COMMAND_RPC_GET_LIMIT::request req;
   cryptonote::COMMAND_RPC_GET_LIMIT::response res;
 
-  std::string failure_message = "Couldn't get limit";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_limit", failure_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_limit(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(failure_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/get_limit", &core_rpc_server::on_get_limit, "Couldn't get limit"))
+    return true;
 
   tools::msg_writer() << "limit-up is " << res.limit_up << " kB/s";
   return true;
@@ -1568,23 +1144,8 @@ bool t_rpc_command_executor::get_limit_down()
   cryptonote::COMMAND_RPC_GET_LIMIT::request req;
   cryptonote::COMMAND_RPC_GET_LIMIT::response res;
 
-  std::string failure_message = "Couldn't get limit";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/get_limit", failure_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_limit(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(failure_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/get_limit", &core_rpc_server::on_get_limit, "Couldn't get limit"))
+    return true;
 
   tools::msg_writer() << "limit-down is " << res.limit_down << " kB/s";
   return true;
@@ -1594,29 +1155,12 @@ bool t_rpc_command_executor::out_peers(bool set, uint32_t limit)
 {
 	cryptonote::COMMAND_RPC_OUT_PEERS::request req;
 	cryptonote::COMMAND_RPC_OUT_PEERS::response res;
-	
-	epee::json_rpc::error error_resp;
 
 	req.set = set;
 	req.out_peers = limit;
-	
-	std::string fail_message = "Unsuccessful";
 
-	if (m_is_rpc)
-	{
-		if (!m_rpc_client->rpc_request(req, res, "/out_peers", fail_message.c_str()))
-		{
-			return true;
-		}
-	}
-	else
-	{
-		if (!m_rpc_server->on_out_peers(req, res) || res.status != CORE_RPC_STATUS_OK)
-		{
-			tools::fail_msg_writer() << make_error(fail_message, res.status);
-			return true;
-		}
-	}
+	if (!invoke(req, res, "/out_peers", &core_rpc_server::on_out_peers, "Unsuccessful"))
+		return true;
 
 	const std::string s = res.out_peers == (uint32_t)-1 ? "unlimited" : std::to_string(res.out_peers);
 	tools::msg_writer() << "Max number of out peers set to " << s << std::endl;
@@ -1629,28 +1173,11 @@ bool t_rpc_command_executor::in_peers(bool set, uint32_t limit)
 	cryptonote::COMMAND_RPC_IN_PEERS::request req;
 	cryptonote::COMMAND_RPC_IN_PEERS::response res;
 
-	epee::json_rpc::error error_resp;
-
 	req.set = set;
 	req.in_peers = limit;
 
-	std::string fail_message = "Unsuccessful";
-
-	if (m_is_rpc)
-	{
-		if (!m_rpc_client->rpc_request(req, res, "/in_peers", fail_message.c_str()))
-		{
-			return true;
-		}
-	}
-	else
-	{
-		if (!m_rpc_server->on_in_peers(req, res) || res.status != CORE_RPC_STATUS_OK)
-		{
-			tools::fail_msg_writer() << make_error(fail_message, res.status);
-			return true;
-		}
-	}
+	if (!invoke(req, res, "/in_peers", &core_rpc_server::on_in_peers, "Unsuccessful"))
+		return true;
 
 	const std::string s = res.in_peers == (uint32_t)-1 ? "unlimited" : std::to_string(res.in_peers);
 	tools::msg_writer() << "Max number of in peers set to " << s << std::endl;
@@ -1662,26 +1189,11 @@ bool t_rpc_command_executor::hard_fork_info(uint8_t version)
 {
     cryptonote::COMMAND_RPC_HARD_FORK_INFO::request req;
     cryptonote::COMMAND_RPC_HARD_FORK_INFO::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.version = version;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "hard_fork_info", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_hard_fork_info(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "hard_fork_info", &core_rpc_server::on_hard_fork_info, "Unsuccessful"))
+        return true;
 
     version = version > 0 ? version : res.voting;
     tools::msg_writer() << "version " << (uint32_t)version << " " << (res.enabled ? "enabled" : "not enabled") <<
@@ -1695,24 +1207,9 @@ bool t_rpc_command_executor::print_bans()
 {
     cryptonote::COMMAND_RPC_GETBANS::request req;
     cryptonote::COMMAND_RPC_GETBANS::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "get_bans", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_get_bans(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "get_bans", &core_rpc_server::on_get_bans, "Unsuccessful"))
+        return true;
 
     if (!res.bans.empty())
     {
@@ -1731,8 +1228,6 @@ bool t_rpc_command_executor::ban(const std::string &address, time_t seconds)
 {
     cryptonote::COMMAND_RPC_SETBANS::request req;
     cryptonote::COMMAND_RPC_SETBANS::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     cryptonote::COMMAND_RPC_SETBANS::ban ban;
     ban.host = address;
@@ -1741,21 +1236,8 @@ bool t_rpc_command_executor::ban(const std::string &address, time_t seconds)
     ban.seconds = seconds;
     req.bans.push_back(ban);
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "set_bans", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_set_bans(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "set_bans", &core_rpc_server::on_set_bans, "Unsuccessful"))
+        return true;
 
     return true;
 }
@@ -1764,8 +1246,6 @@ bool t_rpc_command_executor::unban(const std::string &address)
 {
     cryptonote::COMMAND_RPC_SETBANS::request req;
     cryptonote::COMMAND_RPC_SETBANS::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     cryptonote::COMMAND_RPC_SETBANS::ban ban;
     ban.host = address;
@@ -1774,21 +1254,8 @@ bool t_rpc_command_executor::unban(const std::string &address)
     ban.seconds = 0;
     req.bans.push_back(ban);
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "set_bans", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_set_bans(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "set_bans", &core_rpc_server::on_set_bans, "Unsuccessful"))
+        return true;
 
     return true;
 }
@@ -1797,26 +1264,11 @@ bool t_rpc_command_executor::banned(const std::string &address)
 {
     cryptonote::COMMAND_RPC_BANNED::request req;
     cryptonote::COMMAND_RPC_BANNED::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.address = address;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "banned", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_banned(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "banned", &core_rpc_server::on_banned, "Unsuccessful"))
+        return true;
 
     if (res.banned)
       tools::msg_writer() << address << " is banned for " << res.seconds << " seconds";
@@ -1830,27 +1282,12 @@ bool t_rpc_command_executor::flush_txpool(const std::string &txid)
 {
     cryptonote::COMMAND_RPC_FLUSH_TRANSACTION_POOL::request req;
     cryptonote::COMMAND_RPC_FLUSH_TRANSACTION_POOL::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     if (!txid.empty())
       req.txids.push_back(txid);
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "flush_txpool", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_flush_txpool(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "flush_txpool", &core_rpc_server::on_flush_txpool, "Unsuccessful"))
+        return true;
 
     tools::success_msg_writer() << "Pool successfully flushed";
     return true;
@@ -1860,8 +1297,6 @@ bool t_rpc_command_executor::output_histogram(const std::vector<uint64_t> &amoun
 {
     cryptonote::COMMAND_RPC_GET_OUTPUT_HISTOGRAM::request req;
     cryptonote::COMMAND_RPC_GET_OUTPUT_HISTOGRAM::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.amounts = amounts;
     req.min_count = min_count;
@@ -1869,21 +1304,8 @@ bool t_rpc_command_executor::output_histogram(const std::vector<uint64_t> &amoun
     req.unlocked = false;
     req.recent_cutoff = 0;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "get_output_histogram", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_get_output_histogram(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "get_output_histogram", &core_rpc_server::on_get_output_histogram, "Unsuccessful"))
+        return true;
 
     std::sort(res.histogram.begin(), res.histogram.end(),
         [](const cryptonote::COMMAND_RPC_GET_OUTPUT_HISTOGRAM::entry &e1, const cryptonote::COMMAND_RPC_GET_OUTPUT_HISTOGRAM::entry &e2)->bool { return e1.total_instances < e2.total_instances; });
@@ -1899,28 +1321,12 @@ bool t_rpc_command_executor::print_coinbase_tx_sum(uint64_t height, uint64_t cou
 {
   cryptonote::COMMAND_RPC_GET_COINBASE_TX_SUM::request req;
   cryptonote::COMMAND_RPC_GET_COINBASE_TX_SUM::response res;
-  epee::json_rpc::error error_resp;
 
   req.height = height;
   req.count = count;
 
-  std::string fail_message = "Unsuccessful";
-
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->json_rpc_request(req, res, "get_coinbase_tx_sum", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_coinbase_tx_sum(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "get_coinbase_tx_sum", &core_rpc_server::on_get_coinbase_tx_sum, "Unsuccessful"))
+    return true;
 
   tools::msg_writer() << "Sum of coinbase transactions between block heights ["
     << height << ", " << (height + count) << ") is "
@@ -1936,34 +1342,13 @@ bool t_rpc_command_executor::alt_chain_info(const std::string &tip, size_t above
   cryptonote::COMMAND_RPC_GET_INFO::response ires;
   cryptonote::COMMAND_RPC_GET_ALTERNATE_CHAINS::request req;
   cryptonote::COMMAND_RPC_GET_ALTERNATE_CHAINS::response res;
-  epee::json_rpc::error error_resp;
 
   std::string fail_message = "Unsuccessful";
 
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(ireq, ires, "/getinfo", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->json_rpc_request(req, res, "get_alternate_chains", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_info(ireq, ires) || ires.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, ires.status);
-      return true;
-    }
-    if (!m_rpc_server->on_get_alternate_chains(req, res, error_resp))
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(ireq, ires, "/getinfo", &core_rpc_server::on_get_info, fail_message))
+    return true;
+  if (!invoke(req, res, "get_alternate_chains", &core_rpc_server::on_get_alternate_chains, fail_message))
+    return true;
 
   if (tip.empty())
   {
@@ -2008,21 +1393,8 @@ bool t_rpc_command_executor::alt_chain_info(const std::string &tip, size_t above
       bhreq.hashes = chain.block_hashes;
       bhreq.hashes.push_back(chain.main_chain_parent_block);
       bhreq.fill_pow_hash = false;
-      if (m_is_rpc)
-      {
-        if (!m_rpc_client->json_rpc_request(bhreq, bhres, "getblockheaderbyhash", fail_message.c_str()))
-        {
-          return true;
-        }
-      }
-      else
-      {
-        if (!m_rpc_server->on_get_block_header_by_hash(bhreq, bhres, error_resp))
-        {
-          tools::fail_msg_writer() << make_error(fail_message, res.status);
-          return true;
-        }
-      }
+      if (!invoke(bhreq, bhres, "getblockheaderbyhash", &core_rpc_server::on_get_block_header_by_hash, fail_message))
+        return true;
       if (bhres.block_headers.size() != chain.length + 1)
       {
         tools::fail_msg_writer() << "Failed to get block header info for alt chain";
@@ -2063,45 +1435,17 @@ bool t_rpc_command_executor::print_blockchain_dynamic_stats(uint64_t nblocks)
   cryptonote::COMMAND_RPC_GET_BASE_FEE_ESTIMATE::response feres;
   cryptonote::COMMAND_RPC_HARD_FORK_INFO::request hfreq;
   cryptonote::COMMAND_RPC_HARD_FORK_INFO::response hfres;
-  epee::json_rpc::error error_resp;
 
   std::string fail_message = "Problem fetching info";
 
   fereq.grace_blocks = 0;
   hfreq.version = HF_VERSION_PER_BYTE_FEE;
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(ireq, ires, "/getinfo", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->json_rpc_request(fereq, feres, "get_fee_estimate", fail_message.c_str()))
-    {
-      return true;
-    }
-    if (!m_rpc_client->json_rpc_request(hfreq, hfres, "hard_fork_info", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_get_info(ireq, ires) || ires.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, ires.status);
-      return true;
-    }
-    if (!m_rpc_server->on_get_base_fee_estimate(fereq, feres, error_resp) || feres.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, feres.status);
-      return true;
-    }
-    if (!m_rpc_server->on_hard_fork_info(hfreq, hfres, error_resp) || hfres.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, hfres.status);
-      return true;
-    }
-  }
+  if (!invoke(ireq, ires, "/getinfo", &core_rpc_server::on_get_info, fail_message))
+    return true;
+  if (!invoke(fereq, feres, "get_fee_estimate", &core_rpc_server::on_get_base_fee_estimate, fail_message))
+    return true;
+  if (!invoke(hfreq, hfres, "hard_fork_info", &core_rpc_server::on_hard_fork_info, fail_message))
+    return true;
 
   tools::msg_writer() << "Height: " << ires.height << ", diff " << cryptonote::difficulty_type(ires.wide_difficulty) << ", cum. diff " << cryptonote::difficulty_type(ires.wide_cumulative_difficulty)
       << ", target " << ires.target << " sec" << ", dyn fee " << cryptonote::print_money(feres.fee) << "/" << (hfres.enabled ? "byte" : "kB");
@@ -2114,21 +1458,8 @@ bool t_rpc_command_executor::print_blockchain_dynamic_stats(uint64_t nblocks)
     bhreq.start_height = ires.height - nblocks;
     bhreq.end_height = ires.height - 1;
     bhreq.fill_pow_hash = false;
-    if (m_is_rpc)
-    {
-      if (!m_rpc_client->json_rpc_request(bhreq, bhres, "getblockheadersrange", fail_message.c_str()))
-      {
-        return true;
-      }
-    }
-    else
-    {
-      if (!m_rpc_server->on_get_block_headers_range(bhreq, bhres, error_resp) || bhres.status != CORE_RPC_STATUS_OK)
-      {
-        tools::fail_msg_writer() << make_error(fail_message, bhres.status);
-        return true;
-      }
-    }
+    if (!invoke(bhreq, bhres, "getblockheadersrange", &core_rpc_server::on_get_block_headers_range, fail_message))
+      return true;
 
     cryptonote::difficulty_type avgdiff = 0;
     double avgnumtxes = 0;
@@ -2178,26 +1509,10 @@ bool t_rpc_command_executor::update(const std::string &command)
 {
   cryptonote::COMMAND_RPC_UPDATE::request req;
   cryptonote::COMMAND_RPC_UPDATE::response res;
-  epee::json_rpc::error error_resp;
-
-  std::string fail_message = "Problem fetching info";
 
   req.command = command;
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/update", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_update(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/update", &core_rpc_server::on_update, "Problem fetching info"))
+    return true;
 
   if (!res.update)
   {
@@ -2225,26 +1540,11 @@ bool t_rpc_command_executor::relay_tx(const std::string &txid)
 {
     cryptonote::COMMAND_RPC_RELAY_TX::request req;
     cryptonote::COMMAND_RPC_RELAY_TX::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.txids.push_back(txid);
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "relay_tx", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_relay_tx(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "relay_tx", &core_rpc_server::on_relay_tx, "Unsuccessful"))
+        return true;
 
     tools::success_msg_writer() << "Transaction successfully relayed";
     return true;
@@ -2254,24 +1554,9 @@ bool t_rpc_command_executor::sync_info()
 {
     cryptonote::COMMAND_RPC_SYNC_INFO::request req;
     cryptonote::COMMAND_RPC_SYNC_INFO::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "sync_info", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_sync_info(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "sync_info", &core_rpc_server::on_sync_info, "Unsuccessful"))
+        return true;
 
     uint64_t target = res.target_height < res.height ? res.height : res.target_height;
     tools::success_msg_writer() << "Height: " << res.height << ", target: " << target << " (" << (100.0 * res.height / target) << "%)";
@@ -2323,25 +1608,11 @@ bool t_rpc_command_executor::pop_blocks(uint64_t num_blocks, bool keep_txs)
 {
   cryptonote::COMMAND_RPC_POP_BLOCKS::request req;
   cryptonote::COMMAND_RPC_POP_BLOCKS::response res;
-  std::string fail_message = "pop_blocks failed";
 
   req.nblocks = num_blocks;
   req.keep_txs = keep_txs;
-  if (m_is_rpc)
-  {
-    if (!m_rpc_client->rpc_request(req, res, "/pop_blocks", fail_message.c_str()))
-    {
-      return true;
-    }
-  }
-  else
-  {
-    if (!m_rpc_server->on_pop_blocks(req, res) || res.status != CORE_RPC_STATUS_OK)
-    {
-      tools::fail_msg_writer() << make_error(fail_message, res.status);
-      return true;
-    }
-  }
+  if (!invoke(req, res, "/pop_blocks", &core_rpc_server::on_pop_blocks, "pop_blocks failed"))
+    return true;
   tools::success_msg_writer() << "new height: " << res.height;
 
   return true;
@@ -2351,26 +1622,11 @@ bool t_rpc_command_executor::prune_blockchain()
 {
     cryptonote::COMMAND_RPC_PRUNE_BLOCKCHAIN::request req;
     cryptonote::COMMAND_RPC_PRUNE_BLOCKCHAIN::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.check = false;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "prune_blockchain", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_prune_blockchain(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "prune_blockchain", &core_rpc_server::on_prune_blockchain, "Unsuccessful"))
+        return true;
 
     tools::success_msg_writer() << "Blockchain pruned";
     return true;
@@ -2380,26 +1636,11 @@ bool t_rpc_command_executor::check_blockchain_pruning()
 {
     cryptonote::COMMAND_RPC_PRUNE_BLOCKCHAIN::request req;
     cryptonote::COMMAND_RPC_PRUNE_BLOCKCHAIN::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.check = true;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "prune_blockchain", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_prune_blockchain(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "prune_blockchain", &core_rpc_server::on_prune_blockchain, "Unsuccessful"))
+        return true;
 
     if (res.pruning_seed)
     {
@@ -2416,26 +1657,11 @@ bool t_rpc_command_executor::flush_cache(bool bad_blocks)
 {
     cryptonote::COMMAND_RPC_FLUSH_CACHE::request req;
     cryptonote::COMMAND_RPC_FLUSH_CACHE::response res;
-    std::string fail_message = "Unsuccessful";
-    epee::json_rpc::error error_resp;
 
     req.bad_blocks = bad_blocks;
 
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->json_rpc_request(req, res, "flush_cache", fail_message.c_str()))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_flush_cache(req, res, error_resp) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "flush_cache", &core_rpc_server::on_flush_cache, "Unsuccessful"))
+        return true;
 
     return true;
 }
@@ -2445,23 +1671,8 @@ bool t_rpc_command_executor::version()
     cryptonote::COMMAND_RPC_GET_INFO::request req;
     cryptonote::COMMAND_RPC_GET_INFO::response res;
 
-    const char *fail_message = "Problem fetching info";
-
-    if (m_is_rpc)
-    {
-        if (!m_rpc_client->rpc_request(req, res, "/getinfo", fail_message))
-        {
-            return true;
-        }
-    }
-    else
-    {
-        if (!m_rpc_server->on_get_info(req, res) || res.status != CORE_RPC_STATUS_OK)
-        {
-            tools::fail_msg_writer() << make_error(fail_message, res.status);
-            return true;
-        }
-    }
+    if (!invoke(req, res, "/getinfo", &core_rpc_server::on_get_info, "Problem fetching info"))
+        return true;
 
     if (res.version.empty() || !cryptonote::rpc::is_version_string_valid(res.version))
     {
