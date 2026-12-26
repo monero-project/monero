@@ -121,6 +121,7 @@ namespace cryptonote
 
 
     std::atomic<bool> m_stop;
+    std::atomic<bool> m_restart_threads;
     epee::critical_section m_template_lock;
     block m_template;
     std::atomic<uint32_t> m_template_no;

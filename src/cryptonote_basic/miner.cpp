@@ -104,6 +104,7 @@ namespace cryptonote
 
 
   miner::miner(i_miner_handler* phandler, const get_block_hash_t &gbh):m_stop(1),
+    m_restart_threads(false),
     m_template{},
     m_template_no(0),
     m_diffic(0),
@@ -122,6 +123,7 @@ namespace cryptonote
     m_do_mining(false),
     m_current_hash_rate(0),
     m_is_background_mining_enabled(false),
+    m_is_background_mining_started(false),
     m_min_idle_seconds(BACKGROUND_MINING_DEFAULT_MIN_IDLE_INTERVAL_IN_SECONDS),
     m_idle_threshold(BACKGROUND_MINING_DEFAULT_IDLE_THRESHOLD_PERCENTAGE),
     m_mining_target(BACKGROUND_MINING_DEFAULT_MINING_TARGET_PERCENTAGE),
@@ -231,17 +233,29 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------------
   void miner::update_autodetection()
   {
-    if (m_threads_autodetect.empty())
+    CRITICAL_REGION_LOCAL(m_threads_lock);
+    if (m_stop || m_threads_autodetect.empty())
       return;
 
     uint64_t now = epee::misc_utils::get_ns_count();
+    if (m_is_background_mining_enabled && !m_is_background_mining_started)
+    {
+      m_threads_autodetect.back() = {now, m_total_hashes};
+      return;
+    }
+
     uint64_t dt = now - m_threads_autodetect.back().first;
     if (dt < AUTODETECT_WINDOW * 1000000000ull)
       return;
 
     // work out how many more hashes we got
-    m_threads_autodetect.back().first = dt;
     uint64_t dh = m_total_hashes - m_threads_autodetect.back().second;
+    if (m_is_background_mining_enabled && dh == 0)
+    {
+      m_threads_autodetect.back() = {now, m_total_hashes};
+      return;
+    }
+    m_threads_autodetect.back().first = dt;
     m_threads_autodetect.back().second = dh;
     float hs = dh / (dt / (float)1000000000);
     MGINFO("Mining autodetection: " << m_threads_autodetect.size() << " threads: " << hs << " H/s");
@@ -249,15 +263,16 @@ namespace cryptonote
     // when we don't increase by at least 2%, stop, otherwise check next
     // if N and N+1 have mostly the same hash rate, we want to "lighter" one
     bool found = false;
+    uint32_t threads_total = m_threads_total;
     if (m_threads_autodetect.size() > 1)
     {
       int previdx = m_threads_autodetect.size() - 2;
       float previous_hs = m_threads_autodetect[previdx].second / (m_threads_autodetect[previdx].first / (float)1000000000);
       if (previous_hs > 0 && hs / previous_hs < AUTODETECT_GAIN_THRESHOLD)
       {
-        m_threads_total = m_threads_autodetect.size() - 1;
+        threads_total = m_threads_autodetect.size() - 1;
         m_threads_autodetect.clear();
-        MGINFO("Optimal number of threads seems to be " << m_threads_total);
+        MGINFO("Optimal number of threads seems to be " << threads_total);
         found = true;
       }
     }
@@ -266,19 +281,22 @@ namespace cryptonote
     {
       // setup one more thread
       m_threads_autodetect.push_back({now, m_total_hashes});
-      m_threads_total = m_threads_autodetect.size();
+      threads_total = m_threads_autodetect.size();
     }
 
-    // restart all threads
+    // restart mining workers without stopping the background mining controller
+    m_restart_threads = true;
+    while (m_threads_active > 0)
     {
-      CRITICAL_REGION_LOCAL(m_threads_lock);
-      m_stop = true;
-      while (m_threads_active > 0)
-        misc_utils::sleep_no_w(100);
-      m_threads.clear();
+      m_is_background_mining_started_cond.notify_all();
+      misc_utils::sleep_no_w(100);
     }
-    m_stop = false;
+    for (auto &thread : m_threads)
+      thread.join();
+    m_threads.clear();
+    m_threads_total = threads_total;
     m_thread_index = 0;
+    m_restart_threads = false;
     for(size_t i = 0; i != m_threads_total; i++)
       m_threads.push_back(boost::thread(m_attrs, boost::bind(&miner::worker_thread, this)));
   }
@@ -370,16 +388,6 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------------
   bool miner::start(const account_public_address& adr, size_t threads_count, bool do_background, bool ignore_battery)
   {
-    m_block_reward = 0;
-    m_mine_address = adr;
-    m_threads_total = static_cast<uint32_t>(threads_count);
-    if (threads_count == 0)
-    {
-      m_threads_autodetect.clear();
-      m_threads_autodetect.push_back({epee::misc_utils::get_ns_count(), m_total_hashes});
-      m_threads_total = 1;
-    }
-    m_starter_nonce = crypto::rand<uint32_t>();
     CRITICAL_REGION_LOCAL(m_threads_lock);
     if(is_mining())
     {
@@ -393,11 +401,22 @@ namespace cryptonote
       return false;
     }
 
+    m_block_reward = 0;
+    m_mine_address = adr;
+    m_threads_total = static_cast<uint32_t>(threads_count);
+    if (threads_count == 0)
+    {
+      m_threads_autodetect.clear();
+      m_threads_autodetect.push_back({epee::misc_utils::get_ns_count(), m_total_hashes});
+      m_threads_total = 1;
+    }
+    m_starter_nonce = crypto::rand<uint32_t>();
     request_block_template();//lets update block template
 
     m_stop = false;
     m_thread_index = 0;
     set_is_background_mining_enabled(do_background);
+    m_is_background_mining_started = false;
     set_ignore_battery(ignore_battery);
     
     for(size_t i = 0; i != m_threads_total; i++)
@@ -535,7 +554,7 @@ namespace cryptonote
     block b;
     slow_hash_allocate_state();
     ++m_threads_active;
-    while(!m_stop)
+    while(!m_stop && !m_restart_threads)
     {
       if(m_pausers_count)//anti split workaround
       {
@@ -550,10 +569,10 @@ namespace cryptonote
           MGINFO("background mining is enabled, but not started, waiting until start triggers");
           boost::unique_lock<boost::mutex> started_lock( m_is_background_mining_started_mutex );        
           m_is_background_mining_started_cond.wait( started_lock );
-          if( m_stop ) break;
+          if( m_stop || m_restart_threads ) break;
         }
         
-        if( m_stop ) continue;         
+        if( m_stop || m_restart_threads ) continue;
       }
 
       if(local_template_ver != m_template_no)
