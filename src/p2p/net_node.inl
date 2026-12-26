@@ -303,7 +303,9 @@ namespace nodetool
 
     network_zone& public_zone = m_network_zones[epee::net_utils::zone::public_];
     public_zone.m_config.m_support_flags = P2P_SUPPORT_FLAGS;
-    public_zone.m_config.m_peer_id = crypto::rand<uint64_t>();
+    do
+      public_zone.m_config.m_peer_id = crypto::rand<uint64_t>();
+    while (!public_zone.m_config.m_peer_id);
 
     CATCH_ENTRY_L0("node_server::init_config", false);
     return true;
@@ -1458,6 +1460,12 @@ namespace nodetool
       if(rsp.node_data.network_id != m_network_id)
       {
         LOG_WARNING_CC(context, "COMMAND_HANDSHAKE Failed, wrong network!  (" << rsp.node_data.network_id << "), closing connection.");
+        return;
+      }
+
+      if(!rsp.node_data.peer_id)
+      {
+        LOG_WARNING_CC(context, "COMMAND_HANDSHAKE Failed, zero peer ID");
         return;
       }
 
@@ -2778,6 +2786,13 @@ namespace nodetool
     if(context.handshake_complete())
     {
       LOG_WARNING_CC(context, "COMMAND_HANDSHAKE came, but connection already completed a handshake (double COMMAND_HANDSHAKE?)");
+      drop_connection(context);
+      return 1;
+    }
+
+    if(!arg.node_data.peer_id)
+    {
+      LOG_WARNING_CC(context, "COMMAND_HANDSHAKE with zero peer ID");
       drop_connection(context);
       return 1;
     }
