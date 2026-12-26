@@ -100,6 +100,18 @@ namespace socks
             }
         };
 
+        struct v5_userpass_initial
+        {
+            std::uint8_t version;
+            std::uint8_t n_methods;
+            std::uint8_t method;
+
+            static constexpr v5_userpass_initial make() noexcept
+            {
+                return {5, 1, v5_userpass_method};
+            }
+        };
+
         struct v5_response_initial
         {
             std::uint8_t version;
@@ -239,26 +251,37 @@ namespace socks
             return initial - out.size();
         }
 
-        std::array<std::uint16_t, 2> write_v5_initial(epee::span<std::uint8_t> out, const user_and_pass* userinfo)
+        template<typename T>
+        std::size_t write_v5_methods(epee::span<std::uint8_t> out, const T& header)
+        {
+            if (out.size() < sizeof(header))
+                return 0;
+            std::memcpy(out.data(), std::addressof(header), sizeof(header));
+            return sizeof(header);
+        }
+
+        std::array<std::uint16_t, 2> write_v5_initial(epee::span<std::uint8_t> out, const user_and_pass* userinfo, const bool require_userpass)
         {
             std::array<std::uint16_t, 2> sizes{{}};
 
             if (userinfo && (!userinfo->user.empty() || !userinfo->pass.empty()))
             {
-                const auto header = v5_auth_initial::make();
-                if (out.size() < sizeof(header))
+                const std::size_t header = require_userpass ?
+                    write_v5_methods(out, v5_userpass_initial::make()) : write_v5_methods(out, v5_auth_initial::make());
+                if (!header)
                     return sizes;
-                std::memcpy(out.data(), std::addressof(header), sizeof(header));
-                out.remove_prefix(sizeof(header));
+                out.remove_prefix(header);
 
                 const std::size_t auth = write_v5_userpass(out, *userinfo);
                 if (!auth)
                     return sizes;
                 out.remove_prefix(auth);
 
-                std::get<0>(sizes) = sizeof(header);
+                std::get<0>(sizes) = header;
                 std::get<1>(sizes) = auth;
             }
+            else if (require_userpass)
+                return sizes; // nothing to authenticate with
             else
             {
                 const auto header = v5_noauth_initial::make();
@@ -274,11 +297,11 @@ namespace socks
         }
 
         template<typename T>
-        std::array<std::uint16_t, 3> write_v5_address_connect(epee::span<std::uint8_t> out, const T& address, const user_and_pass* userinfo)
+        std::array<std::uint16_t, 3> write_v5_address_connect(epee::span<std::uint8_t> out, const T& address, const user_and_pass* userinfo, const bool require_userpass)
         {
             std::array<std::uint16_t, 3> sizes{{}};
 
-            const auto result = write_v5_initial(out, userinfo);
+            const auto result = write_v5_initial(out, userinfo, require_userpass);
             if (!std::get<0>(result))
                 return sizes;
 
@@ -295,13 +318,13 @@ namespace socks
             return sizes;
         }
 
-        std::array<std::uint16_t, 3> write_v5_domain_connect(epee::span<std::uint8_t> out, const std::uint16_t port, const boost::string_ref domain, const user_and_pass* userinfo)
+        std::array<std::uint16_t, 3> write_v5_domain_connect(epee::span<std::uint8_t> out, const std::uint16_t port, const boost::string_ref domain, const user_and_pass* userinfo, const bool require_userpass)
         {
             std::array<std::uint16_t, 3> sizes{{}};
             if (std::numeric_limits<std::uint8_t>::max() < domain.size())
                 return sizes;
 
-            const auto result = write_v5_initial(out, userinfo);
+            const auto result = write_v5_initial(out, userinfo, require_userpass);
             if (!std::get<0>(result))
                 return sizes;
 
@@ -379,6 +402,8 @@ namespace socks
                     return "Socks boost::async_write wrote fewer bytes than expected";
                 case socks::error::unexpected_version:
                     return "Socks server returned unexpected version in reply";
+                case socks::error::userpass_not_selected:
+                    return "Socks server did not select the required user/pass authentication";
 
                 default:
                     break;
@@ -529,6 +554,11 @@ namespace socks
                         self.done(socks::error::unexpected_version, self_);
                         return;
                     }
+                    if (self.require_userpass_ && header.method != v5_userpass_method)
+                    {
+                        self.done(socks::error::userpass_not_selected, self_);
+                        return;
+                    }
                     if (header.method != v5_noauth_method && header.method != v5_userpass_method)
                     {
                         self.done(socks::error::auth_failure, self_);
@@ -571,6 +601,7 @@ namespace socks
                             self.done(socks::error::auth_failure, self_);
                             return;
                         }
+                        self.sent_userpass_ = true;
                     }
                 }
 
@@ -669,7 +700,7 @@ namespace socks
 
 
     client::client(stream_type::socket&& proxy, socks::version ver)
-      : proxy_(std::move(proxy)), strand_(proxy_.get_executor()), buffer_size_{{}}, buffer_(), ver_(ver)
+      : proxy_(std::move(proxy)), strand_(proxy_.get_executor()), buffer_size_{{}}, buffer_(), ver_(ver), require_userpass_(false), sent_userpass_(false)
     {}
 
     client::~client() {}
@@ -686,7 +717,8 @@ namespace socks
             buffer_size_ = write_v5_address_connect(
                 buffer_,
                 v5_ipv4_connect::make(boost::endian::big_to_native(address.ip()), address.port()),
-                userinfo
+                userinfo,
+                require_userpass_
             );
             return std::get<0>(buffer_size_) != 0;
         default:
@@ -715,7 +747,7 @@ namespace socks
         if (socks_version() != version::v5)
             return false;
         buffer_size_ = write_v5_address_connect(
-            buffer_, v5_ipv6_connect::make(address.ip(), address.port()), userinfo
+            buffer_, v5_ipv6_connect::make(address.ip(), address.port()), userinfo, require_userpass_
         );
         return std::get<0>(buffer_size_) != 0;
     }
@@ -728,7 +760,7 @@ namespace socks
         case version::v4a_tor:
             break;
         case version::v5:
-            buffer_size_ = write_v5_domain_connect(buffer_, port, domain, userinfo);
+            buffer_size_ = write_v5_domain_connect(buffer_, port, domain, userinfo, require_userpass_);
             return std::get<0>(buffer_size_) != 0;
         default:
             return false;
