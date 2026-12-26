@@ -195,7 +195,7 @@ class MiningTest():
         assert balance >= prev_balance + (new_height - initial_height) * 600000000000
 
         if via_daemon:
-            res = daemon.start_mining('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', threads_count = 1, do_background_mining = True)
+            res = daemon.start_mining('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', threads_count = 0, do_background_mining = True)
         else:
             res = wallet.start_mining(threads_count = 1, do_background_mining = True)
         res_status = daemon.mining_status()
@@ -205,7 +205,13 @@ class MiningTest():
         assert res_status.is_background_mining_enabled == True
         assert res_status.block_reward >= 600000000000
 
-        # don't wait, might be a while if the machine is busy, which it probably is
+        if via_daemon:
+            # The idle timer is 30 seconds; autodetection must not stop a waiting worker at 10.
+            time.sleep(15)
+            res_status = daemon.mining_status()
+            assert res_status.active == True
+            assert res_status.threads_count == 1
+
         if via_daemon:
             res = daemon.stop_mining()
         else:
