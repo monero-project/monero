@@ -1240,6 +1240,38 @@ class TransferTest():
         except AssertionError:
             pass
 
+        # Fund three subaddresses separately so the last has the largest balance, the last two all in fractional outputs
+        wallet = Wallet(idx = 3)
+        wallet.create_wallet()
+        address = wallet.get_address().address
+        subaddresses = [wallet.create_address().address for _ in range(2)]
+        input_weight = wallet.estimate_tx_size_and_weight(2, 2).weight - wallet.estimate_tx_size_and_weight(1, 2).weight
+        fractional_threshold = daemon.get_fee_estimate().fees[0] * input_weight
+        amounts = [6 * fractional_threshold, fractional_threshold // 2, fractional_threshold // 2, fractional_threshold // 4]
+        other_amount = 15 * fractional_threshold // 16
+        self.wallet[0].transfer([{'address': address, 'amount': amounts[3]}])
+        daemon.generateblocks(dst1['address'], 10) # make this fractional output unrelated to the ordinary one
+        self.wallet[0].transfer([{'address': address, 'amount': amount} for amount in amounts[:3]])
+        self.wallet[0].transfer([{'address': subaddresses[0], 'amount': other_amount}])
+        self.wallet[0].transfer([{'address': subaddresses[1], 'amount': other_amount}] * 8)
+        daemon.generateblocks(dst1['address'], 11) # ensure unlocked
+        wallet.refresh()
+
+        # The ordinary output covers a payment on its own, and the next adds the two largest fractional outputs without the smallest
+        for count in [1, 3]:
+            dsts = [{'address': dst1['address'], 'amount': sum(amounts[:count])}]
+            res = wallet.transfer(dsts, priority = 1, subtract_fee_from_outputs = [0], do_not_relay = True)
+            assert len(res.spent_key_images.key_images) == count
+
+        # Use the first subaddress alone when it covers the payment, then the largest, then all for the whole balance
+        for amount, indices in [(sum(amounts), [0]), (sum(amounts) + 8 * other_amount, [0, 2]), (sum(amounts) + 9 * other_amount, [0, 1, 2])]:
+            outputs = wallet.incoming_transfers(subaddr_indices = indices).transfers
+            dsts = [{'address': dst1['address'], 'amount': amount}]
+            res = wallet.transfer(dsts, priority = 1, subtract_fee_from_outputs = [0], do_not_relay = True)
+            assert set(res.spent_key_images.key_images) == {output.key_image for output in outputs}
+            assert res.amount + res.fee == amount
+        wallet.close_wallet()
+
     def check_background_sync(self):
         daemon = Daemon()
 
