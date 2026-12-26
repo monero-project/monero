@@ -261,6 +261,7 @@ namespace nodetool
       std::string m_port_ipv6;
       cryptonote::levin::notify m_notifier;
       peerlist_manager m_peerlist;
+      epee::critical_section m_saved_anchors_lock;
       std::vector<anchor_peerlist_entry> m_saved_anchors;
       config m_config;
       net::socks::endpoint m_proxy_address;
@@ -427,7 +428,7 @@ namespace nodetool
 
     bool sanitize_peerlist(std::vector<peerlist_entry>& local_peerlist);
 
-    bool connections_maker();
+    bool connections_maker(epee::net_utils::zone zone);
     bool peer_sync_idle_maker(network_zone& zone);
     void schedule_anonymous_peer_sync(network_zone& zone);
     bool do_handshake_with_peer(peerid_type& pi, p2p_connection_context& context, bool just_take_peerlist = false);
@@ -455,7 +456,7 @@ namespace nodetool
     bool connect_to_seed(const network_zone& zone);
 
     template <class Container>
-    bool connect_to_peerlist(const Container& peers);
+    bool connect_to_peerlist(const Container& peers, epee::net_utils::zone zone);
 
     template <class Container>
     bool parse_peers_and_add_to_container(const boost::program_options::variables_map& vm, const command_line::arg_descriptor<std::vector<std::string> > & arg, Container& container);
@@ -473,7 +474,7 @@ namespace nodetool
     size_t get_outgoing_connections_count(network_zone&);
 
     bool check_connection_and_handshake_with_peer(const epee::net_utils::network_address& na, uint64_t last_seen_stamp);
-    bool gray_peerlist_housekeeping();
+    bool gray_peerlist_housekeeping(epee::net_utils::zone zone);
     bool check_incoming_connections();
 
     void kill() { ///< will be called e.g. from deinit()
