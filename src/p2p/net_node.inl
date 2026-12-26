@@ -1826,6 +1826,25 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
+  std::set<netgroup> node_server<t_payload_net_handler>::get_outgoing_netgroups(network_zone& zone, const uint32_t required_stripe)
+  {
+    // Incoming connections are free to make and would let anyone block netgroups, and so are ping-backs.
+    std::set<netgroup> netgroups;
+    zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
+    {
+      if (cntxt.m_is_income || cntxt.is_ping)
+        return true;
+      if (required_stripe != 0 && cntxt.m_pruning_seed != 0 && required_stripe != tools::get_pruning_stripe(cntxt.m_pruning_seed))
+        return true;
+      const boost::optional<netgroup> group = get_netgroup(cntxt.m_remote_address);
+      if (group)
+        netgroups.insert(*group);
+      return true;
+    });
+    return netgroups;
+  }
+  //-----------------------------------------------------------------------------------
+  template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::make_new_connection_from_anchor_peerlist(network_zone& zone)
   {
     while (!zone.m_saved_anchors.empty()) {
@@ -1839,6 +1858,12 @@ namespace nodetool
 
       if(is_peer_used(pe)) {
         _note("Peer is used");
+        continue;
+      }
+
+      const boost::optional<netgroup> group = get_netgroup(pe.adr);
+      if (group && get_outgoing_netgroups(zone, 0).count(*group)) {
+        _note("Netgroup is used");
         continue;
       }
 
@@ -1922,75 +1947,40 @@ namespace nodetool
 
       const uint32_t next_needed_pruning_stripe = m_payload_handler.get_next_needed_pruning_stripe().second;
 
-      // Build a list of all distinct IPv4 /16 and IPv6 /32 netgroups we are connected to right now; to catch
-      // any connection changes, re-build the list for every outer try loop pass
-      std::set<netgroup> connected_netgroups;
-      const bool is_public_zone = &zone == &m_network_zones.at(epee::net_utils::zone::public_);
-      if (is_public_zone)
+      // Take at most 1 candidate from each netgroup we are not connected to, the FIRST one seen in a random
+      // order, and care about stripes if pruning
+      std::vector<size_t> shuffled_indexes(peers.size());
+      std::iota(shuffled_indexes.begin(), shuffled_indexes.end(), 0);
+      std::shuffle(shuffled_indexes.begin(), shuffled_indexes.end(), crypto::random_device{});
+
+      const auto get_candidates = [&](std::set<netgroup> netgroups)
       {
-        zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
+        std::vector<peerlist_entry> filtered;
+        for (size_t index : shuffled_indexes)
         {
-          const boost::optional<netgroup> group = get_netgroup(cntxt.m_remote_address);
-          if (group)
-            connected_netgroups.insert(*group);
-          return true;
-        });
-      }
-
-      std::vector<peerlist_entry> subnet_peers;
-      std::vector<peerlist_entry> filtered;
-
-      // Inner try loop: Find candidates first with subnet deduplication, if none found again without.
-      // Finding none happens if all candidates are from subnets we are already connected to and/or
-      // they don't offer the needed stripe when pruning. Only actually loop and deduplicate if we are
-      // in the public zone because private zones don't have subnets.
-      for (int step = 0; step < 2; ++step)
-      {
-        if ((step == 1) && !is_public_zone)
-          break;
-
-        const bool try_subnet_dedup = step == 0 && is_public_zone;
-        const std::vector<peerlist_entry> &candidate_peers = try_subnet_dedup ? subnet_peers : peers;
-        if (try_subnet_dedup)
-        {
-          // Deduplicate subnets using 2 steps
-
-          // Step 1: Prepare to access the peers in a random order
-          std::vector<size_t> shuffled_indexes(peers.size());
-          std::iota(shuffled_indexes.begin(), shuffled_indexes.end(), 0);
-          std::shuffle(shuffled_indexes.begin(), shuffled_indexes.end(), crypto::random_device{});
-
-          // Step 2: Deduplicate by only taking 1 candidate from each netgroup that occurs, the FIRST
-          // candidate seen from each netgroup within the now random order
-          std::set<netgroup> netgroups = connected_netgroups;
-          for (size_t index : shuffled_indexes)
-          {
-            const peerlist_entry &peer = peers.at(index);
-            const boost::optional<netgroup> group = get_netgroup(peer.adr);
-            if (!group || netgroups.insert(*group).second)
-              subnet_peers.push_back(peer);
-          }
-
-          const size_t subnet_peers_size = subnet_peers.size();
-          MDEBUG("Looking at " << subnet_peers_size << " subnet-deduplicated peers out of " << peers_size
-            << ", i.e. dropping " << (peers_size - subnet_peers_size));
-        } // deduplicate
-        // else, for step 1 / second pass of inner try loop, take all peers from all subnets
-
-        // Take all candidates and care about stripes if pruning
-        for (const peerlist_entry &peer : candidate_peers) {
+          const peerlist_entry &peer = peers.at(index);
           if (tried_addresses.count(peer.adr) || is_addr_recently_failed(peer.adr))
             // Already tried or recently failed, not a possible candidate
             continue;
 
-          if (next_needed_pruning_stripe == 0 || peer.pruning_seed == 0 || next_needed_pruning_stripe == tools::get_pruning_stripe(peer.pruning_seed))
-            filtered.push_back(peer);
-          // else wrong stripe, skip
-        }
+          if (next_needed_pruning_stripe != 0 && peer.pruning_seed != 0 && next_needed_pruning_stripe != tools::get_pruning_stripe(peer.pruning_seed))
+            // Wrong stripe, skip
+            continue;
 
-        if (!filtered.empty())
-          break;
-      } // inner try loop
+          const boost::optional<netgroup> group = get_netgroup(peer.adr);
+          if (!group || netgroups.insert(*group).second)
+            filtered.push_back(peer);
+        }
+        return filtered;
+      };
+
+      std::vector<peerlist_entry> filtered = get_candidates(get_outgoing_netgroups(zone, 0));
+      // only when nothing else is left, a peer without the stripe we need does not hold its netgroup
+      // against one that has it: peers report their own seed and can change it
+      if (filtered.empty() && next_needed_pruning_stripe != 0)
+        filtered = get_candidates(get_outgoing_netgroups(zone, next_needed_pruning_stripe));
+
+      MDEBUG("Looking at " << filtered.size() << " netgroup-deduplicated candidates out of " << peers_size);
 
       if (filtered.empty())
       {
@@ -2061,12 +2051,13 @@ namespace nodetool
   }
   //-----------------------------------------------------------------------------------
   template<class t_payload_net_handler>
-  bool node_server<t_payload_net_handler>::connect_to_seed(const network_zone& zone)
+  bool node_server<t_payload_net_handler>::connect_to_seed(network_zone& zone)
   {
     const auto& seeds = zone.m_seed_nodes;
-    if (seeds.empty())
+    if (seeds.empty() || (std::chrono::steady_clock::now() < zone.m_next_seed_poll && get_outgoing_connections_count(zone) != 0))
       return true;
 
+    MINFO("Requesting peer list from seeds");
     bool already_connected = false;
     size_t index = crypto::rand_idx(seeds.size());
     for (size_t tried = 0; tried < seeds.size(); ++tried)
@@ -2079,7 +2070,10 @@ namespace nodetool
       if (is_peer_used(peer))
         already_connected = true;
       else if (is_remote_host_allowed(peer.adr) && !is_addr_recently_failed(peer.adr, P2P_FAILED_SEED_ADDR_FORGET_SECONDS) && try_to_connect_and_handshake_with_new_peer(peer.adr, true))
+      {
+        zone.m_next_seed_poll = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         return true;
+      }
 
       if (++index == seeds.size())
         index = 0;
@@ -2148,7 +2142,6 @@ namespace nodetool
 
       if (start_conn_count == get_outgoing_connections_count(zone.second) && start_conn_count < zone.second.m_config.m_net_config.max_out_connection_count)
       {
-        MINFO("Failed to connect to any, trying seeds");
         if (!connect_to_seed(zone.second))
           continue;
       }
