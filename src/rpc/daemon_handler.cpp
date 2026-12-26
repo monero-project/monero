@@ -142,11 +142,19 @@ namespace rpc
   void DaemonHandler::handle(const GetBlocksFast::Request& req, GetBlocksFast::Response& res)
   {
     std::vector<std::pair<std::pair<blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, blobdata> > > > blocks;
+    std::vector<std::vector<std::vector<uint64_t>>> output_indices;
 
-    if(!m_core.find_blockchain_supplement(req.start_height, req.block_ids, blocks, res.current_height, res.top_block_hash, res.start_height, req.prune, true, false, COMMAND_RPC_GET_BLOCKS_FAST_MAX_BLOCK_COUNT, COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT))
+    if(!m_core.find_blockchain_supplement(req.start_height, req.block_ids, blocks, res.current_height, res.top_block_hash, res.start_height, req.prune, false, false, COMMAND_RPC_GET_BLOCKS_FAST_MAX_BLOCK_COUNT, COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT, &output_indices))
     {
       res.status = Message::STATUS_FAILED;
       res.error_details = "core::find_blockchain_supplement() returned false";
+      return;
+    }
+
+    if (output_indices.size() != blocks.size())
+    {
+      res.status = Message::STATUS_FAILED;
+      res.error_details = "incorrect number of blocks with output indices";
       return;
     }
 
@@ -178,21 +186,15 @@ namespace rpc
           return;
       }
 
-      cryptonote::rpc::block_output_indices& indices = res.output_indices[block_count];
-
-      // miner tx output indices
+      if (output_indices[block_count].size() != 1 + it->second.size())
       {
-        cryptonote::rpc::tx_output_indices tx_indices;
-        if (!m_core.get_tx_outputs_gindexs(get_transaction_hash(bwt.block.miner_tx), tx_indices))
-        {
-          res.status = Message::STATUS_FAILED;
-          res.error_details = "core::get_tx_outputs_gindexs() returned false";
-          return;
-        }
-        indices.push_back(std::move(tx_indices));
+        res.blocks.clear();
+        res.output_indices.clear();
+        res.status = Message::STATUS_FAILED;
+        res.error_details = "incorrect number of transactions with output indices for block";
+        return;
       }
 
-      auto hash_it = bwt.block.tx_hashes.begin();
       bwt.transactions.reserve(it->second.size());
       for (const auto& blob : it->second)
       {
@@ -210,18 +212,9 @@ namespace rpc
           res.error_details = "failed retrieving a requested transaction";
           return;
         }
-
-        cryptonote::rpc::tx_output_indices tx_indices;
-        if (!m_core.get_tx_outputs_gindexs(*hash_it, tx_indices))
-        {
-          res.status = Message::STATUS_FAILED;
-          res.error_details = "core::get_tx_outputs_gindexs() returned false";
-          return;
-        }
-
-        indices.push_back(std::move(tx_indices));
-        ++hash_it;
       }
+
+      res.output_indices[block_count] = std::move(output_indices[block_count]);
 
       it++;
       block_count++;
