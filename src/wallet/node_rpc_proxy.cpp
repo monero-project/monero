@@ -61,6 +61,7 @@ NodeRPCProxy::NodeRPCProxy(epee::net_utils::http::abstract_http_client &http_cli
 
 void NodeRPCProxy::invalidate()
 {
+  const boost::lock_guard<boost::recursive_mutex> cache_lock{m_daemon_rpc_mutex};
   m_height = 0;
   for (size_t n = 0; n < 256; ++n)
     m_earliest_height[n] = 0;
@@ -228,6 +229,7 @@ boost::optional<std::string> NodeRPCProxy::get_earliest_height(uint8_t version, 
 
 boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate_2021_scaling(uint64_t grace_blocks, std::vector<uint64_t> &fees)
 {
+  const boost::lock_guard<boost::recursive_mutex> cache_lock{m_daemon_rpc_mutex};
   uint64_t height;
 
   boost::optional<std::string> result = get_height(height);
@@ -271,6 +273,7 @@ boost::optional<std::string> NodeRPCProxy::get_dynamic_base_fee_estimate(uint64_
 
 boost::optional<std::string> NodeRPCProxy::get_fee_quantization_mask(uint64_t &fee_quantization_mask)
 {
+  const boost::lock_guard<boost::recursive_mutex> cache_lock{m_daemon_rpc_mutex};
   uint64_t height;
 
   boost::optional<std::string> result = get_height(height);
