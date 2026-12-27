@@ -27,6 +27,7 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+#include <cstddef>
 #include <string.h>
 #include <thread>
 #include <boost/asio/ip/address_v6.hpp>
@@ -326,13 +327,58 @@ bool is_ssl(const unsigned char *data, size_t len)
   return false;
 }
 
+namespace
+{
+  bool is_base32(const boost::string_ref label) noexcept
+  {
+    for (const char value : label)
+    {
+      if (!(('a' <= value && value <= 'z') || ('2' <= value && value <= '7')))
+        return false;
+    }
+    return true;
+  }
+
+  /*! A Tor v3 label is the service's ed25519 key and an I2P Base32 label is the SHA-256 of
+      the destination, so the transport authenticates the peer when the proxy in use serves
+      that network. The host string is all this function sees, so it cannot tell which network
+      the proxy reaches: a `.b32.i2p` name paired with a Tor proxy, or the other way round,
+      authenticates nothing, which is one reason `docs/ANONYMITY_NETWORKS.md` advises against
+      that pair.
+
+      A human readable I2P name is resolved through the router's address book, and a legacy
+      16 character onion label is not a key, so neither binds the name to a destination.
+
+      The comparison is case sensitive because `host` is handed to the proxy as written, and
+      an I2P SOCKS proxy only recognises a lower case `.i2p`. An upper case name would be
+      forwarded upstream instead of opening an I2P stream, so it authenticates nothing. */
+  bool is_self_authenticating_host(const boost::string_ref host) noexcept
+  {
+    static constexpr const char onion_tld[] = ".onion";
+    static constexpr const char i2p_b32_tld[] = ".b32.i2p";
+    static constexpr const std::size_t tor_v3_length = 56;
+    static constexpr const std::size_t i2p_b32_length = 52;
+
+    if (host.ends_with(onion_tld))
+    {
+      const boost::string_ref label = host.substr(0, host.size() - (sizeof(onion_tld) - 1));
+      return label.size() == tor_v3_length && is_base32(label);
+    }
+    if (host.ends_with(i2p_b32_tld))
+    {
+      const boost::string_ref label = host.substr(0, host.size() - (sizeof(i2p_b32_tld) - 1));
+      return label.size() == i2p_b32_length && is_base32(label);
+    }
+    return false;
+  }
+}
+
 bool ssl_options_t::has_strong_verification(boost::string_ref host) const noexcept
 {
-  // onion and i2p addresses contain information about the server cert
-  // which both authenticates and encrypts
+  // a tor v3 or i2p base32 address names the server's own key, so a proxy serving that
+  // network both authenticates and encrypts
   // an IPv6 scope ID is removed before the address is sent to the proxy
-  if (host.find('%') == boost::string_ref::npos &&
-      (host.ends_with(".onion") || host.ends_with(".i2p")))
+  if (host.find('%') == boost::string_ref::npos && is_self_authenticating_host(host))
     return true;
   switch (verification)
   {

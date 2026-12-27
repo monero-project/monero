@@ -61,12 +61,21 @@ class WalletTest():
         print('Testing daemon URLs with a proxy')
         wallet = Wallet()
         wallet.auto_refresh(False)
+
+        # only a tor v3 label and an i2p base32 label name the server's own key
+        v3_onion = 'vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion'
+        b32_i2p = 'vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopn.b32.i2p'
+
         try:
-            wallet.set_daemon('https://example.onion', proxy = '127.0.0.1:9050')
-            wallet.set_daemon('http://example.i2p', proxy = '127.0.0.1:9050')
-            wallet.set_daemon('https://example.onion:443', proxy = '127.0.0.1:9050')
+            wallet.set_daemon('https://' + v3_onion, proxy = '127.0.0.1:9050')
+            wallet.set_daemon('http://' + b32_i2p, proxy = '127.0.0.1:9050')
+            wallet.set_daemon('https://' + v3_onion + ':443', proxy = '127.0.0.1:9050')
 
             for address, proxy in (('https://example.org', '127.0.0.1:9050'),
+                                   ('https://example.onion', '127.0.0.1:9050'),
+                                   ('https://example.onion:443', '127.0.0.1:9050'),
+                                   ('http://example.i2p', '127.0.0.1:9050'),
+                                   ('http://' + b32_i2p + '.i2p', '127.0.0.1:9050'),
                                    ('https://example.org/foo.onion:443', '127.0.0.1:9050'),
                                    ('http://[::1%1.onion]', 'socks5://127.0.0.1:9050'),
                                    ('http://[::1%1.i2p]', 'socks5://127.0.0.1:9050')):

@@ -36,12 +36,17 @@ incorrectly change the specification of the hostname.
 > so in this example the file would contain:
 > `proxy=socks5://username:password@192.168.0.10:1080`.
 
-The CLI and RPC wallets currently reject hosts that do **NOT** end in`.onion`
-or `.i2p` **unless** `--daemon-ssl-ca-certificates`,
-`--daemon-ssl-allow-any-cert`, or `--daemon-ssl-allowed-fingerprints` is used.
-If an onion or i2p address is used, the hostname contains the certificate
-verification, providing decent security against man-in-the-middle (MitM)
-attacks. The two `--daemon-ssl-*` options support specifying exact
+The CLI and RPC wallets currently reject hosts that are **NOT** a Tor v3
+`.onion` address (a 56 character lower case base32 label) or an I2P Base32
+`.b32.i2p` address (a 52 character lower case base32 label) **unless**
+`--daemon-ssl-ca-certificates`, `--daemon-ssl-allow-any-cert`, or
+`--daemon-ssl-allowed-fingerprints` is used. Those two labels are the service's
+own key, so the hostname contains the certificate verification, providing
+decent security against man-in-the-middle (MitM) attacks, provided the proxy in
+use serves that network. Any other `.onion` or `.i2p` host carries no key: a
+human readable `.i2p` name, for one, is resolved through the router's address
+book, so the name is bound to a destination by something the wallet does not
+authenticate. The two `--daemon-ssl-*` options support specifying exact
 certificates, also preventing MitM attacks.
 
 > Perhaps the wallets should be relaxed to allow system-CA checks, but for now
