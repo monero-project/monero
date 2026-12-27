@@ -1154,6 +1154,73 @@ class TransferTest():
         receiver_wallet.refresh()
         diff_transfers(receiver_wallet.get_transfers(), res)
 
+        print('Checking background sync keeps an incoming tx scanned above the wallet height')
+        restore_wallet(receiver_wallet, seeds[1], height)
+        receiver_wallet.scan_tx([txid])
+        assert receiver_wallet.get_height().height < height + 1
+        assert receiver_wallet.get_balance().balance == amount
+        assert len([x for x in receiver_wallet.get_transfers()['in'] if x.txid == txid]) == 1
+        receiver_wallet.setup_background_sync(background_sync_type = receiver_wallet.background_sync_options.reuse_password)
+        receiver_wallet.start_background_sync()
+        receiver_wallet.refresh()
+        assert receiver_wallet.get_height().height == height + 1
+        assert receiver_wallet.get_balance().balance == amount
+        receiver_wallet.stop_background_sync(wallet_password = '', seed = seeds[1])
+        assert receiver_wallet.get_balance().balance == amount
+        assert len([x for x in receiver_wallet.get_transfers()['in'] if x.txid == txid]) == 1
+
+        print('Checking a separately opened background wallet after scan_tx')
+        restore_wallet(receiver_wallet, seeds[1], height, filename = 'scan-tx-background', password = 'pw')
+        receiver_wallet.setup_background_sync(background_sync_type = receiver_wallet.background_sync_options.custom_password, wallet_password = 'pw', background_cache_password = 'bg')
+        receiver_wallet.scan_tx([txid])
+        receiver_wallet.start_background_sync()
+        receiver_wallet.store()
+        receiver_wallet.close_wallet()
+        receiver_wallet.open_wallet('scan-tx-background.background', password = 'bg')
+        receiver_wallet.refresh()
+        receiver_wallet.close_wallet()
+        receiver_wallet.open_wallet('scan-tx-background', password = 'pw')
+        received = receiver_wallet.get_transfers()['in']
+        scanned = [x for x in received if x.txid == txid]
+        assert len(scanned) == 1 and scanned[0].amount == amount
+        assert len([x for x in received if x.txid == miner_txid]) == 1
+
+        print('Checking reverse-order scan_tx below restore height across background sync')
+        earlier_tx = next(x for x in res['in'] if x.height < height and x.txid != txid and x.amount > 0)
+        restore_wallet(receiver_wallet, seeds[1], height + 1)
+        receiver_wallet.scan_tx([txid])
+        receiver_wallet.scan_tx([earlier_tx.txid])
+        expected = {txid: (amount, height), earlier_tx.txid: (earlier_tx.amount, earlier_tx.height)}
+        scanned = [x for x in receiver_wallet.get_transfers()['in'] if x.txid in expected]
+        assert len(scanned) == 2
+        assert {x.txid: (x.amount, x.height) for x in scanned} == expected
+        scanned_balance = receiver_wallet.get_balance().balance
+        assert scanned_balance == amount + earlier_tx.amount
+        receiver_wallet.setup_background_sync(background_sync_type = receiver_wallet.background_sync_options.reuse_password)
+        receiver_wallet.start_background_sync()
+        receiver_wallet.refresh()
+        receiver_wallet.stop_background_sync(wallet_password = '', seed = seeds[1])
+        assert receiver_wallet.get_balance().balance == scanned_balance
+        scanned = [x for x in receiver_wallet.get_transfers()['in'] if x.txid in expected]
+        assert len(scanned) == 2
+        assert {x.txid: (x.amount, x.height) for x in scanned} == expected
+
+        print('Checking a scanned tx below restore height across wallet reopen and background sync')
+        restore_wallet(receiver_wallet, seeds[1], height + 1, filename = 'scan-tx-reopen')
+        receiver_wallet.scan_tx([txid])
+        assert receiver_wallet.get_balance().balance == amount
+        receiver_wallet.store()
+        receiver_wallet.close_wallet()
+        receiver_wallet.open_wallet('scan-tx-reopen')
+        assert receiver_wallet.get_balance().balance == amount
+        receiver_wallet.setup_background_sync(background_sync_type = receiver_wallet.background_sync_options.reuse_password)
+        receiver_wallet.start_background_sync()
+        receiver_wallet.refresh()
+        receiver_wallet.stop_background_sync(wallet_password = '', seed = seeds[1])
+        assert receiver_wallet.get_balance().balance == amount
+        reopened = [x for x in receiver_wallet.get_transfers()['in'] if x.txid == txid]
+        assert len(reopened) == 1 and reopened[0].amount == amount
+
         print('Sanity check against incoming wallet restored at height 0')
         restore_wallet(receiver_wallet, seeds[1], 0)
         receiver_wallet.refresh()
