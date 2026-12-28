@@ -237,6 +237,8 @@ public:
 
   uint64_t get_block_timestamp(const uint64_t& height) const override;
 
+  std::vector<uint64_t> get_block_timestamps(uint64_t start_height, size_t count) const override;
+
   uint64_t get_top_block_timestamp() const override;
 
   size_t get_block_weight(const uint64_t& height) const override;

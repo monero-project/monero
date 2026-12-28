@@ -493,6 +493,8 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
   this->get_filenames();
   this->init_hard_fork();
 
+  EXPECT_TRUE(this->m_db->get_block_timestamps(0, 0).empty());
+
   db_wtxn_guard guard(this->m_db);
 
   std::unordered_map<uint64_t, rct::key> transparent_amount_commitments1;
@@ -511,6 +513,11 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
   ASSERT_EQ(t_diffs[1] - t_diffs[0], this->m_db->get_block_difficulty(1));
 
   ASSERT_HASH_EQ(get_block_hash(this->m_blocks[0].first), this->m_db->get_block_hash_from_height(0));
+
+  const std::vector<uint64_t> timestamps{this->m_blocks[0].first.timestamp, this->m_blocks[1].first.timestamp};
+  EXPECT_EQ(timestamps, this->m_db->get_block_timestamps(0, 2));
+  EXPECT_EQ(std::vector<uint64_t>{timestamps.back()}, this->m_db->get_block_timestamps(1, 1));
+  EXPECT_THROW(this->m_db->get_block_timestamps(1, 2), BLOCK_DNE);
 
   std::vector<block> blks;
   ASSERT_NO_THROW(blks = this->m_db->get_blocks_range(0, 1));
