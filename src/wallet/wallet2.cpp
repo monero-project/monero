@@ -5890,8 +5890,8 @@ void wallet2::prepare_generate(const std::string& wallet_)
 {
   // check for existing files before touching any state, so a failed generate
   // doesn't leave this object bound to (and later storing over) another wallet
-  std::string keys_file, wallet_file, mms_file;
-  do_prepare_file_names(wallet_, keys_file, wallet_file, mms_file);
+  std::string keys_file, wallet_file;
+  do_prepare_file_names(wallet_, keys_file, wallet_file);
 
   if (!wallet_.empty())
   {
@@ -5903,7 +5903,6 @@ void wallet2::prepare_generate(const std::string& wallet_)
   clear();
   m_keys_file = std::move(keys_file);
   m_wallet_file = std::move(wallet_file);
-  m_mms_file = std::move(mms_file);
 }
 
 void wallet2::finish_generate(const std::string& wallet_, bool watch_only, const epee::wipeable_string& password, bool create_address_file)
