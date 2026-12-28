@@ -330,7 +330,7 @@ plot 'stats.csv' index "DATA" using (timecolumn(1,"%Y-%m-%d")):4 with lines, '' 
         io = tx.vin.size();
         if (io < minins)
           minins = io;
-        else if (io > maxins)
+        if (io > maxins)
           maxins = io;
         totins += io;
       }
@@ -340,7 +340,7 @@ plot 'stats.csv' index "DATA" using (timecolumn(1,"%Y-%m-%d")):4 with lines, '' 
         io = tx_in_to_key.key_offsets.size();
         if (io < minrings)
           minrings = io;
-        else if (io > maxrings)
+        if (io > maxrings)
           maxrings = io;
         totrings += io;
       }
@@ -348,7 +348,7 @@ plot 'stats.csv' index "DATA" using (timecolumn(1,"%Y-%m-%d")):4 with lines, '' 
         io = tx.vout.size();
         if (io < minouts)
           minouts = io;
-        else if (io > maxouts)
+        if (io > maxouts)
           maxouts = io;
         totouts += io;
       }
