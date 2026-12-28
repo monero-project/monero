@@ -565,7 +565,7 @@ inline int lmdb_txn_renew(MDB_txn *txn)
 {
   int res = mdb_txn_renew(txn);
   if (res == MDB_MAP_RESIZED) {
-    lmdb_resized(mdb_txn_env(txn), 0);
+    lmdb_resized(mdb_txn_env(txn), 1);
     res = mdb_txn_renew(txn);
   }
   return res;
