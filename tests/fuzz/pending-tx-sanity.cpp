@@ -28,7 +28,7 @@
 
 // Fuzzes the wallet's pending-tx sanity checks (pending_tx_validation.cpp): these guard
 // unsigned/pending tx sets handed to a wallet by an untrusted coordinator (exported
-// unsigned-tx files, MMS, multisig), so the wallet2::pending_tx /
+// unsigned-tx files or multisig transactions), so the wallet2::pending_tx /
 // tx_construction_data structures are built from attacker-controlled bytes and pushed
 // through sanity_check_pending_tx(), check_consistent_ins_outs() and
 // sanity_check_tx_construction_data().
