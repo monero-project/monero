@@ -468,6 +468,22 @@ TYPED_TEST(BlockchainDBTest, AddBlock)
 
   ASSERT_TRUE(compare_blocks(this->m_blocks[0].first, b));
 
+  uint64_t unified_id = 0;
+  auto check_outputs = [&](const transaction &tx) {
+    const auto hash = get_transaction_hash(tx);
+    for (size_t i = 0; i < tx.vout.size(); ++i)
+    {
+      const auto output = this->m_db->get_output_tx_and_index_from_unified(unified_id++);
+      EXPECT_EQ(hash, output.first);
+      EXPECT_EQ(i, output.second);
+    }
+  };
+  check_outputs(this->m_blocks[0].first.miner_tx);
+  for (const auto &tx : this->m_txs[0])
+    check_outputs(tx.first);
+  check_outputs(this->m_blocks[1].first.miner_tx);
+  EXPECT_EQ(unified_id, this->m_db->total_outputs());
+
   // assert that we can't add the same block twice
   ASSERT_THROW(this->m_db->add_block(this->m_blocks[0], t_sizes[0], t_sizes[0], t_diffs[0], t_coins[0], this->m_txs[0], transparent_amount_commitments1), TX_EXISTS);
 

@@ -398,6 +398,13 @@ class KEY_IMAGE_EXISTS : public DB_EXCEPTION
  */
 class BlockchainDB
 {
+protected:
+  struct output_position
+  {
+    uint64_t height;
+    uint64_t unified_id;
+  };
+
 private:
   /*********************************************************************
    * private virtual members
@@ -486,11 +493,7 @@ private:
    * @brief store an output
    *
    * The subclass implementing this will add the output data passed to its
-   * backing store in a suitable manner.  In addition, the subclass is responsible
-   * for keeping track of the global output count in some manner, so that
-   * outputs may be indexed by the order in which they were created.  In the
-   * future, this tracking (of the number, at least) should be moved to
-   * this class, as it is necessary and the same among all BlockchainDB.
+   * backing store. The caller assigns consecutive unified IDs in block order.
    *
    * It returns an amount output index, which is the index of the output
    * for its specified amount.
@@ -501,6 +504,7 @@ private:
    * If any of this cannot be done, the subclass should throw the corresponding
    * subclass of DB_EXCEPTION
    *
+   * @param position block height and unified ID of this output
    * @param tx_hash hash of the transaction the output was created by
    * @param tx_output the output
    * @param local_index index of the output in its transaction
@@ -508,7 +512,7 @@ private:
    * @param commitment the rct commitment to the output amount
    * @return amount output index
    */
-  virtual uint64_t add_output(const crypto::hash& tx_hash, const tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) = 0;
+  virtual uint64_t add_output(const output_position &position, const crypto::hash& tx_hash, const tx_out& tx_output, const uint64_t& local_index, const uint64_t unlock_time, const rct::key *commitment) = 0;
 
   /**
    * @brief store amount output indices for a tx's outputs
@@ -718,6 +722,7 @@ protected:
    * This function is called by add_transactions() for each transaction to be
    * added.
    *
+   * @param position block height and next unified output ID
    * @param blk_hash hash of the block which has the transaction
    * @param tx the transaction to add
    * @param blob for `tx`
@@ -725,7 +730,7 @@ protected:
    * @param tx_hash_ptr the hash of the transaction, if already calculated
    * @param tx_prunable_hash_ptr the hash of the prunable part of the transaction, if already calculated
    */
-  void add_transaction(const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments, const crypto::hash* tx_hash_ptr = NULL, const crypto::hash* tx_prunable_hash_ptr = NULL);
+  void add_transaction(output_position &position, const crypto::hash& blk_hash, const transaction& tx, epee::span<const std::uint8_t> blob, const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments, const crypto::hash* tx_hash_ptr = NULL, const crypto::hash* tx_prunable_hash_ptr = NULL);
 
   /**
    * @brief advance the FCMP++ curve tree as the provided block_idx enters the chain. This handles

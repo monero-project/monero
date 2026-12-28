@@ -412,7 +412,8 @@ private:
 
   void remove_transaction_data(const crypto::hash& tx_hash, const transaction& tx) override;
 
-  uint64_t add_output(const crypto::hash& tx_hash,
+  uint64_t add_output(const output_position &position,
+      const crypto::hash& tx_hash,
       const tx_out& tx_output,
       const uint64_t& local_index,
       const uint64_t unlock_time,

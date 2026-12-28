@@ -1080,7 +1080,8 @@ void BlockchainLMDB::remove_transaction_data(const crypto::hash& tx_hash, const 
       throw1(DB_ERROR("Failed to add removal of tx index to db transaction"));
 }
 
-uint64_t BlockchainLMDB::add_output(const crypto::hash& tx_hash,
+uint64_t BlockchainLMDB::add_output(const output_position &position,
+    const crypto::hash& tx_hash,
     const tx_out& tx_output,
     const uint64_t& local_index,
     const uint64_t unlock_time,
@@ -1089,8 +1090,6 @@ uint64_t BlockchainLMDB::add_output(const crypto::hash& tx_hash,
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
   mdb_txn_cursors *m_cursors = &m_wcursors;
-  uint64_t m_height = height();
-  uint64_t m_num_outputs = total_outputs();
 
   int result = 0;
 
@@ -1103,7 +1102,7 @@ uint64_t BlockchainLMDB::add_output(const crypto::hash& tx_hash,
   if (tx_output.amount == 0 && !commitment)
     throw0(DB_ERROR("RCT output without commitment"));
 
-  outtx ot = {m_num_outputs, tx_hash, local_index};
+  outtx ot = {position.unified_id, tx_hash, local_index};
   MDB_val_set(vot, ot);
 
   result = mdb_cursor_put(m_cur_output_txs, (MDB_val *)&zerokval, &vot, MDB_APPENDDUP);
@@ -1126,10 +1125,10 @@ uint64_t BlockchainLMDB::add_output(const crypto::hash& tx_hash,
     throw0(DB_ERROR(lmdb_error("Failed to get output amount in db transaction: ", result).c_str()));
   else
     ok.amount_index = 0;
-  ok.unified_id = m_num_outputs;
+  ok.unified_id = position.unified_id;
   ok.data.pubkey = output_public_key;
   ok.data.unlock_time = unlock_time;
-  ok.data.height = m_height;
+  ok.data.height = position.height;
   if (tx_output.amount == 0)
   {
     ok.data.commitment = *commitment;
@@ -6074,8 +6073,9 @@ void BlockchainLMDB::migrate_0_1()
         throw0(DB_ERROR("Failed to parse block from blob retrieved from the db"));
 
       const auto miner_blob = tx_to_blob(b.miner_tx);
+      output_position position{this->height(), total_outputs()};
       // Empty transparent amount commitments is ok bc only needed for v2 txs, which v0 dbs can't have
-      add_transaction(null_hash, b.miner_tx, epee::strspan<std::uint8_t>(miner_blob), {});
+      add_transaction(position, null_hash, b.miner_tx, epee::strspan<std::uint8_t>(miner_blob), {});
       for (unsigned int j = 0; j<b.tx_hashes.size(); j++) {
         transaction tx;
         hk.mv_data = &b.tx_hashes[j];
@@ -6085,7 +6085,7 @@ void BlockchainLMDB::migrate_0_1()
         bd = {reinterpret_cast<char*>(v.mv_data), v.mv_size};
         if (!parse_and_validate_tx_from_blob(bd, tx))
           throw0(DB_ERROR("Failed to parse tx from blob retrieved from the db"));
-        add_transaction(null_hash, std::move(tx), epee::strspan<std::uint8_t>(bd), {}, &b.tx_hashes[j]);
+        add_transaction(position, null_hash, std::move(tx), epee::strspan<std::uint8_t>(bd), {}, &b.tx_hashes[j]);
         result = mdb_cursor_del(c_txs, 0);
         if (result)
           throw0(DB_ERROR(lmdb_error("Failed to get record from txs: ", result).c_str()));
