@@ -85,6 +85,7 @@ class TransferTest():
         self.check_rescan()
         self.check_is_key_image_spent()
         self.check_multiple_submissions()
+        self.check_relay_frozen()
         self.check_scan_tx()
         self.check_subtract_fee_from_outputs()
         self.check_background_sync()
@@ -953,6 +954,38 @@ class TransferTest():
         self.wallet[0].refresh()
         res = self.wallet[0].get_balance()
         assert res.balance == balance
+
+    def check_relay_frozen(self):
+        daemon = Daemon()
+
+        print('Testing relay of a tx with a frozen input')
+
+        dst = {'address': '42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', 'amount': 1000000000000}
+
+        self.wallet[0].refresh()
+        res = self.wallet[0].transfer([dst], ring_size = 16, get_tx_key = False, do_not_relay = True, get_tx_metadata = True)
+        txid = res.tx_hash
+        tx_metadata = res.tx_metadata
+        spent_key_images = res.spent_key_images.key_images
+        res = self.wallet[0].incoming_transfers(transfer_type = 'available')
+        other_key_image = [td.key_image for td in res.transfers if td.key_image not in spent_key_images][0]
+
+        # not relayed while an input is frozen
+        self.wallet[0].freeze(spent_key_images[0])
+        ok = False
+        try: self.wallet[0].relay_tx(tx_metadata)
+        except AssertionError as e: ok = e.args[0]['error']['code'] == -4
+        assert ok
+        assert txid not in daemon.get_transaction_pool_hashes().get('tx_hashes', [])
+
+        # relayed once the input is thawed, with another output frozen
+        self.wallet[0].thaw(spent_key_images[0])
+        self.wallet[0].freeze(other_key_image)
+        res = self.wallet[0].relay_tx(tx_metadata)
+        assert res.tx_hash == txid
+        assert txid in daemon.get_transaction_pool_hashes().get('tx_hashes', [])
+        self.wallet[0].thaw(other_key_image)
+        daemon.generateblocks('44Kbx4sJ7JDRDV5aAhLJzQCjDz2ViLRduE3ijDZu3osWKBjMGkV1XPk4pfDUMqt1Aiezvephdqm6YD19GKFD9ZcXVUTp6BW', 1)
 
     def check_scan_tx(self):
         daemon = Daemon()
