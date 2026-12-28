@@ -155,8 +155,8 @@
     epee::serialization::storage_entry id_; \
     id_ = epee::serialization::storage_entry(std::string()); \
     ps.get_value("id", id_, nullptr); \
-    std::string callback_name; \
-    if(!ps.get_value("method", callback_name, nullptr)) \
+    epee::serialization::storage_entry method_; \
+    if(!ps.get_value("method", method_, nullptr) || method_.type() != typeid(std::string)) \
     { \
       epee::json_rpc::error_response rsp; \
       rsp.jsonrpc = "2.0"; \
@@ -165,6 +165,7 @@
       epee::serialization::store_t_to_json(static_cast<epee::json_rpc::error_response&>(rsp), response_info.m_body); \
       return true; \
     } \
+    const std::string callback_name = boost::get<std::string>(method_); \
     epee::serialization::storage_entry params_; \
     params_ = epee::serialization::storage_entry(epee::serialization::section()); \
     if(!ps.get_value("params", params_, nullptr)) \

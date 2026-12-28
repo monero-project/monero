@@ -91,6 +91,9 @@ namespace
 
     BEGIN_URI_MAP2()
       MAP_URI_AUTO_BIN2("/dummy", on_dummy, dummy)
+      BEGIN_JSON_RPC_MAP("/json_rpc")
+        MAP_JON_RPC("dummy", on_dummy, dummy)
+      END_JSON_RPC_MAP()
     END_URI_MAP2()
 
     bool on_dummy(const dummy::request&, dummy::response& res, const connection_context *ctx = NULL)
@@ -102,6 +105,43 @@ namespace
     std::atomic<std::size_t> dummy_size;
   };
 } // anonymous
+
+TEST(http_server, json_rpc_method_type)
+{
+  struct test_case
+  {
+    const char* method;
+    const char* expected;
+  };
+  const test_case cases[] = {
+    {"\"dummy\"", "\"result\""},
+    {"\"missing\"", "-32601"},
+    {"123", "-32600"},
+    {"-1", "-32600"},
+    {"1.5", "-32600"},
+    {"true", "-32600"},
+    {"null", "-32600"},
+    {"{}", "-32600"},
+    {"[]", "-32600"},
+    {"[\"dummy\"]", "-32600"}
+  };
+
+  http_server server{};
+  server.dummy_size = 0;
+  for (const auto &test : cases)
+  {
+    SCOPED_TRACE(test.method);
+    epee::net_utils::http::http_request_info request{};
+    epee::net_utils::http::http_response_info response{};
+    http_server::connection_context context{};
+    request.m_URI = "/json_rpc";
+    request.m_body = std::string{"{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"method\":"} + test.method + "}";
+
+    EXPECT_TRUE(server.handle_http_request(request, response, context));
+    EXPECT_EQ(200, response.m_response_code);
+    EXPECT_NE(std::string::npos, response.m_body.find(test.expected)) << response.m_body;
+  }
+}
 
 TEST(http_server, per_ip_timeout_shift)
 {
