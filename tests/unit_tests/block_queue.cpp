@@ -303,6 +303,35 @@ TEST(block_queue, same_start_fork_replies)
   EXPECT_FALSE(queue.get_next_span({fork_parent}, front_height, have_parent));
 }
 
+TEST(block_queue, selected_span_keeps_blocks_after_removal)
+{
+  cryptonote::block_queue queue;
+  epee::net_utils::network_address address;
+  std::vector<cryptonote::block_complete_entry> entries(1);
+  entries.front().block = "block";
+  entries.front().txs.emplace_back("transaction");
+  queue.add_blocks(10, std::move(entries), {crypto::rand<crypto::hash>()}, uuid1(), address, 0, 0, 0, crypto::null_hash);
+
+  uint64_t front_height;
+  const auto have_parent = [](const crypto::hash &) { return true; };
+  const auto selected = queue.get_next_span({}, front_height, have_parent);
+  ASSERT_TRUE(selected);
+  ASSERT_TRUE(selected->filled());
+  {
+    const auto again = queue.get_next_span({}, front_height, have_parent);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(selected->blocks, again->blocks);
+  }
+
+  ASSERT_TRUE(queue.remove_span(10));
+  EXPECT_FALSE(queue.get_next_span({}, front_height, have_parent));
+  ASSERT_EQ(selected->blocks->size(), 1u);
+  const auto &entry = selected->blocks->front();
+  EXPECT_EQ(entry.block, "block");
+  ASSERT_EQ(entry.txs.size(), 1u);
+  EXPECT_EQ(entry.txs.front().blob, "transaction");
+}
+
 TEST(block_queue, retry_fork_parent)
 {
   cryptonote::block_queue queue;

@@ -64,11 +64,11 @@ void block_queue::add_blocks(uint64_t height, std::vector<cryptonote::block_comp
     const auto existing = i++;
     const size_t offset = existing->start_block_height - height;
     // A partial or competing reply leaves the owner's request in flight.
-    if (existing->blocks.empty() && existing->nblocks <= hashes.size() - offset &&
+    if (!existing->filled() && existing->nblocks <= hashes.size() - offset &&
         std::equal(existing->hashes.begin(), existing->hashes.end(), hashes.begin() + offset))
       erase_block(existing);
-    else if (offset == 0 && existing->hashes == hashes && existing->parent == parent &&
-        std::equal(existing->blocks.begin(), existing->blocks.end(), bcel.begin(), bcel.end(), same_block))
+    else if (offset == 0 && existing->filled() && existing->hashes == hashes && existing->parent == parent &&
+        std::equal(existing->blocks->begin(), existing->blocks->end(), bcel.begin(), bcel.end(), same_block))
       duplicate = true;
   }
   if (duplicate)
@@ -96,7 +96,7 @@ void block_queue::flush_spans(const boost::uuids::uuid &connection_id, bool all)
   while (i != blocks.end())
   {
     block_map::iterator j = i++;
-    if (j->connection_id == connection_id && (all || j->blocks.size() == 0))
+    if (j->connection_id == connection_id && (all || !j->filled()))
     {
       erase_block(j);
     }
@@ -109,7 +109,7 @@ void block_queue::insert_span(span s)
   for (std::size_t i = 0; i < added.hashes.size(); ++i)
   {
     requested_hashes.emplace(added.hashes[i], added.start_block_height + i);
-    if (!added.blocks.empty())
+    if (added.filled())
       have_blocks.emplace(added.hashes[i], added.start_block_height + i);
   }
 }
@@ -125,7 +125,7 @@ void block_queue::erase_block(block_map::iterator j)
     const auto requested = requested_hashes.find({j->hashes[i], height});
     if (requested != requested_hashes.end())
       requested_hashes.erase(requested);
-    if (!j->blocks.empty())
+    if (j->filled())
     {
       const auto entries = have_blocks.equal_range(j->hashes[i]);
       const auto found = std::find_if(entries.first, entries.second, [height](const auto &entry) { return entry.second == height; });
@@ -143,7 +143,7 @@ void block_queue::flush_stale_spans(const std::set<boost::uuids::uuid> &live_con
   while (i != blocks.end())
   {
     block_map::iterator j = i++;
-    if (j->blocks.empty() && live_connections.find(j->connection_id) == live_connections.end())
+    if (!j->filled() && live_connections.find(j->connection_id) == live_connections.end())
     {
       erase_block(j);
     }
@@ -168,7 +168,7 @@ void block_queue::remove_span(uint64_t height, const boost::uuids::uuid &connect
   for (auto i = blocks.begin(); accepted && i != blocks.end() && i->start_block_height < height + accepted; )
   {
     const auto pending = i++;
-    if (!pending->blocks.empty() || pending->hashes.empty())
+    if (pending->filled() || pending->hashes.empty())
       continue;
     const uint64_t last = pending->start_block_height + pending->hashes.size() - 1;
     if (last >= height && last - height < accepted && pending->hashes.back() == hashes[last - height])
@@ -177,7 +177,7 @@ void block_queue::remove_span(uint64_t height, const boost::uuids::uuid &connect
   const auto range = blocks.equal_range(height);
   for (auto i = range.first; i != range.second; ++i)
   {
-    if (i->connection_id == connection_id && !i->blocks.empty() && i->hashes.back() == hashes.back())
+    if (i->connection_id == connection_id && i->filled() && i->hashes.back() == hashes.back())
     {
       erase_block(i);
       return;
@@ -255,7 +255,7 @@ std::string block_queue::get_overview(uint64_t blockchain_height) const
     {
       if (expected < i->start_block_height)
         s += std::string(std::max((uint64_t)1, (i->start_block_height - expected) / (i->nblocks ? i->nblocks : 1)), '_');
-      s += i->blocks.empty() ? "." : i->start_block_height == blockchain_height ? "m" : "o";
+      s += !i->filled() ? "." : i->start_block_height == blockchain_height ? "m" : "o";
       expected = i->start_block_height + i->nblocks;
     }
     ++i;
@@ -394,11 +394,11 @@ block_queue::block_map::const_iterator block_queue::find_span(uint64_t height) c
   auto first_filled = blocks.end();
   for (auto i = blocks.begin(); i != blocks.end() && i->start_block_height <= height; ++i)
   {
-    if (first_filled == blocks.end() && !i->blocks.empty())
+    if (first_filled == blocks.end() && i->filled())
       first_filled = i;
     if (height - i->start_block_height < i->nblocks)
     {
-      if (!i->blocks.empty())
+      if (i->filled())
       {
         span = i;
         break;
@@ -435,7 +435,7 @@ block_queue::block_map::const_iterator block_queue::find_ancestor(block_map::con
   }
   if (ancestor_hashes)
   {
-    if (child->blocks.empty())
+    if (!child->filled())
       std::reverse(ancestor_hashes->begin(), ancestor_hashes->end());
     else
       ancestor_hashes->clear();
@@ -453,10 +453,10 @@ boost::optional<block_queue::scheduled_span> block_queue::get_next_span_if_sched
     for (auto i = blocks.begin(); i != blocks.end() && i->start_block_height <= anchor_height; ++i)
     {
       const uint64_t pos = anchor_height - i->start_block_height;
-      if (!i->blocks.empty() && pos < i->hashes.size() && i->hashes[pos] == *anchor)
+      if (i->filled() && pos < i->hashes.size() && i->hashes[pos] == *anchor)
       {
         const auto ancestor = find_ancestor(i, ancestor_hashes);
-        if (ancestor->blocks.empty())
+        if (!ancestor->filled())
           return scheduled_span(*ancestor);
       }
     }
@@ -467,7 +467,7 @@ boost::optional<block_queue::scheduled_span> block_queue::get_next_span_if_sched
     i = blocks.begin();
     if (i != blocks.end() && i->start_block_height > height)
     {
-      const auto filled = std::find_if(i, blocks.end(), [](const span &s) { return !s.blocks.empty(); });
+      const auto filled = std::find_if(i, blocks.end(), [](const span &s) { return s.filled(); });
       if (filled != blocks.end())
       {
         const auto ancestor = find_ancestor(filled);
@@ -476,7 +476,7 @@ boost::optional<block_queue::scheduled_span> block_queue::get_next_span_if_sched
       }
     }
   }
-  if (i == blocks.end() || !i->blocks.empty())
+  if (i == blocks.end() || i->filled())
     return boost::none;
   return scheduled_span(*i);
 }
@@ -493,7 +493,7 @@ boost::optional<block_queue::scheduled_span> block_queue::get_span_request(uint6
   for (auto i = blocks.begin(); i != next; ++i)
   {
     const uint64_t pos = height - i->start_block_height;
-    if (!i->blocks.empty() || pos >= i->hashes.size())
+    if (i->filled() || pos >= i->hashes.size())
       continue;
     const size_t limit = std::min(hashes.size(), i->hashes.size() - size_t(pos));
     const size_t common = std::mismatch(hashes.begin(), hashes.begin() + limit, i->hashes.begin() + pos).first - hashes.begin();
@@ -525,7 +525,7 @@ block_queue::block_map::const_iterator block_queue::find_request(const scheduled
 {
   const auto range = blocks.equal_range(scheduled.start_block_height);
   for (auto i = range.first; i != range.second; ++i)
-    if (i->blocks.empty() && i->connection_id == scheduled.connection_id && i->nblocks == scheduled.nblocks && i->time == scheduled.time)
+    if (!i->filled() && i->connection_id == scheduled.connection_id && i->nblocks == scheduled.nblocks && i->time == scheduled.time)
       return i;
   return blocks.end();
 }
@@ -548,7 +548,7 @@ block_queue::scheduled_span block_queue::get_last_request(const scheduled_span &
   for (auto i = blocks.begin(); i != blocks.end() && i->start_block_height <= height; ++i)
   {
     const uint64_t pos = height - i->start_block_height;
-    if (!i->blocks.empty() || pos >= i->hashes.size() || (latest != blocks.end() && i->time < latest->time))
+    if (i->filled() || pos >= i->hashes.size() || (latest != blocks.end() && i->time < latest->time))
       continue;
     if (*hash == i->hashes[pos])
       latest = i;
@@ -578,7 +578,7 @@ bool block_queue::claim_span(const scheduled_span &scheduled, const scheduled_sp
   }
   const auto target = blocks.equal_range(height);
   for (auto i = target.first; i != target.second; ++i)
-    if (i->blocks.empty() && i->connection_id == connection_id)
+    if (!i->filled() && i->connection_id == connection_id)
       return false;
 
   const auto now = boost::posix_time::microsec_clock::universal_time();
@@ -595,14 +595,14 @@ bool block_queue::claim_span(const scheduled_span &scheduled, const scheduled_sp
 boost::optional<block_queue::span> block_queue::get_next_span(const std::unordered_set<crypto::hash> &waiting_parents, uint64_t &front_height, const std::function<bool(const crypto::hash&)> &have_parent) const
 {
   boost::unique_lock<boost::recursive_mutex> lock(mutex);
-  auto i = std::find_if(blocks.begin(), blocks.end(), [](const span &s) { return !s.blocks.empty(); });
+  auto i = std::find_if(blocks.begin(), blocks.end(), [](const span &s) { return s.filled(); });
   if (i == blocks.end())
     return boost::none;
   front_height = i->start_block_height;
   std::vector<std::pair<uint64_t, crypto::hash>> candidates;
   for (; i != blocks.end(); ++i)
   {
-    if (i->blocks.empty() || waiting_parents.count(i->parent))
+    if (!i->filled() || waiting_parents.count(i->parent))
       continue;
     if (i->start_block_height == front_height)
       return *i;
@@ -618,7 +618,7 @@ boost::optional<block_queue::span> block_queue::get_next_span(const std::unorder
     boost::unique_lock<boost::recursive_mutex> queue_lock(mutex);
     const auto range = blocks.equal_range(height);
     for (auto i = range.first; i != range.second; ++i)
-      if (!i->blocks.empty() && i->parent == parent)
+      if (i->filled() && i->parent == parent)
         return *i;
   }
   return boost::none;
@@ -634,7 +634,7 @@ bool block_queue::has_next_span(const boost::uuids::uuid &connection_id, bool &f
     return false;
   if (i->connection_id != connection_id)
     return false;
-  filled = !i->blocks.empty();
+  filled = i->filled();
   time = i->time;
   return true;
 }
@@ -643,7 +643,7 @@ bool block_queue::next_span_is_filled(uint64_t height) const
 {
   boost::unique_lock<boost::recursive_mutex> lock(mutex);
   const auto i = find_span(height);
-  return i != blocks.end() && !i->blocks.empty();
+  return i != blocks.end() && i->filled();
 }
 
 bool block_queue::has_filled_span(uint64_t blockchain_height) const
@@ -653,7 +653,7 @@ bool block_queue::has_filled_span(uint64_t blockchain_height) const
   {
     if (span.start_block_height > blockchain_height)
       break;
-    if (!span.blocks.empty())
+    if (span.filled())
       return true;
   }
   return false;
@@ -666,7 +666,7 @@ block_queue::usage block_queue::get_usage() const
   for (const auto &span: blocks)
   {
     result.bytes += span.size;
-    if (!span.blocks.empty())
+    if (span.filled())
     {
       ++result.filled_spans;
       result.filled_blocks += span.nblocks;
@@ -681,7 +681,7 @@ uint64_t block_queue::get_max_block_size_average() const
   uint64_t max_average = 0;
   for (const auto &span: blocks)
   {
-    if (span.blocks.empty())
+    if (!span.filled())
       continue;
 
     max_average = std::max(max_average, span.sync_size / span.nblocks);
@@ -695,7 +695,7 @@ float block_queue::get_speed(const boost::uuids::uuid &connection_id) const
   std::unordered_map<boost::uuids::uuid, float> speeds;
   for (const auto &span: blocks)
   {
-    if (span.blocks.empty())
+    if (!span.filled())
       continue;
     // note that the average below does not average over the whole set, but over the
     // previous pseudo average and the latest rate: this gives much more importance

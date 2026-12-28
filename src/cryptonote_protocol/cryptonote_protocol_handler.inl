@@ -1571,7 +1571,7 @@ namespace cryptonote
           }
 
           const auto start_height = next->start_block_height;
-          const auto &blocks = next->blocks;
+          const auto &blocks = *next->blocks;
           const auto &span_connection_id = next->connection_id;
           const auto &span_origin = next->origin;
           const auto remove_span = [&](size_t accepted = 0) {
@@ -2413,7 +2413,7 @@ skip:
     const auto holds_span = [this, &context]() {
       bool holds = false;
       m_block_queue.foreach([&context, &holds](const block_queue::span &s) {
-        holds = s.connection_id == context.m_connection_id && s.blocks.empty();
+        holds = s.connection_id == context.m_connection_id && !s.filled();
         return !holds;
       });
       return holds;

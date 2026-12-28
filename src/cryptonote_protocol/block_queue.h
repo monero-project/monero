@@ -32,6 +32,7 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 #include <set>
@@ -57,10 +58,12 @@ namespace cryptonote
   public:
     struct span
     {
+      using block_list = std::vector<cryptonote::block_complete_entry>;
+
       uint64_t start_block_height;
       crypto::hash parent{}; // hash preceding the span on its peer's chain
       std::vector<crypto::hash> hashes;
-      std::vector<cryptonote::block_complete_entry> blocks;
+      std::shared_ptr<const block_list> blocks;
       boost::uuids::uuid connection_id;
       uint64_t nblocks;
       float rate;
@@ -69,11 +72,12 @@ namespace cryptonote
       mutable boost::posix_time::ptime time;
       epee::net_utils::network_address origin{};
 
-      span(uint64_t start_block_height, std::vector<cryptonote::block_complete_entry> blocks, const boost::uuids::uuid &connection_id, const epee::net_utils::network_address &addr, float rate, size_t size, uint64_t sync_size):
-        start_block_height(start_block_height), blocks(std::move(blocks)), connection_id(connection_id), nblocks(this->blocks.size()), rate(rate), size(size), sync_size(sync_size), time(boost::date_time::min_date_time), origin(addr) {}
+      span(uint64_t start_block_height, block_list blocks, const boost::uuids::uuid &connection_id, const epee::net_utils::network_address &addr, float rate, size_t size, uint64_t sync_size):
+        start_block_height(start_block_height), blocks(std::make_shared<const block_list>(std::move(blocks))), connection_id(connection_id), nblocks(this->blocks->size()), rate(rate), size(size), sync_size(sync_size), time(boost::date_time::min_date_time), origin(addr) {}
       span(uint64_t start_block_height, uint64_t nblocks, const boost::uuids::uuid &connection_id, const epee::net_utils::network_address &addr, boost::posix_time::ptime time):
         start_block_height(start_block_height), connection_id(connection_id), nblocks(nblocks), rate(0.0f), size(0), sync_size(0), time(time), origin(addr) {}
 
+      bool filled() const { return bool(blocks); }
       bool operator<(const span &s) const { return start_block_height < s.start_block_height; }
       bool operator<(uint64_t height) const { return start_block_height < height; }
       friend bool operator<(uint64_t height, const span &s) { return height < s.start_block_height; }
