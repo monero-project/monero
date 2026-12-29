@@ -1403,7 +1403,7 @@ namespace cryptonote
       return LEVIN_ERROR_CONNECTION;
     }
 
-    const bool pruned_ok = should_ask_for_pruned_data(context, start_height, arg.blocks.size(), true);
+    const bool pruned_ok = should_ask_for_pruned_data(start_height, arg.blocks.size());
     if (!pruned_ok)
     {
       // if we don't want pruned data, check we did not get any
@@ -2106,7 +2106,7 @@ skip:
   {
     return height < context.m_remote_blockchain_height &&
         (tools::has_unpruned_block(height, context.m_remote_blockchain_height, context.m_pruning_seed) ||
-         should_ask_for_pruned_data(context, height, 1, true));
+         should_ask_for_pruned_data(height, 1));
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2142,11 +2142,13 @@ skip:
       {
         count = std::min(count, max_blocks);
         count = std::min<uint64_t>(count, context.m_remote_blockchain_height - height);
-        if (count && !should_ask_for_pruned_data(context, height, count, true))
+        if (count > 1 && !should_ask_for_pruned_data(height, count))
         {
-          const uint64_t next_pruned = tools::get_next_pruned_block_height(height, context.m_remote_blockchain_height, context.m_pruning_seed);
-          if (context.m_remote_blockchain_height - next_pruned > CRYPTONOTE_PRUNING_TIP_BLOCKS)
-            count = next_pruned > height ? std::min<uint64_t>(count, next_pruned - height) : 1;
+          // A retry can switch peers. Avoid relying on the new peer's tip when we can ask for pruned data.
+          const uint64_t next_pruned = tools::get_next_pruned_block_height(height, CRYPTONOTE_MAX_BLOCK_NUMBER, context.m_pruning_seed);
+          if (next_pruned < height + count && (context.m_remote_blockchain_height - next_pruned > CRYPTONOTE_PRUNING_TIP_BLOCKS
+              || should_ask_for_pruned_data(next_pruned, 1)))
+            count = next_pruned > height ? next_pruned - height : 1;
         }
         if (count)
         {
@@ -2258,21 +2260,23 @@ skip:
       MDEBUG(context << "This peer has needed stripe " << peer_stripe << ", not dropping");
       return false;
     }
+    const bool have_hashes = !context.needed_objects().empty();
+    const uint64_t next_available_block_height = have_hashes
+      ? context.next_needed_height()
+      : m_block_queue.get_next_needed_height(m_core.get_current_blockchain_height());
     const uint32_t local_stripe = tools::get_pruning_stripe(m_core.get_blockchain_pruning_seed());
-    if (m_sync_pruned_blocks && local_stripe && next_stripe != local_stripe)
+    // Once the page is exhausted, the next chain entry can supply the missing weights.
+    if (next_available_block_height < context.m_remote_blockchain_height && next_stripe != local_stripe &&
+        should_ask_for_pruned_data(next_available_block_height, 1, have_hashes))
     {
       MDEBUG(context << "We can sync pruned blocks off this peer, not dropping");
       return false;
     }
 
-    if (!context.needed_objects().empty())
+    if (have_hashes && tools::has_unpruned_block(next_available_block_height, context.m_remote_blockchain_height, context.m_pruning_seed))
     {
-      const uint64_t next_available_block_height = context.next_needed_height();
-      if (tools::has_unpruned_block(next_available_block_height, context.m_remote_blockchain_height, context.m_pruning_seed))
-      {
-        MDEBUG(context << "This peer has unpruned next block at height " << next_available_block_height << ", not dropping");
-        return false;
-      }
+      MDEBUG(context << "This peer has unpruned next block at height " << next_available_block_height << ", not dropping");
+      return false;
     }
 
     if (next_stripe > 0)
@@ -2319,27 +2323,35 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
-  bool t_cryptonote_protocol_handler<t_core>::should_ask_for_pruned_data(cryptonote_connection_context& context, uint64_t first_block_height, uint64_t nblocks, bool check_block_weights) const
+  bool t_cryptonote_protocol_handler<t_core>::can_sync_pruned_blocks(uint64_t first_block_height, uint64_t nblocks, bool check_block_weights) const
   {
-    if (!m_sync_pruned_blocks)
+    if (!m_sync_pruned_blocks || nblocks == 0 || nblocks - 1 > std::numeric_limits<uint64_t>::max() - first_block_height)
       return false;
-    if (!m_core.is_within_compiled_block_hash_area(first_block_height + nblocks - 1))
+    // Keep the last CRYPTONOTE_PRUNING_TIP_BLOCKS of the compiled range in full regardless of peer height.
+    const uint64_t last_block_height = first_block_height + (nblocks - 1);
+    if (last_block_height > std::numeric_limits<uint64_t>::max() - CRYPTONOTE_PRUNING_TIP_BLOCKS ||
+        !m_core.is_within_compiled_block_hash_area(last_block_height + CRYPTONOTE_PRUNING_TIP_BLOCKS))
       return false;
-    const uint32_t local_stripe = tools::get_pruning_stripe(m_core.get_blockchain_pruning_seed());
-    if (local_stripe == 0)
+    if (m_core.get_blockchain_pruning_seed() == 0)
       return false;
     // v1 txes are sent in full, so pruned sync is only useful once RingCT txes can occur
-    static const uint64_t rct_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_DYNAMIC_FEE);
+    const uint64_t rct_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_DYNAMIC_FEE);
     if (first_block_height < rct_fork_height)
-      return false;
-    // assumes the span size is less or equal to the stripe size
-    bool full_data_needed = tools::get_pruning_stripe(first_block_height, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES) == local_stripe
-        || tools::get_pruning_stripe(first_block_height + nblocks - 1, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES) == local_stripe;
-    if (full_data_needed)
       return false;
     if (check_block_weights && !m_core.has_block_weights(first_block_height, nblocks))
       return false;
     return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::should_ask_for_pruned_data(uint64_t first_block_height, uint64_t nblocks, bool check_block_weights) const
+  {
+    if (!can_sync_pruned_blocks(first_block_height, nblocks, check_block_weights))
+      return false;
+    const uint32_t local_pruning_seed = m_core.get_blockchain_pruning_seed();
+    // The compiled cutoff already protects our tip. A syncing peer may have pruned its own tip.
+    return tools::get_next_unpruned_block_height(first_block_height, CRYPTONOTE_MAX_BLOCK_NUMBER,
+        local_pruning_seed) > first_block_height + nblocks - 1;
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2375,6 +2387,19 @@ skip:
       return true;
     });
     m_block_queue.flush_stale_spans(live_connections);
+
+    const auto peer_can_serve_span = [this, &context](uint64_t start_height, uint64_t nblocks) {
+      if (nblocks == 0 || start_height >= context.m_remote_blockchain_height
+          || nblocks > context.m_remote_blockchain_height - start_height)
+        return false;
+      if (should_ask_for_pruned_data(start_height, nblocks))
+        return true;
+      const uint64_t next_pruned_height = tools::get_next_pruned_block_height(start_height,
+          context.m_remote_blockchain_height, context.m_pruning_seed);
+      // The helper may return the start of the always-unpruned tip.
+      return next_pruned_height >= start_height + nblocks
+          || context.m_remote_blockchain_height - next_pruned_height <= CRYPTONOTE_PRUNING_TIP_BLOCKS;
+    };
 
     const auto request_chain = [this, &context](bool refresh) {
       if (refresh)
@@ -2564,7 +2589,8 @@ skip:
           ? next_needed_height
           : context.next_needed_height();
         const bool next_height_proceed = next_needed_height < std::max(next_block_height, bc_height + 1);
-        const bool stripe_proceed_main = next_height_proceed && ((m_sync_pruned_blocks && local_stripe && add_stripe != local_stripe) || add_stripe == 0 || peer_stripe == 0 || add_stripe == peer_stripe);
+        const bool stripe_proceed_main = next_height_proceed && (should_ask_for_pruned_data(bc_height, 1, !needed.empty())
+            || add_stripe == 0 || peer_stripe == 0 || add_stripe == peer_stripe);
         const bool stripe_proceed_secondary = tools::has_unpruned_block(next_block_height, context.m_remote_blockchain_height, context.m_pruning_seed);
         // override queue_proceed_init if we need the immediate block(s)
         const auto tip_hash = context.get_expected_hash(bc_height);
@@ -2708,8 +2734,7 @@ skip:
           goto page_done;
 
         const uint64_t first_block_height = context.next_needed_height();
-        static const uint64_t rct_fork_height = m_core.get_earliest_ideal_height_for_version(HF_VERSION_DYNAMIC_FEE);
-        bool sync_pruned_blocks = m_sync_pruned_blocks && first_block_height >= rct_fork_height && m_core.get_blockchain_pruning_seed();
+        const auto needed = context.needed_objects();
         const auto first_parent = first_block_height ? context.get_expected_hash(first_block_height - 1) : boost::none;
         if (limit && first_parent && first_block_height != limit->chain_height)
         {
@@ -2717,7 +2742,33 @@ skip:
           limit->first_block_connects = m_core.have_block(*first_parent, &where) &&
               (where == HAVE_BLOCK_ALT_CHAIN || (first_block_height < limit->chain_height && where == HAVE_BLOCK_MAIN_CHAIN));
         }
-        span = m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address, sync_pruned_blocks, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height, context.needed_objects(), boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        const auto reserve = [&](size_t count, bool pruned) {
+          return m_block_queue.reserve_span(first_block_height, l_m_bss, context.m_connection_id, context.m_remote_address,
+              pruned, m_core.get_blockchain_pruning_seed(), context.m_pruning_seed, context.m_remote_blockchain_height,
+              {needed.data(), count}, boost::posix_time::microsec_clock::universal_time(), limit, first_parent);
+        };
+        // Check every candidate: reserve_span may skip an already-requested prefix.
+        const bool page_eligible = can_sync_pruned_blocks(first_block_height, needed.size());
+        // A full reservation could skip to the peer's next stripe or assume its tip is unpruned.
+        // Try the eligible prefix first if any part of the page lies outside the peer's stripe.
+        if (!page_eligible && needed.size() > 1 && can_sync_pruned_blocks(first_block_height, 1) &&
+            tools::get_next_pruned_block_height(first_block_height, CRYPTONOTE_MAX_BLOCK_NUMBER,
+                context.m_pruning_seed) < first_block_height + needed.size())
+        {
+          // Check only the additional blocks to avoid rescanning weights for the known prefix.
+          size_t eligible = 1, ineligible = needed.size();
+          while (ineligible - eligible > 1)
+          {
+            const size_t extra = (ineligible - eligible) / 2;
+            if (can_sync_pruned_blocks(first_block_height + eligible, extra))
+              eligible += extra;
+            else
+              ineligible = eligible + extra;
+          }
+          span = reserve(eligible, true);
+        }
+        if (!span.second)
+          span = reserve(needed.size(), page_eligible);
         MDEBUG(context << " span from " << first_block_height << ": " << span.first << "/" << span.second);
         if (span.second > 0)
         {
@@ -2744,6 +2795,7 @@ skip:
       MDEBUG(context << " span: " << span.first << "/" << span.second << " (" << span.first << " - " << (span.first + span.second - 1) << ")");
       if (span.second > 0)
       {
+        CHECK_AND_ASSERT_MES(peer_can_serve_span(span.first, span.second), false, "Peer cannot serve selected span");
         if (retry != retry_result::claimed)
         {
           const auto needed = context.needed_objects();
@@ -2756,20 +2808,8 @@ skip:
         }
         context.m_requested_objects.insert(req.blocks.begin(), req.blocks.end());
 
-        req.prune = should_ask_for_pruned_data(context, span.first, span.second, true);
+        req.prune = should_ask_for_pruned_data(span.first, span.second);
 
-        // if we need to ask for full data and that peer does not have the right stripe, we can't ask it
-        if (!req.prune && context.m_pruning_seed)
-        {
-          const uint32_t peer_stripe = tools::get_pruning_stripe(context.m_pruning_seed);
-          const uint32_t first_stripe = tools::get_pruning_stripe(span.first, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES);
-          const uint32_t last_stripe = tools::get_pruning_stripe(span.first + span.second - 1, context.m_remote_blockchain_height, CRYPTONOTE_PRUNING_LOG_STRIPES);
-          if (((first_stripe && peer_stripe != first_stripe) || (last_stripe && peer_stripe != last_stripe)) && !m_sync_pruned_blocks)
-          {
-            MDEBUG(context << "We need full data, but the peer does not have it, dropping peer");
-            return false;
-          }
-        }
         context.m_last_request_time = boost::posix_time::microsec_clock::universal_time();
         context.m_last_request_timeout = boost::date_time::not_a_date_time;
         context.m_expect_height = span.first;
