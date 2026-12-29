@@ -1,8 +1,8 @@
 native_packages :=
 packages := boost openssl zeromq unbound sodium
 
-wallet_native_packages := native_protobuf
-wallet_packages = protobuf
+wallet_native_packages := native_abseil native_protobuf
+wallet_packages = abseil protobuf
 
 ifneq ($(host_os),android)
 wallet_packages += libusb
