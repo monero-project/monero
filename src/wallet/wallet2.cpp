@@ -4184,8 +4184,17 @@ bool wallet2::fast_refresh(uint64_t stop_height, uint64_t &blocks_start_height, 
   std::vector<crypto::hash> hashes;
   uint64_t num_pulls = 0;
 
-  const uint64_t checkpoint_height = (stop_height < 1000) ? 0 : m_checkpoints.get_nearest_checkpoint_height(stop_height);
-  if ((stop_height > checkpoint_height && m_blockchain.size()-1 < checkpoint_height) && !force)
+  constexpr uint64_t min_height_for_checkpoints = 1000;
+  uint64_t checkpoint_height = 0;
+  if (!force && stop_height >= min_height_for_checkpoints && m_blockchain.size() <= m_checkpoints.get_max_height())
+  {
+    // The restore height can be based on the daemon's sync target. Only trim
+    // to a checkpoint the daemon has already reached.
+    uint64_t daemon_height;
+    if (!m_node_rpc_proxy.get_height(daemon_height) && daemon_height >= min_height_for_checkpoints)
+      checkpoint_height = m_checkpoints.get_nearest_checkpoint_height(std::min(stop_height, daemon_height));
+  }
+  if (checkpoint_height && m_blockchain.size() <= checkpoint_height)
   {
     // we will drop all these, so don't bother getting them
     uint64_t missing_blocks = checkpoint_height - m_blockchain.size();
