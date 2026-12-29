@@ -125,4 +125,14 @@ TEST(notify, exec_failure_exits_child)
   EXPECT_NE(signal(SIGCHLD, previous_sigchld_handler), SIG_ERR);
   boost::filesystem::remove_all(test_dir);
 }
+
+TEST(notify, signal_killed_child_is_failure)
+{
+  void (*previous_sigchld_handler)(int) = signal(SIGCHLD, SIG_DFL);
+  ASSERT_NE(previous_sigchld_handler, SIG_ERR);
+  const int result = tools::spawn("/bin/sh", {"sh", "-c", "kill -KILL $$"}, true);
+
+  EXPECT_EQ(result, -1);
+  EXPECT_NE(signal(SIGCHLD, previous_sigchld_handler), SIG_ERR);
+}
 #endif
