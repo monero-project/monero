@@ -23,7 +23,7 @@ monero-fcmp-plus-plus-generators = { git = "https://github.com/monero-oxide/mone
 monero-fcmp-plus-plus = { git = "https://github.com/monero-oxide/monero-oxide", rev = "77788c368145127f2dde2ac3e2ddce919f3ddd01" }
 
 [patch.crates-io]
-crypto-bigint = { git = "https://github.com/kayabaNerve/crypto-bigint", branch = "c-repr" }
+crypto-bigint = { git = "https://github.com/kayabaNerve/crypto-bigint", rev = "78352771313f1e9b8e48abe5ce30d50d6bdd291d" }
 
 [profile.dev]
 lto = "off"
