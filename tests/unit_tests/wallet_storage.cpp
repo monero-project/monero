@@ -438,6 +438,296 @@ TEST(wallet_storage, store_to_file2file)
     files_are_expected();
 }
 
+TEST(wallet_storage, store_to_moves_custom_background_wallet)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-background-move-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const path target = dir / "moved" / "target";
+    const epee::wipeable_string password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    std::string address;
+    {
+        tools::wallet2 wallet(cryptonote::STAGENET);
+        wallet.generate(source.string(), password);
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+        address = wallet.get_address_as_str();
+        ASSERT_TRUE(is_file_exist(source.string() + ".background"));
+        ASSERT_TRUE(is_file_exist(source.string() + ".background.keys"));
+
+        wallet.store_to(target.string(), password);
+        EXPECT_TRUE(is_file_exist(target.string() + ".background"));
+        ASSERT_TRUE(is_file_exist(target.string() + ".background.keys"));
+        EXPECT_TRUE(is_file_exist(target.string() + ".background.address.txt"));
+        EXPECT_FALSE(is_file_exist(source.string() + ".background"));
+        EXPECT_FALSE(is_file_exist(source.string() + ".background.keys"));
+        EXPECT_FALSE(is_file_exist(source.string() + ".background.address.txt"));
+    }
+
+    {
+        tools::wallet2 background(cryptonote::STAGENET);
+        background.load(target.string() + ".background", background_password);
+        EXPECT_EQ(address, background.get_address_as_str());
+    }
+    tools::wallet2 moved(cryptonote::STAGENET);
+    moved.load(target.string(), password);
+    EXPECT_EQ(address, moved.get_address_as_str());
+}
+
+TEST(wallet_storage, store_to_retries_after_failed_move)
+{
+    for (const std::string suffix : {".background.keys.new", ".background.new", ".keys.new"})
+    {
+        const path dir = temp_directory_path() / unique_path("wallet-background-retry-%%%%-%%%%");
+        create_directories(dir);
+        epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+        const path source = dir / "source";
+        const path target = dir / "target";
+        const epee::wipeable_string password("wallet password");
+        const epee::wipeable_string background_password("background password");
+        {
+            tools::wallet2 wallet(cryptonote::STAGENET);
+            wallet.generate(source.string(), password);
+            wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+
+            const path blocked_write = target.string() + suffix;
+            ASSERT_TRUE(create_directory(blocked_write));
+            EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::file_save_error);
+            EXPECT_EQ(source.string(), wallet.path());
+            EXPECT_TRUE(is_file_exist(source.string()));
+            EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+            EXPECT_TRUE(is_file_exist(source.string() + ".background.keys"));
+            EXPECT_FALSE(is_file_exist(target.string()));
+            EXPECT_FALSE(is_file_exist(target.string() + ".keys"));
+            EXPECT_FALSE(is_file_exist(target.string() + ".background"));
+            EXPECT_FALSE(is_file_exist(target.string() + ".background.keys"));
+
+            ASSERT_TRUE(remove(blocked_write));
+            wallet.store_to(target.string(), password);
+            EXPECT_TRUE(is_file_exist(target.string() + ".background.keys"));
+            EXPECT_FALSE(is_file_exist(source.string() + ".background"));
+            EXPECT_FALSE(is_file_exist(source.string() + ".background.keys"));
+        }
+
+        tools::wallet2 background(cryptonote::STAGENET);
+        EXPECT_NO_THROW(background.load(target.string() + ".background", background_password));
+    }
+}
+
+TEST(wallet_storage, store_to_rejects_source_temp_overlap)
+{
+    for (const std::string suffix : {".keys.new", ".background.new"})
+    {
+        const path dir = temp_directory_path() / unique_path("wallet-background-temp-overlap-%%%%-%%%%");
+        create_directories(dir);
+        epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+        const path target = dir / "target";
+        const path source = target.string() + suffix;
+        const epee::wipeable_string password("wallet password");
+        const epee::wipeable_string background_password("background password");
+        std::string address;
+        {
+            tools::wallet2 wallet(cryptonote::STAGENET);
+            wallet.generate(source.string(), password);
+            wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+            address = wallet.get_address_as_str();
+
+            EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::wallet_internal_error);
+            EXPECT_EQ(source.string(), wallet.path());
+            EXPECT_TRUE(is_file_exist(source.string()));
+            EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+            EXPECT_TRUE(is_file_exist(source.string() + ".background.keys"));
+            EXPECT_FALSE(is_file_exist(target.string()));
+        }
+
+        tools::wallet2 restored(cryptonote::STAGENET);
+        restored.load(source.string(), password);
+        EXPECT_EQ(address, restored.get_address_as_str());
+    }
+}
+
+TEST(wallet_storage, store_to_keeps_source_after_cache_save_failure)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-move-cache-failure-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const path target = dir / "target";
+    const epee::wipeable_string password("wallet password");
+    std::string address;
+    {
+        tools::wallet2 wallet(cryptonote::STAGENET);
+        wallet.generate(source.string(), password);
+        address = wallet.get_address_as_str();
+
+        ASSERT_TRUE(create_directory(target));
+        EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::file_save_error);
+        EXPECT_EQ(source.string(), wallet.path());
+        EXPECT_TRUE(is_file_exist(source.string()));
+        EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+        EXPECT_TRUE(is_file_exist(target.string() + ".keys"));
+
+        ASSERT_TRUE(remove(target));
+        wallet.store_to(target.string(), password);
+        EXPECT_FALSE(is_file_exist(source.string()));
+        EXPECT_FALSE(is_file_exist(source.string() + ".keys"));
+        EXPECT_TRUE(is_file_exist(target.string()));
+        EXPECT_TRUE(is_file_exist(target.string() + ".keys"));
+    }
+
+    tools::wallet2 restored(cryptonote::STAGENET);
+    restored.load(target.string(), password);
+    EXPECT_EQ(address, restored.get_address_as_str());
+}
+
+TEST(wallet_storage, store_to_retries_after_failed_keys_save)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-move-keys-failure-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const path target = dir / "target";
+    const epee::wipeable_string password("wallet password");
+    std::string address;
+    {
+        tools::wallet2 wallet(cryptonote::STAGENET);
+        wallet.generate(source.string(), password);
+        address = wallet.get_address_as_str();
+
+        const path blocked_write = target.string() + ".keys.new";
+        ASSERT_TRUE(create_directory(blocked_write));
+        EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::file_save_error);
+        EXPECT_EQ(source.string(), wallet.path());
+        EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+        EXPECT_FALSE(is_file_exist(target.string() + ".keys"));
+
+        ASSERT_TRUE(remove(blocked_write));
+        wallet.store_to(target.string(), password);
+        EXPECT_FALSE(is_file_exist(source.string() + ".keys"));
+        EXPECT_TRUE(is_file_exist(target.string()));
+        EXPECT_TRUE(is_file_exist(target.string() + ".keys"));
+    }
+
+    tools::wallet2 restored(cryptonote::STAGENET);
+    restored.load(target.string(), password);
+    EXPECT_EQ(address, restored.get_address_as_str());
+}
+
+TEST(wallet_storage, store_to_custom_background_from_memory)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-background-new-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path target = dir / "wallet";
+    const epee::wipeable_string password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    {
+        tools::wallet2 wallet(cryptonote::STAGENET);
+        wallet.generate("", password);
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+        const path blocked_write = target.string() + ".background.new";
+        ASSERT_TRUE(create_directory(blocked_write));
+        EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::file_save_error);
+        EXPECT_TRUE(wallet.path().empty());
+        ASSERT_TRUE(remove(blocked_write));
+        wallet.store_to(target.string(), password);
+        ASSERT_TRUE(is_file_exist(target.string() + ".background"));
+        ASSERT_TRUE(is_file_exist(target.string() + ".background.keys"));
+    }
+
+    tools::wallet2 background(cryptonote::STAGENET);
+    EXPECT_NO_THROW(background.load(target.string() + ".background", background_password));
+}
+
+TEST(wallet_storage, store_to_rejects_background_file_collision)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-background-collision-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const path target = dir / "target";
+    const epee::wipeable_string password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    tools::wallet2 wallet(cryptonote::STAGENET);
+    wallet.generate(source.string(), password);
+    wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+
+    for (const std::string suffix : {".background", ".background.keys", ".background.address.txt"})
+    {
+        const std::string existing_file = target.string() + suffix;
+        ASSERT_TRUE(save_string_to_file(existing_file, "occupied"));
+        ASSERT_TRUE(is_file_exist(existing_file));
+        EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::wallet_internal_error);
+        EXPECT_EQ(source.string(), wallet.path());
+        EXPECT_TRUE(is_file_exist(source.string()));
+        EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+        EXPECT_TRUE(is_file_exist(source.string() + ".background.keys"));
+        EXPECT_FALSE(is_file_exist(target.string()));
+        EXPECT_FALSE(is_file_exist(target.string() + ".keys"));
+        ASSERT_TRUE(remove(existing_file));
+    }
+}
+
+TEST(wallet_storage, store_to_rejects_background_source_overlap)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-background-overlap-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const epee::wipeable_string password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    tools::wallet2 wallet(cryptonote::STAGENET);
+    wallet.generate(source.string(), password);
+    wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+
+    for (const std::string suffix : {".background", ".background.keys", ".background.address.txt"})
+    {
+        EXPECT_THROW(wallet.store_to(source.string() + suffix, password), tools::error::wallet_internal_error);
+        EXPECT_EQ(source.string(), wallet.path());
+        EXPECT_TRUE(is_file_exist(source.string()));
+        EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+        EXPECT_TRUE(is_file_exist(source.string() + ".background"));
+        EXPECT_TRUE(is_file_exist(source.string() + ".background.keys"));
+    }
+}
+
+#ifdef _WIN32
+TEST(wallet_storage, store_to_preserves_case_alias_of_missing_background_file)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-background-case-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "Source";
+    const path target = dir / "source.background.address.txt";
+    const epee::wipeable_string password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    std::string address;
+    {
+        tools::wallet2 wallet;
+        wallet.generate(source.string(), password);
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword, password, background_password);
+        address = wallet.get_address_as_str();
+        ASSERT_FALSE(is_file_exist(source.string() + ".background.address.txt"));
+        wallet.store_to(target.string(), password);
+        ASSERT_TRUE(is_file_exist(target.string()));
+    }
+
+    tools::wallet2 moved;
+    moved.load(target.string(), password);
+    EXPECT_EQ(address, moved.get_address_as_str());
+}
+#endif
+
 TEST(wallet_storage, store_to_keys_filename)
 {
     const path dir = temp_directory_path() / unique_path("wallet-store-keys-%%%%-%%%%");

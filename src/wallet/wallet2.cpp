@@ -7215,10 +7215,9 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   // 3. rename *.new to wallet_name, replacing old cache file
   // else we do:
   // 1. prepare new file names with "path" variable
-  // 2. store new keys files
-  // 3. remove old keys file
-  // 4. store new cache file
-  // 5. remove old cache file
+  // 2. store background files first if applicable
+  // 3. store the main keys and cache files
+  // 4. remove old files after the new files are saved
 
   std::string target_keys_file = m_keys_file;
   std::string target_wallet_file = m_wallet_file;
@@ -7243,26 +7242,67 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
         boost::filesystem::equivalent(old_file, new_file, ec);
     };
     same_file = same_entry(old_cache, new_cache) && same_entry(old_keys, new_keys);
-    if (!same_file)
-    {
-      const std::array<boost::filesystem::path, 2> old_files{{old_cache, old_keys}};
-      const std::array<boost::filesystem::path, 2> new_files{{
-        boost::filesystem::weakly_canonical(new_cache),
-        boost::filesystem::weakly_canonical(new_keys)
-      }};
-      for (const auto &old_file : old_files)
-      {
-        for (const auto &new_file : new_files)
-        {
-          THROW_WALLET_EXCEPTION_IF(boost::filesystem::equivalent(old_file, new_file, ec),
-            error::wallet_internal_error, "Destination wallet files overlap the current wallet");
-        }
-      }
-    }
   }
 
   THROW_WALLET_EXCEPTION_IF(m_is_background_wallet && !same_file, error::wallet_internal_error,
     "Cannot save background wallet files to a different location");
+
+  const std::string old_file = m_wallet_file;
+  const std::string old_keys_file = m_keys_file;
+  const std::string old_address_file = m_wallet_file + ".address.txt";
+  const bool move_background_wallet = !same_file && m_background_sync_type == BackgroundSyncCustomPassword && !m_background_syncing;
+  std::vector<std::string> old_files_to_remove;
+  if (had_old_wallet_files && !same_file)
+  {
+    std::vector<std::string> source_files{old_file, old_address_file, old_keys_file};
+    std::vector<std::string> destination_files{
+      target_wallet_file, target_keys_file, target_keys_file + ".new", target_wallet_file + ".address.txt"
+    };
+    if (move_background_wallet)
+    {
+      const std::string old_background_file = make_background_wallet_file_name(old_file);
+      const std::string target_background_file = make_background_wallet_file_name(target_wallet_file);
+      source_files.insert(source_files.end(), {
+        old_background_file, old_background_file + ".address.txt", old_background_file + ".keys"
+      });
+      destination_files.insert(destination_files.end(), {
+        target_background_file, target_background_file + ".new", target_background_file + ".keys",
+        target_background_file + ".keys.new", target_background_file + ".address.txt"
+      });
+    }
+
+    for (const auto &source : source_files)
+    {
+      const auto status = boost::filesystem::symlink_status(source);
+      if (!boost::filesystem::exists(status) || boost::filesystem::is_directory(status))
+        continue;
+      const auto old_path = boost::filesystem::weakly_canonical(boost::filesystem::absolute(source));
+      for (const auto &destination : destination_files)
+      {
+        boost::system::error_code ec;
+        THROW_WALLET_EXCEPTION_IF(
+          old_path == boost::filesystem::weakly_canonical(boost::filesystem::absolute(destination)) ||
+            boost::filesystem::equivalent(source, destination, ec),
+          error::wallet_internal_error, "Destination wallet files overlap the current wallet");
+      }
+      old_files_to_remove.push_back(source);
+    }
+  }
+
+  if (move_background_wallet)
+  {
+    const std::string background_file = make_background_wallet_file_name(target_wallet_file);
+    const std::array<std::string, 3> destination_files{{
+      background_file, background_file + ".keys", background_file + ".address.txt"
+    }};
+    for (const auto &file : destination_files)
+      THROW_WALLET_EXCEPTION_IF(boost::filesystem::exists(boost::filesystem::symlink_status(file)),
+        error::wallet_internal_error, "Destination background wallet file already exists: " + file);
+
+    if (had_old_wallet_files)
+      THROW_WALLET_EXCEPTION_IF(!lock_background_keys_file(make_background_keys_file_name(m_wallet_file)),
+        error::background_wallet_already_open, make_background_wallet_file_name(m_wallet_file));
+  }
 
   if (!same_file)
   {
@@ -7300,14 +7340,58 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   THROW_WALLET_EXCEPTION_IF(cache_file_data == boost::none, error::wallet_internal_error, "failed to generate wallet cache data");
 
   const std::string new_file = same_file ? m_wallet_file + ".new" : target_wallet_file;
-  const std::string old_file = m_wallet_file;
-  const std::string old_keys_file = m_keys_file;
-  const std::string old_address_file = m_wallet_file + ".address.txt";
+
+  std::unique_ptr<tools::file_locker> old_keys_locker;
+  std::unique_ptr<tools::file_locker> old_background_keys_locker;
+  if (!same_file)
+  {
+    // keep source keys locked while the save helpers lock their target files
+    old_keys_locker = std::move(m_keys_file_locker);
+    if (move_background_wallet)
+      old_background_keys_locker = std::move(m_background_keys_file_locker);
+  }
+  epee::unique_scope_guard rollback_move([&]() {
+    if (same_file)
+      return;
+
+    m_keys_file_locker.reset();
+    if (move_background_wallet)
+      m_background_keys_file_locker.reset();
+    m_wallet_file = old_file;
+    m_keys_file = old_keys_file;
+    m_keys_file_locker = std::move(old_keys_locker);
+    if (move_background_wallet)
+    {
+      m_background_keys_file_locker = std::move(old_background_keys_locker);
+
+      // only the background target files were checked absent before the move
+      const std::string background_file = make_background_wallet_file_name(new_file);
+      for (const std::string &file : {background_file, background_file + ".keys", background_file + ".address.txt"})
+      {
+        boost::system::error_code ec;
+        if (!boost::filesystem::is_directory(boost::filesystem::symlink_status(file, ec)))
+          boost::filesystem::remove(file, ec);
+      }
+    }
+  });
 
   if (!same_file)
   {
     m_keys_file = std::move(target_keys_file);
     m_wallet_file = std::move(target_wallet_file);
+  }
+
+  if (move_background_wallet)
+  {
+    THROW_WALLET_EXCEPTION_IF(!m_custom_background_key, error::wallet_internal_error, "Custom background key not set");
+    store_background_keys(m_custom_background_key.get());
+    if (!m_multisig && m_nettype != MAINNET)
+    {
+      const std::string background_address_file = make_background_wallet_file_name(m_wallet_file) + ".address.txt";
+      THROW_WALLET_EXCEPTION_IF(!boost::filesystem::exists(background_address_file),
+        error::file_save_error, background_address_file);
+    }
+    store_background_cache(m_custom_background_key.get(), true/*do_reset_background_sync_data*/);
   }
 
   if (!same_file || force_rewrite_keys)
@@ -7319,24 +7403,12 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
   if (!same_file && had_old_wallet_files)
   {
     bool r = false;
-    if (m_multisig)
-      remove_address_files(old_file);
-    else if (boost::filesystem::exists(old_address_file))
+    if (!m_multisig && boost::filesystem::exists(old_address_file))
     {
       // save address to the new file
       const std::string address_file = m_wallet_file + ".address.txt";
       r = save_to_file(address_file, m_account.get_public_address_str(m_nettype), true);
       THROW_WALLET_EXCEPTION_IF(!r, error::file_save_error, m_wallet_file);
-      // remove old address file
-      r = boost::filesystem::remove(old_address_file);
-      if (!r) {
-        LOG_ERROR("error removing file: " << old_address_file);
-      }
-    }
-    // remove old keys file
-    r = boost::filesystem::remove(old_keys_file);
-    if (!r) {
-      LOG_ERROR("error removing file: " << old_keys_file);
     }
   }
 
@@ -7354,15 +7426,6 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     std::error_code e = tools::replace_file(new_file, m_wallet_file);
     THROW_WALLET_EXCEPTION_IF(e, error::file_save_error, m_wallet_file, e);
   }
-  else if (!same_file && had_old_wallet_files)
-  {
-    // remove old wallet file
-    bool r = boost::filesystem::remove(old_file);
-    if (!r) {
-      LOG_ERROR("error removing file: " << old_file);
-    }
-  }
-
   if (!same_file && m_multisig)
     remove_address_files(m_wallet_file);
   else if (!had_old_wallet_files && m_nettype != MAINNET)
@@ -7371,11 +7434,8 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     if (!r) MERROR("String with address text not saved");
   }
 
-  if (m_background_sync_type == BackgroundSyncCustomPassword && !m_background_syncing && !m_is_background_wallet)
+  if (!move_background_wallet && m_background_sync_type == BackgroundSyncCustomPassword && !m_background_syncing && !m_is_background_wallet)
   {
-    // Update the background wallet cache when we store the main wallet cache
-    // Note: if background syncing when this is called, it means the background
-    // wallet is open and was already stored above
     try
     {
       THROW_WALLET_EXCEPTION_IF(!m_custom_background_key, error::wallet_internal_error, "Custom background key not set");
@@ -7385,6 +7445,32 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
     {
       MERROR("Failed to update background cache: " << e.what());
     }
+  }
+
+  if (!same_file)
+    rollback_move.release();
+
+  // Keep old files until every replacement has been saved. A missing sidecar
+  // must not be removed if a newly written destination now uses that path.
+  for (const auto &file : old_files_to_remove)
+  {
+#ifdef _WIN32
+    if (file == old_keys_file)
+      old_keys_locker.reset();
+    if (move_background_wallet && file == make_background_keys_file_name(old_file))
+      old_background_keys_locker.reset();
+#endif
+    boost::system::error_code ec;
+    if (!boost::filesystem::is_directory(boost::filesystem::symlink_status(file, ec)) && !ec)
+      boost::filesystem::remove(file, ec);
+    if (ec)
+      MERROR("Failed to remove old wallet file " << file << ": " << ec.message());
+#ifndef _WIN32
+    if (file == old_keys_file)
+      old_keys_locker.reset();
+    if (move_background_wallet && file == make_background_keys_file_name(old_file))
+      old_background_keys_locker.reset();
+#endif
   }
 }
 //----------------------------------------------------------------------------------------------------
