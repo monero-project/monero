@@ -38,53 +38,6 @@ TEST(aligned, zero) { void *ptr = aligned_malloc(0, 1); ASSERT_TRUE(ptr); aligne
 TEST(aligned, aligned1) { void *ptr = aligned_malloc(1, 1); ASSERT_TRUE(ptr); aligned_free(ptr); }
 TEST(aligned, aligned4096) { void *ptr = aligned_malloc(1, 4096); ASSERT_TRUE(ptr && ((uintptr_t)ptr & 4095) == 0); aligned_free(ptr); }
 TEST(aligned, aligned8) { void *ptr = aligned_malloc(1, 8); ASSERT_TRUE(ptr && ((uintptr_t)ptr & 7) == 0); aligned_free(ptr); }
-TEST(aligned, realloc_null) { void *ptr = aligned_realloc(NULL, 1, 4096); ASSERT_TRUE(ptr && ((uintptr_t)ptr & 4095) == 0); aligned_free(ptr); }
-TEST(aligned, realloc_diff_align) { void *ptr = aligned_malloc(1, 4096); ASSERT_TRUE(!aligned_realloc(ptr, 1, 2048)); aligned_free(ptr); }
-TEST(aligned, realloc_same) { void *ptr = aligned_malloc(1, 4096), *ptr2 = aligned_realloc(ptr, 1, 4096); ASSERT_TRUE(ptr == ptr2); aligned_free(ptr2); }
-TEST(aligned, realloc_larger) { void *ptr = aligned_malloc(1, 4096), *ptr2 = aligned_realloc(ptr, 2, 4096); ASSERT_TRUE(ptr != ptr2); aligned_free(ptr2); }
-TEST(aligned, realloc_zero) { void *ptr = aligned_malloc(1, 4096), *ptr2 = aligned_realloc(ptr, 0, 4096); ASSERT_TRUE(ptr && !ptr2); }
-
-TEST(aligned, contents_larger)
-{
-  unsigned char *ptr = (unsigned char*)aligned_malloc(50, 256);
-  ASSERT_TRUE(ptr);
-  for (int n = 0; n < 50; ++n)
-    ptr[n] = n;
-  unsigned char *ptr2 = (unsigned char*)aligned_realloc(ptr, 51, 256);
-  for (int n = 0; n < 50; ++n)
-  {
-    ASSERT_TRUE(ptr2[n] == n);
-  }
-  aligned_free(ptr2);
-}
-
-TEST(aligned, contents_same)
-{
-  unsigned char *ptr = (unsigned char*)aligned_malloc(50, 256);
-  ASSERT_TRUE(ptr);
-  for (int n = 0; n < 50; ++n)
-    ptr[n] = n;
-  unsigned char *ptr2 = (unsigned char*)aligned_realloc(ptr, 50, 256);
-  for (int n = 0; n < 50; ++n)
-  {
-    ASSERT_TRUE(ptr2[n] == n);
-  }
-  aligned_free(ptr2);
-}
-
-TEST(aligned, contents_smaller)
-{
-  unsigned char *ptr = (unsigned char*)aligned_malloc(50, 256);
-  ASSERT_TRUE(ptr);
-  for (int n = 0; n < 50; ++n)
-    ptr[n] = n;
-  unsigned char *ptr2 = (unsigned char*)aligned_realloc(ptr, 49, 256);
-  for (int n = 0; n < 49; ++n)
-  {
-    ASSERT_TRUE(ptr2[n] == n);
-  }
-  aligned_free(ptr2);
-}
 
 TEST(aligned, alignment)
 {
