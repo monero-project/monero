@@ -890,22 +890,18 @@ namespace sam
 
     net::i2p_address destination_to_address(std::string_view destination)
     {
-        return hash_destination(epee::string_encoding::base64_decode(swap_base64(destination)));
-    }
-
-    net::i2p_address session_destination_to_address(std::string_view private_destination)
-    {
         /**
          * I2P destination binary layout: 256-byte public key + 128-byte signing
          * public key + 3-byte certificate header, followed by `cert_len` bytes
          * of the certificate payload. `CERT_LEN_POS` is the offset of that
          * 2-byte length field, and `DEST_LEN_BASE` (256 + 128 + 3) is the
-         * destination size when the certificate payload is empty.
+         * destination size when the certificate payload is empty. Anything
+         * after the destination is not part of the address.
          */
         static constexpr const std::size_t DEST_LEN_BASE = 387;
         static constexpr const std::size_t CERT_LEN_POS = 385;
 
-        const std::string binary = epee::string_encoding::base64_decode(swap_base64(private_destination));
+        const std::string binary = epee::string_encoding::base64_decode(swap_base64(destination));
         if (binary.size() < CERT_LEN_POS + 2) return net::i2p_address::unknown();
 
         const auto* data = reinterpret_cast<const std::uint8_t*>(binary.data());
@@ -914,6 +910,12 @@ namespace sam
         if (binary.size() < dest_len) return net::i2p_address::unknown();
 
         return hash_destination({binary.data(), dest_len});
+    }
+
+    net::i2p_address session_destination_to_address(std::string_view private_destination)
+    {
+        // A private destination is the destination followed by the private keys.
+        return destination_to_address(private_destination);
     }
 } // namespace sam
 } // namespace net

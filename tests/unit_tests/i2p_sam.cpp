@@ -938,10 +938,6 @@ TEST(i2p_sam, session_destination_to_address_ignores_appended_private_keys)
 
     ASSERT_FALSE(from_bare_dest.is_unknown());
     EXPECT_EQ(from_bare_dest, from_private_destination);
-
-    // Hashing the whole private destination (the prior bug) must give a different address.
-    const auto from_whole_blob = net::sam::destination_to_address(encode_i2p_base64(dest + private_keys));
-    EXPECT_NE(from_bare_dest, from_whole_blob);
 }
 
 TEST(i2p_sam, session_destination_to_address_respects_nonzero_certificate_length)
@@ -961,6 +957,47 @@ TEST(i2p_sam, session_destination_to_address_rejects_too_short_input)
 {
     EXPECT_TRUE(net::sam::session_destination_to_address(encode_i2p_base64(std::string(386, 'a'))).is_unknown());
     EXPECT_FALSE(net::sam::session_destination_to_address(encode_i2p_base64(make_destination_bytes(0))).is_unknown());
+}
+
+TEST(i2p_sam, destination_to_address_ignores_bytes_after_destination)
+{
+    const std::string dest = make_destination_bytes(0);
+
+    const auto from_bare_dest = net::sam::destination_to_address(encode_i2p_base64(dest));
+    ASSERT_FALSE(from_bare_dest.is_unknown());
+
+    // A peer that appends bytes to its destination must not get a different address.
+    EXPECT_EQ(from_bare_dest, net::sam::destination_to_address(encode_i2p_base64(dest + std::string(1, char(0x5A)))));
+    EXPECT_EQ(from_bare_dest, net::sam::destination_to_address(encode_i2p_base64(dest + std::string(64, char(0x99)))));
+}
+
+TEST(i2p_sam, destination_to_address_respects_certificate_length)
+{
+    const std::string dest = make_destination_bytes(4);
+
+    const auto from_bare_dest = net::sam::destination_to_address(encode_i2p_base64(dest));
+    ASSERT_FALSE(from_bare_dest.is_unknown());
+
+    EXPECT_EQ(from_bare_dest, net::sam::destination_to_address(encode_i2p_base64(dest + std::string(96, char(0x77)))));
+
+    // Truncating the certificate payload leaves no destination to hash.
+    EXPECT_TRUE(net::sam::destination_to_address(encode_i2p_base64(dest.substr(0, dest.size() - 1))).is_unknown());
+}
+
+TEST(i2p_sam, destination_to_address_rejects_too_short_input)
+{
+    EXPECT_TRUE(net::sam::destination_to_address(encode_i2p_base64(std::string(1, 'a'))).is_unknown());
+    EXPECT_TRUE(net::sam::destination_to_address(encode_i2p_base64(std::string(386, 'a'))).is_unknown());
+    EXPECT_FALSE(net::sam::destination_to_address(encode_i2p_base64(make_destination_bytes(0))).is_unknown());
+}
+
+TEST(i2p_sam, destination_to_address_rejects_certificate_length_past_end)
+{
+    std::string dest = make_destination_bytes(0);
+    dest[385] = char(0x27);
+    dest[386] = char(0x10); // Certificate claims 10000 bytes that are not actually present.
+
+    EXPECT_TRUE(net::sam::destination_to_address(encode_i2p_base64(dest)).is_unknown());
 }
 
 TEST(i2p_sam, session_destination_to_address_rejects_certificate_length_past_end)
