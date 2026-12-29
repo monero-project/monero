@@ -494,6 +494,7 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
   this->init_hard_fork();
 
   EXPECT_TRUE(this->m_db->get_block_timestamps(0, 0).empty());
+  EXPECT_THROW(this->m_db->get_block_timestamps(0, 1), BLOCK_DNE);
 
   db_wtxn_guard guard(this->m_db);
 
@@ -518,6 +519,8 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
   EXPECT_EQ(timestamps, this->m_db->get_block_timestamps(0, 2));
   EXPECT_EQ(std::vector<uint64_t>{timestamps.back()}, this->m_db->get_block_timestamps(1, 1));
   EXPECT_THROW(this->m_db->get_block_timestamps(1, 2), BLOCK_DNE);
+  EXPECT_THROW(this->m_db->get_block_timestamps(2, 1), BLOCK_DNE);
+  EXPECT_THROW(this->m_db->get_block_timestamps(3, 1), BLOCK_DNE);
 
   std::vector<block> blks;
   ASSERT_NO_THROW(blks = this->m_db->get_blocks_range(0, 1));

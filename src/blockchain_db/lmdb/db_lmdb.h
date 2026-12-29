@@ -488,7 +488,7 @@ private:
 
   uint64_t get_database_size() const override;
 
-  std::vector<uint64_t> get_block_info_64bit_fields(uint64_t start_height, size_t count, off_t offset) const;
+  std::vector<uint64_t> get_block_info_64bit_fields(uint64_t start_height, size_t count, off_t offset, bool allow_partial = true) const;
 
   // fix up anything that may be wrong due to past bugs
   void fixup() override;

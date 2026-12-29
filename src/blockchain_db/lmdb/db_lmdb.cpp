@@ -3539,7 +3539,7 @@ size_t BlockchainLMDB::get_block_weight(const uint64_t& height) const
   return ret;
 }
 
-std::vector<uint64_t> BlockchainLMDB::get_block_info_64bit_fields(uint64_t start_height, size_t count, off_t offset) const
+std::vector<uint64_t> BlockchainLMDB::get_block_info_64bit_fields(uint64_t start_height, size_t count, off_t offset, bool allow_partial) const
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
@@ -3548,6 +3548,8 @@ std::vector<uint64_t> BlockchainLMDB::get_block_info_64bit_fields(uint64_t start
   RCURSOR(block_info);
 
   const uint64_t h = height();
+  if (!allow_partial && (start_height >= h || count > h - start_height))
+    throw0(BLOCK_DNE("Requested block range extends beyond the blockchain"));
   if (start_height >= h)
     throw0(DB_ERROR(("Height " + std::to_string(start_height) + " not in blockchain").c_str()));
 
@@ -3601,10 +3603,7 @@ std::vector<uint64_t> BlockchainLMDB::get_block_timestamps(uint64_t start_height
   if (!count)
     return {};
 
-  auto timestamps = get_block_info_64bit_fields(start_height, count, offsetof(mdb_block_info, bi_timestamp));
-  if (timestamps.size() != count)
-    throw0(BLOCK_DNE("Timestamp range extends beyond the blockchain"));
-  return timestamps;
+  return get_block_info_64bit_fields(start_height, count, offsetof(mdb_block_info, bi_timestamp), false);
 }
 
 std::vector<uint64_t> BlockchainLMDB::get_block_weights(uint64_t start_height, size_t count) const
