@@ -1059,7 +1059,7 @@ void check_output_indices(const cryptonote::transaction &tx, const std::vector<u
 // Given M (threshold) and N (total), calculate the number of private multisig keys each
 // signer should have. This value is equal to (N - 1) choose (N - M)
 // Prereq: M >= 1 && N >= M && N <= config::MULTISIG_MAX_SIGNERS
-uint64_t num_priv_multisig_keys_post_setup(uint64_t threshold, uint64_t total)
+static uint64_t num_priv_multisig_keys_post_setup(uint64_t threshold, uint64_t total)
 {
   THROW_WALLET_EXCEPTION_IF(threshold < 1 || total < threshold || total > config::MULTISIG_MAX_SIGNERS,
     tools::error::wallet_internal_error, "Invalid arguments to num_priv_multisig_keys_post_setup");
@@ -8799,8 +8799,8 @@ std::string wallet2::save_multisig_tx(multisig_tx_set txs)
   std::string ciphertext = encrypt_with_view_secret_key(oss.str());
 
   // The transaction creator has already signed, so do not expose the txset
-  // until the corresponding one-time nonce erasure is stored.
-  clear_multisig_k_and_store(txs);
+  // until nonce erasure is stored.
+  clear_multisig_k_and_store();
 
   return std::string(MULTISIG_UNSIGNED_TX_PREFIX) + ciphertext;
 }
@@ -8983,6 +8983,10 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
 
   const crypto::public_key local_signer = get_multisig_signer_public_key();
 
+  THROW_WALLET_EXCEPTION_IF(exported_txs.m_signers.empty(), error::wallet_internal_error, "Missing multisig transaction proposer");
+  for (const auto &signer: exported_txs.m_signers)
+    THROW_WALLET_EXCEPTION_IF(std::find(m_multisig_signers.begin(), m_multisig_signers.end(), signer) == m_multisig_signers.end(),
+        error::wallet_internal_error, "Unknown multisig signer");
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_signers.find(local_signer) != exported_txs.m_signers.end(),
       error::wallet_internal_error, "Transaction already signed by this private key");
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_signers.size() > m_multisig_threshold,
@@ -9010,6 +9014,57 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
     }
   }
 
+  // Each share belongs to N - M + 1 signers. After p signers, each (N-M+1)-sized group
+  // in the remaining N - p signers has a share to contribute.
+  const size_t total = m_multisig_signers.size();
+  const size_t previous = exported_txs.m_signers.size();
+  const size_t remaining = total - previous;
+  const size_t expected_local_keys = num_priv_multisig_keys_post_setup(m_multisig_threshold - previous, remaining);
+  const size_t share_owners = total - m_multisig_threshold + 1;
+  const size_t expected_prior_keys = tools::combinations_count(share_owners, total) - tools::combinations_count(share_owners, remaining);
+
+  // Ignore txs if their ignore sets overlaps with signers or include self.
+  const auto should_sign = [&](const multisig_sig &sig) {
+    return !sig.ignore.count(local_signer) && !keys_intersect(sig.ignore, exported_txs.m_signers);
+  };
+
+  // All txs in a set should have the same prior signers, and the number of attempts shouldn't exceed the number
+  // of M-sized subgroups.
+  std::unordered_set<crypto::public_key> signing_keys;
+
+  for (size_t n = 0; n < exported_txs.m_ptx.size(); ++n)
+  {
+    size_t attempts = 0;
+    for (const auto &sig: exported_txs.m_ptx[n].multisig_sigs)
+    {
+      if (!should_sign(sig))
+        continue;
+
+      THROW_WALLET_EXCEPTION_IF(sig.signing_keys.size() != expected_prior_keys,
+          error::wallet_internal_error, "Unexpected number of multisig signing keys");
+
+      if (signing_keys.empty())
+        signing_keys = sig.signing_keys;
+      else
+        THROW_WALLET_EXCEPTION_IF(sig.signing_keys != signing_keys,
+            error::wallet_internal_error, "Inconsistent multisig signing keys");
+      ++attempts;
+    }
+
+    THROW_WALLET_EXCEPTION_IF(attempts == 0 || attempts > expected_local_keys,
+        error::wallet_internal_error, "Invalid number of multisig signing attempts");
+  }
+
+  // Compute local keyshare for all attempts and save them in `signing_keys`.
+  tools::scrubbed<rct::key> skey{};
+  for (const auto &multisig_skey: get_account().get_multisig_keys())
+  {
+    if (signing_keys.insert(get_multisig_signing_public_key(multisig_skey)).second)
+      sc_add(skey.bytes, skey.bytes, rct::sk2rct(multisig_skey).bytes);
+  }
+  THROW_WALLET_EXCEPTION_IF(signing_keys.size() != expected_prior_keys + expected_local_keys || skey == rct::zero(),
+      error::wallet_internal_error, "Invalid local multisig signing key");
+
   // The 'exported_txs' contains a set of different transactions for the multisig group to try to sign. Each of those
   //   transactions has a set of 'signing attempts' corresponding to all the possible signing groups within the multisig.
   // - Here, we will partially sign as many of those signing attempts as possible, for each proposed transaction.
@@ -9017,7 +9072,6 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
   {
     tools::wallet2::pending_tx &ptx = exported_txs.m_ptx[n];
     const tools::wallet2::tx_construction_data &sd = ptx.construction_data;
-    THROW_WALLET_EXCEPTION_IF(ptx.multisig_sigs.empty(), error::wallet_internal_error, "No signatures found in multisig tx");
 
     LOG_PRINT_L1(" " << (n+1) << ": " << sd.sources.size() << " inputs, ring size " << (sd.sources[0].outputs.size()) <<
         ", signed by " << exported_txs.m_signers.size() << "/" << m_multisig_threshold);
@@ -9062,14 +9116,12 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
       // note2: the 'need to export multisig' wallet error can also appear if a bad/buggy tx proposer adds duplicate
       //       'used_L' to the set of tx attempts, or if two different tx proposals use the same 'used_L' values and the
       //       local signer calls this function on both of them
-      if (sig.ignore.find(local_signer) == sig.ignore.end())
+      if (should_sign(sig))
       {
         rct::keyM local_nonces_k(sd.selected_transfers.size(), rct::keyV(multisig::signing::kAlphaComponents));
-        rct::key skey = rct::zero();
         const epee::scope_guard wiper([&]{
           for (auto& e: local_nonces_k)
             memwipe(e.data(), e.size() * sizeof(rct::key));
-          memwipe(&skey, sizeof(rct::key));
         });
 
         // get local signer's nonces for this transaction attempt's inputs
@@ -9082,18 +9134,7 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
           }
         }
 
-        // round-robin signing: sign with all local multisig key shares that other signers have not signed with yet
-        for (const auto &multisig_skey: get_account().get_multisig_keys())
-        {
-          crypto::public_key multisig_pkey = get_multisig_signing_public_key(multisig_skey);
-
-          if (sig.signing_keys.find(multisig_pkey) == sig.signing_keys.end())
-          {
-            sc_add(skey.bytes, skey.bytes, rct::sk2rct(multisig_skey).bytes);
-            sig.signing_keys.insert(multisig_pkey);
-          }
-        }
-
+        sig.signing_keys = signing_keys;
         THROW_WALLET_EXCEPTION_IF(
           not multisig_tx_builder.next_partial_sign(sig.total_alpha_G, sig.total_alpha_H, local_nonces_k, skey, sig.c_0, sig.s),
           error::wallet_internal_error,
@@ -9110,7 +9151,7 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
       bool found = false;
       for (const auto &sig: ptx.multisig_sigs)
       {
-        if (sig.ignore.find(local_signer) == sig.ignore.end() && !keys_intersect(sig.ignore, exported_txs.m_signers))
+        if (should_sign(sig))
         {
           THROW_WALLET_EXCEPTION_IF(found, error::wallet_internal_error, "More than one transaction is final");
           THROW_WALLET_EXCEPTION_IF(
@@ -9132,9 +9173,10 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs_inout, std::vector<
 
   exported_txs.m_signers.insert(local_signer);
 
-  // Do not expose signatures until all nonce material for the selected inputs
-  // has been erased from the wallet cache.
-  clear_multisig_k_and_store(exported_txs);
+  // Do not expose signatures until all nonce material
+  // has been erased from the wallet cache. We erase all nonces so an attacker
+  // cannot mount an ROS attack across multiple tx signing rounds.
+  clear_multisig_k_and_store();
 
   for (const auto &entry: signed_tx_key_indices)
   {
@@ -15180,25 +15222,26 @@ void wallet2::get_multisig_k(size_t idx, const std::unordered_set<rct::key> &use
   THROW_WALLET_EXCEPTION(tools::error::multisig_export_needed);
 }
 //----------------------------------------------------------------------------------------------------
-void wallet2::clear_multisig_k_and_store(const multisig_tx_set &txs)
+void wallet2::clear_multisig_k_and_store()
 {
-  // Must succeed before any txset produced with these nonces is exposed.
   bool changed = false;
-  for (const auto &ptx: txs.m_ptx)
-  {
-    for (size_t idx: ptx.construction_data.selected_transfers)
-    {
-      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
-        "Multisig transaction references a transfer that is no longer in the wallet");
-      std::vector<rct::key> &multisig_k = m_transfers[idx].m_multisig_k;
-      if (multisig_k.empty())
-        continue;
-      memwipe(multisig_k.data(), multisig_k.size() * sizeof(multisig_k[0]));
-      multisig_k.clear();
-      changed = true;
-    }
-  }
+  const auto clear_nonces = [&changed](std::vector<rct::key> &nonces) {
+    if (nonces.empty())
+      return;
+    memwipe(nonces.data(), nonces.size() * sizeof(nonces[0]));
+    nonces.clear();
+    changed = true;
+  };
 
+  for (auto &td: m_transfers)
+    clear_nonces(td.m_multisig_k);
+
+  // A pending rescan can restore nonces for detached outputs. Keep the rows aligned
+  // with the rescan data so key images can still be updated.
+  for (auto &nonces: m_multisig_rescan_k)
+    clear_nonces(nonces);
+
+  // Persist the erasure before releasing signatures.
   if (changed)
     store();
 }
@@ -15387,9 +15430,8 @@ cryptonote::blobdata wallet2::export_multisig()
     // 'td.m_multisig_k' is an expansion of [{alpha_0, alpha_1, ...}, {alpha_0, alpha_1, ...}, {alpha_0, alpha_1, ...}],
     //    - A '{alpha_0, alpha_1, ...}' tuple contains a set of 'kAlphaComponents' nonces, which can be used for one
     //      signing attempt. Each output will gain 'nlr' tuples, so that every signing group can make one signing attempt.
-    //    - All tuples are always cleared after 1+ of them is used to sign a tx attempt (in sign_multisig_tx()), so
-    //      in practice, a call to this function only allows _one_ multisig signing cycle for each output (which can
-    //      include signing attempts for multiple signer groups).
+    //    - One export supports one signing cycle for the whole wallet. That cycle can include
+    //      multiple transactions and signing attempts for multiple signer groups.
     nlr *= multisig::signing::kAlphaComponents;
 
     for (size_t m = 0; m < nlr; ++m)
