@@ -31,6 +31,11 @@ only on inbound connections. When forwarding a transaction to the public
 network, `monerod` ignores the sender's fluff flag and uses Dandelion++ relay
 after a randomized delay.
 
+If any outbound anonymity network uses noise, individual transactions
+larger than approximately 59 KiB are rejected when submitted for relay.
+The daemon automatically splits larger batches of transactions into
+separate messages.
+
 With `disable_noise`, `monerod` sends ordinary transaction messages without
 cover traffic or the noise channel's size limit. The receiving peer still
 applies the forwarding delay.

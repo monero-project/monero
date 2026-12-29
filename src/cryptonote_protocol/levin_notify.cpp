@@ -183,6 +183,38 @@ namespace levin
       return out;
     }
 
+    // Serialize a prefix that fits in one noise message. A zero count means
+    // the first transaction cannot be relayed even on its own.
+    std::pair<std::size_t, epee::levin::message_writer> make_noise_batch(
+      epee::span<const blobdata> txs, const std::size_t noise_size)
+    {
+      // Each fragment has its own Levin header. The serialized message
+      // already includes the inner header.
+      constexpr auto header = sizeof(epee::levin::bucket_head2);
+      const auto limit = noise_size < 2 * header ? 0 : CRYPTONOTE_MAX_FRAGMENTS * (noise_size - header);
+
+      // Bound the initial serialization even for a large pool retry.
+      std::size_t count = 0;
+      std::size_t space = limit;
+      for (const auto& tx : txs)
+      {
+        if (tx.size() > space)
+          break;
+        space -= tx.size();
+        ++count;
+      }
+
+      // Halve the batch if portable storage framing puts it over the limit.
+      // Noise needs no padding. Send as stem for older Tor/I2P peers.
+      for (; count; count /= 2)
+      {
+        auto message = make_tx_message({txs.begin(), txs.begin() + count}, false, false);
+        if (message.buffer.size() <= limit)
+          return {count, std::move(message)};
+      }
+      return {0, epee::levin::message_writer{0}};
+    }
+
     epee::levin::message_writer make_tx_hash_message(std::vector<crypto::hash>&& txs)
     {
       NOTIFY_TX_POOL_HASH::request request{};
@@ -787,6 +819,11 @@ namespace levin
     return {!zone_->noise.empty(), CRYPTONOTE_NOISE_CHANNELS <= connection_count, has_outgoing};
   }
 
+  bool notify::tx_too_large_for_noise(const blobdata& tx) const
+  {
+    return zone_ && !zone_->noise.empty() && make_noise_batch({&tx, 1}, zone_->noise.size()).first == 0;
+  }
+
   void notify::new_out_connection()
   {
     if (!zone_ || zone_->noise.empty() || CRYPTONOTE_NOISE_CHANNELS <= zone_->connection_count)
@@ -884,26 +921,34 @@ namespace levin
         tx_relay = relay_method::local; // do not put into stempool embargo (hopefully not there already!).
       }
 
-      core_->on_transactions_relayed(epee::to_span(txs), tx_relay);
-
-      // Padding is not useful when using noise mode. Send as stem so receiver
-      // forwards in Dandelion++ mode.
-      epee::byte_slice message = epee::levin::make_fragmented_notify(
-        zone_->noise.size(), NOTIFY_NEW_TRANSACTIONS::ID, make_tx_message(std::move(txs), false, false)
-      );
-      if (CRYPTONOTE_MAX_FRAGMENTS * zone_->noise.size() < message.size())
+      auto remaining = epee::to_span(txs);
+      bool success = true;
+      while (!remaining.empty())
       {
-        MERROR("notify::send_txs provided message exceeding covert fragment size");
-        return false;
-      }
+        auto [count, request] = make_noise_batch(remaining, zone_->noise.size());
+        if (!count)
+        {
+          // A transaction already in the pool may predate the current proxy settings.
+          MERROR("Transaction too large for noise relay (" << remaining[0].size() << " bytes)");
+          success = false;
+          remaining.remove_prefix(1);
+          continue;
+        }
 
-      for (std::size_t channel = 0; channel < zone_->channels.size(); ++channel)
-      {
-        boost::asio::dispatch(
-          zone_->channels[channel].strand,
-          queue_covert_notify{zone_, message.clone(), channel}
+        auto message = epee::levin::make_fragmented_notify(
+          zone_->noise.size(), NOTIFY_NEW_TRANSACTIONS::ID, std::move(request)
         );
+        core_->on_transactions_relayed({remaining.data(), count}, tx_relay);
+        for (std::size_t channel = 0; channel < zone_->channels.size(); ++channel)
+        {
+          boost::asio::dispatch(
+            zone_->channels[channel].strand,
+            queue_covert_notify{zone_, message.clone(), channel}
+          );
+        }
+        remaining.remove_prefix(count);
       }
+      return success;
     }
     else
     {

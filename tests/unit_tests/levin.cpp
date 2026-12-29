@@ -2443,6 +2443,59 @@ TEST_F(levin_notify, noise)
     }
 }
 
+TEST_F(levin_notify, noise_fragment_limit)
+{
+    using cryptonote::blobdata;
+    constexpr auto local = cryptonote::relay_method::local;
+    add_connection(false);
+    auto notifier = make_notifier(CRYPTONOTE_NOISE_BYTES, false, true);
+    ASSERT_LT(0u, io_service_.poll());
+
+    const auto receive = [&](unsigned fragments, const std::vector<blobdata>& expected) {
+        for (unsigned i = 0; i < fragments; ++i)
+        {
+            ASSERT_EQ(0u, receiver_.notified_size());
+            notifier->run_stems();
+            io_service_.restart();
+            ASSERT_LT(0u, io_service_.poll());
+            ASSERT_EQ(1u, contexts_.front()->process_send_queue());
+        }
+        ASSERT_EQ(1u, receiver_.notified_size());
+        auto notification = receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second;
+        EXPECT_FALSE(notification.dandelionpp_fluff);
+        EXPECT_EQ(expected, notification.txs);
+    };
+
+    // 20 * (3072 - 33) bytes, less the inner Levin header and 44 bytes of portable storage.
+    const blobdata oversized(60704, 'x');
+    EXPECT_FALSE(notifier->send_txs({oversized}, mock_tx_hashes(1), {}, local));
+    io_service_.poll();
+    EXPECT_EQ(0u, events_.relayed_method_size());
+
+    const std::vector<blobdata> largest{blobdata(60703, 'a')};
+    ASSERT_TRUE(notifier->send_txs(largest, mock_tx_hashes(1), {}, local));
+    receive(20, largest);
+    EXPECT_EQ(largest, events_.take_relayed(local));
+
+    // A second blob adds another four-byte length. One more byte forces a split.
+    std::vector<blobdata> pair{blobdata(30349, 'b'), blobdata(30350, 'c')};
+    ASSERT_TRUE(notifier->send_txs(pair, mock_tx_hashes(2), {}, local));
+    receive(20, pair);
+    EXPECT_EQ(pair, events_.take_relayed(local));
+
+    pair[0].push_back('b');
+    ASSERT_TRUE(notifier->send_txs(pair, mock_tx_hashes(2), {}, local));
+    receive(11, {pair[0]});
+    receive(11, {pair[1]});
+    EXPECT_EQ(pair, events_.take_relayed(local));
+
+    // A transaction that cannot fit on its own must not block other pool retries.
+    EXPECT_FALSE(notifier->send_txs({pair[0], oversized, pair[1]}, mock_tx_hashes(3), {}, local));
+    receive(11, {pair[0]});
+    receive(11, {pair[1]});
+    EXPECT_EQ(pair, events_.take_relayed(local));
+}
+
 TEST_F(levin_notify, noise_stem)
 {
     for (unsigned count = 0; count < 10; ++count)

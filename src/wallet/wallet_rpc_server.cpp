@@ -2170,6 +2170,12 @@ namespace tools
     {
       m_wallet->commit_tx(ptx);
     }
+    catch (const tools::error::tx_rejected& e)
+    {
+      er.code = WALLET_RPC_ERROR_CODE_GENERIC_TRANSFER_ERROR;
+      er.message = e.what();
+      return false;
+    }
     catch(const std::exception &e)
     {
       er.code = WALLET_RPC_ERROR_CODE_GENERIC_TRANSFER_ERROR;

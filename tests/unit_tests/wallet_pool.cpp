@@ -298,6 +298,7 @@ namespace
         cryptonote::COMMAND_RPC_GET_TRANSACTIONS::response &)>;
     using hashes_reply = std::function<void(const cryptonote::COMMAND_RPC_GET_HASHES_FAST::request &,
         cryptonote::COMMAND_RPC_GET_HASHES_FAST::response &)>;
+    using submission_reply = std::function<void(cryptonote::COMMAND_RPC_SEND_RAW_TX::response &)>;
 
     class pool_http_client : public net::http::client
     {
@@ -305,15 +306,29 @@ namespace
         pool_reply reply;
         transaction_reply tx_reply;
         hashes_reply hash_reply;
+        submission_reply submit_reply;
 
     public:
-        pool_http_client(const pool_reply &reply, const transaction_reply &tx_reply, const hashes_reply &hash_reply)
-            : reply(reply), tx_reply(tx_reply), hash_reply(hash_reply) {}
+        pool_http_client(const pool_reply &reply, const transaction_reply &tx_reply, const hashes_reply &hash_reply,
+            const submission_reply &submit_reply)
+            : reply(reply), tx_reply(tx_reply), hash_reply(hash_reply), submit_reply(submit_reply) {}
 
         bool invoke(const boost::string_ref uri, const boost::string_ref method, const boost::string_ref body,
             std::chrono::milliseconds timeout, const epee::net_utils::http::http_response_info **result,
             const epee::net_utils::http::fields_list &headers) override
         {
+            if (uri == "/sendrawtransaction")
+            {
+                EXPECT_TRUE(bool(submit_reply));
+                if (!submit_reply)
+                    return false;
+                cryptonote::COMMAND_RPC_SEND_RAW_TX::response submission{};
+                submit_reply(submission);
+                response.m_response_code = 200;
+                response.m_body = epee::serialization::store_t_to_json(submission);
+                *result = &response;
+                return true;
+            }
             if (uri == "/gethashes.bin")
             {
                 EXPECT_TRUE(bool(hash_reply));
@@ -385,15 +400,16 @@ namespace
         pool_reply reply;
         transaction_reply tx_reply;
         hashes_reply hash_reply;
+        submission_reply submit_reply;
 
     public:
         explicit pool_http_client_factory(const pool_reply &reply, const transaction_reply &tx_reply = {},
-            const hashes_reply &hash_reply = {})
-            : reply(reply), tx_reply(tx_reply), hash_reply(hash_reply) {}
+            const hashes_reply &hash_reply = {}, const submission_reply &submit_reply = {})
+            : reply(reply), tx_reply(tx_reply), hash_reply(hash_reply), submit_reply(submit_reply) {}
 
         std::unique_ptr<epee::net_utils::http::abstract_http_client> create() override
         {
-            return std::unique_ptr<epee::net_utils::http::abstract_http_client>(new pool_http_client(reply, tx_reply, hash_reply));
+            return std::unique_ptr<epee::net_utils::http::abstract_http_client>(new pool_http_client(reply, tx_reply, hash_reply, submit_reply));
         }
     };
 
@@ -429,6 +445,35 @@ namespace
         info.tx_hash = cryptonote::get_transaction_hash(tx);
         info.tx_blob = cryptonote::tx_to_blob(tx);
         response.added_pool_txs.push_back(info);
+    }
+}
+
+TEST(wallet_pool, distinguishes_relay_limit_from_transaction_weight)
+{
+    for (const bool relay_limit : {true, false})
+    {
+        const auto reject = [relay_limit](cryptonote::COMMAND_RPC_SEND_RAW_TX::response &res)
+        {
+            res.status = "Failed";
+            res.reason = "untrusted daemon text";
+            res.too_big = true;
+            res.not_relayed = relay_limit;
+        };
+        tools::wallet2 wallet(cryptonote::MAINNET, 1, true,
+            std::unique_ptr<epee::net_utils::http::http_client_factory>(new pool_http_client_factory({}, {}, {}, reject)));
+        wallet.set_trusted_daemon(false);
+        tools::wallet2::pending_tx ptx{};
+        try
+        {
+            wallet.commit_tx(ptx);
+            FAIL() << "Expected transaction rejection";
+        }
+        catch (const tools::error::tx_rejected &e)
+        {
+            EXPECT_EQ(relay_limit ? "Transaction too large to relay." : "too big", e.reason());
+            EXPECT_NE(std::string::npos, std::string(e.what()).find(e.reason()));
+            EXPECT_EQ(std::string::npos, std::string(e.what()).find("untrusted daemon text"));
+        }
     }
 }
 
