@@ -77,6 +77,11 @@ public:
         return wallet.m_blockchain;
     }
 
+    static void set_daemon_height(tools::wallet2 &wallet, uint64_t height)
+    {
+        wallet.m_node_rpc_proxy.set_height(height);
+    }
+
     static uint64_t pool_query_time(const tools::wallet2 &wallet)
     {
         return wallet.m_pool_info_query_time;
@@ -614,6 +619,51 @@ TEST(wallet_pool, retries_pool_after_stopped_refresh)
     EXPECT_EQ(2, queries);
     EXPECT_EQ(1, callback.pool_receipts);
     EXPECT_EQ(2, wallet_pool_test::pool_query_time(w));
+}
+
+TEST(wallet_pool, fast_refresh_uses_only_checkpoints_reached_by_daemon)
+{
+    cryptonote::block genesis;
+    crypto::hash daemon_tip;
+    uint64_t daemon_height = 1;
+    const auto reply = [&](const cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::request &request,
+        cryptonote::COMMAND_RPC_GET_BLOCKS_FAST::response &response)
+    {
+        ASSERT_FALSE(request.block_ids.empty());
+        response.current_height = daemon_height;
+        // If the wallet jumped ahead, the only common block is genesis.
+        if (request.block_ids.front() != daemon_tip)
+            add_refresh_block(response, genesis);
+    };
+    const auto hash_reply = [&](const cryptonote::COMMAND_RPC_GET_HASHES_FAST::request &,
+        cryptonote::COMMAND_RPC_GET_HASHES_FAST::response &response)
+    {
+        response.current_height = daemon_height;
+        response.start_height = daemon_height - 1;
+        response.m_block_ids.push_back(daemon_tip);
+    };
+    tools::wallet2 w(cryptonote::MAINNET, 1, true,
+        std::unique_ptr<epee::net_utils::http::http_client_factory>(
+            new pool_http_client_factory(reply, {}, hash_reply)));
+    ASSERT_TRUE(w.init(""));
+    wallet_pool_test::prepare_refresh(w);
+    genesis = wallet_pool_test::genesis(w);
+    w.set_refresh_from_block_height(10001);
+
+    // Let the daemon catch up from genesis to the mainnet checkpoints at 1000 and 10000.
+    cryptonote::checkpoints checkpoints;
+    ASSERT_TRUE(checkpoints.init_default_checkpoints(cryptonote::MAINNET));
+    for (uint64_t height : {1, 1001, 10001})
+    {
+        daemon_height = height;
+        daemon_tip = height == 1 ? cryptonote::get_block_hash(genesis) : checkpoints.get_points().at(height - 1);
+        wallet_pool_test::set_daemon_height(w, height);
+        w.refresh(true);
+        ASSERT_EQ(height, w.get_blockchain_current_height());
+        ASSERT_EQ(height - 1, wallet_pool_test::hashchain(w).offset());
+        EXPECT_EQ(daemon_tip, wallet_pool_test::hashchain(w)[height - 1]);
+        EXPECT_EQ(10001, w.get_refresh_from_block_height());
+    }
 }
 
 TEST(wallet_pool, restores_hashchain_after_incomplete_rebuild)
