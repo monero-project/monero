@@ -86,11 +86,11 @@ public:
       *where = HAVE_BLOCK_ALT_CHAIN;
     return true;
   }
-  bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const
+  bool have_block_unlocked(const crypto::hash& id, int *where = NULL, uint64_t *height = nullptr) const
   {
-    if (where)
-      *where = HAVE_BLOCK_ALT_CHAIN;
-    return true;
+    if (height)
+      *height = static_cast<uint8_t>(id.data[0]);
+    return have_block(id, where);
   }
   void get_blockchain_top(uint64_t& height, crypto::hash& top_id)const{height=0;top_id=crypto::null_hash;}
   bool handle_incoming_tx(const cryptonote::blobdata& tx_blob, cryptonote::transaction& tx, crypto::hash& txid, cryptonote::tx_verification_context& tvc, cryptonote::relay_method tx_relay, bool relayed) { return true; }
