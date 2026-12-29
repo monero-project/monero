@@ -56,6 +56,8 @@
 #include "serialization/wire/adapted/vector.h"
 #include "serialization/wire/json.h"
 #include "serialization/wire/wrapper/range.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "net.zmq"
@@ -290,19 +292,19 @@ namespace
 
   constexpr const std::array<context<chain_writer>, 2> chain_contexts =
   {{
-    {u8"json-full-chain_main", json_full_chain},
-    {u8"json-minimal-chain_main", minimal_chain_format<wire::json>}
+    {u8"json-full-chain_main"_u8c, json_full_chain},
+    {u8"json-minimal-chain_main"_u8c, minimal_chain_format<wire::json>}
   }};
 
   constexpr const std::array<context<miner_writer>, 1> miner_contexts =
   {{
-    {u8"json-full-miner_data", miner_data_format<wire::json>}
+    {u8"json-full-miner_data"_u8c, miner_data_format<wire::json>}
   }};
 
   constexpr const std::array<context<txpool_writer>, 2> txpool_contexts =
   {{
-    {u8"json-full-txpool_add", json_full_txpool},
-    {u8"json-minimal-txpool_add", minimal_txpool_format<wire::json>}
+    {u8"json-full-txpool_add"_u8c, json_full_txpool},
+    {u8"json-minimal-txpool_add"_u8c, minimal_txpool_format<wire::json>}
   }};
 
   template<typename T, std::size_t N>

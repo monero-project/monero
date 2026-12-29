@@ -27,6 +27,7 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <gtest/gtest.h>
+#include <utility>
 #include <boost/asio.hpp>
 #include <boost/filesystem.hpp>
 #include <algorithm>

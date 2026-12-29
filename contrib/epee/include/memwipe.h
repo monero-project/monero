@@ -61,7 +61,7 @@ namespace tools {
 
     /// Destroy the contents of the contained type.
     void scrub() {
-      static_assert(std::is_pod<T>::value,
+      static_assert((std::is_standard_layout_v<T> && std::is_trivial_v<T>),
                     "T cannot be auto-scrubbed. T must be POD.");
       static_assert(std::is_trivially_destructible<T>::value,
                     "T cannot be auto-scrubbed. T must be trivially destructable.");

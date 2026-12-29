@@ -44,8 +44,8 @@ extern "C"
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "crypto"
 
-#if __cplusplus >= 202002L
 #include <type_traits>
+#if defined(__cpp_lib_is_layout_compatible)
 static_assert(std::is_layout_compatible_v<mx25519_pubkey, crypto::x25519_pubkey>);
 static_assert(std::is_layout_compatible_v<mx25519_privkey, crypto::x25519_scalar>);
 static_assert(std::is_layout_compatible_v<mx25519_privkey, crypto::x25519_secret_key>);

@@ -50,19 +50,21 @@ extern "C" {
 #include "crypto/crypto-ops.h"
 }
 
+#include "static_string.h"
+using namespace epee::literals;
 namespace net
 {
     namespace
     {
-        constexpr const char tld[] = u8".onion";
+        constexpr const auto& tld = u8".onion"_u8c;
         constexpr const char unknown_host[] = "<unknown tor host>";
 
         //! Length of V1 and V2 onion addresses (in characters).
         constexpr const unsigned legacy_length = 16;
         constexpr const unsigned v3_length = 56;
 
-        constexpr const char base32_alphabet[] =
-            u8"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz234567";
+        constexpr const auto& base32_alphabet =
+            u8"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz234567"_u8c;
 
         expect<void> host_check(boost::string_ref host) noexcept
         {

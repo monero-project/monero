@@ -67,6 +67,8 @@
 #include "string_tools.h"
 #include "common/util.h"
 #include "crypto/crypto.h"
+#include "static_string.h"
+using namespace epee::literals;
 
 namespace {
 namespace http = epee::net_utils::http;
@@ -243,7 +245,7 @@ http::http_request_info make_request(const fields& args, const std::string& uri 
   request.m_http_method_str = "NOP";
   request.m_URI = uri;
   request.m_header_info.m_etc_fields.push_back(
-    std::make_pair(u8"authorization", std::move(out))
+    std::make_pair(u8"authorization"_u8c, std::move(out))
   );
   return request;
 }
@@ -257,7 +259,7 @@ http::http_response_info make_response(const auth_responses& choices)
     write_fields(out, choice);
 
     response.m_header_info.m_etc_fields.push_back(
-      std::make_pair(u8"WWW-authenticate", std::move(out))
+      std::make_pair(u8"WWW-authenticate"_u8c, std::move(out))
     );
   }
   return response;
@@ -265,7 +267,7 @@ http::http_response_info make_response(const auth_responses& choices)
 
 bool has_same_fields(const auth_responses& in)
 {
-  const std::vector<std::string> check{u8"nonce", u8"qop", u8"realm", u8"stale"};
+  const std::vector<std::string> check{u8"nonce"_u8c, u8"qop"_u8c, u8"realm"_u8c, u8"stale"_u8c};
   
   auto current = in.begin();
   const auto end = in.end();
@@ -290,11 +292,11 @@ bool has_same_fields(const auth_responses& in)
 bool is_unauthorized(const http::http_response_info& response)
 {
   EXPECT_EQ(401, response.m_response_code);
-  EXPECT_STREQ(u8"Unauthorized", response.m_response_comment.c_str());
-  EXPECT_STREQ(u8"text/html", response.m_mime_tipe.c_str());
+  EXPECT_STREQ(u8"Unauthorized"_u8c, response.m_response_comment.c_str());
+  EXPECT_STREQ(u8"text/html"_u8c, response.m_mime_tipe.c_str());
   return response.m_response_code == 401 &&
-    response.m_response_comment == u8"Unauthorized" &&
-    response.m_mime_tipe == u8"text/html";
+    response.m_response_comment == u8"Unauthorized"_u8c &&
+    response.m_mime_tipe == u8"text/html"_u8c;
 }
 
 fields parse_fields(const std::string& value)
@@ -304,11 +306,11 @@ fields parse_fields(const std::string& value)
   fields out{};
   const bool rc = qi::parse(
     value.begin(), value.end(),
-    qi::lit(u8"Digest ") >> ((
+    qi::lit(u8"Digest "_u8c) >> ((
         +qi::ascii::alpha >>
         qi::lit('=') >> (
           (qi::lit('"') >> +(qi::ascii::char_ - '"') >> qi::lit('"')) |
-          +(qi::ascii::graph - qi::ascii::char_(u8"()<>@,;:\\\"/[]?={}"))
+          +(qi::ascii::graph - qi::ascii::char_(u8"()<>@,;:\\\"/[]?={}"_u8c))
         )
       ) % ','
     ) >> qi::eoi,
@@ -328,7 +330,7 @@ auth_responses parse_response(const http::http_response_info& response)
   for (auto current = response.m_additional_fields.begin();; ++current)
   {
     current = std::find_if(current, end, [] (const std::pair<std::string, std::string>& field) {
-        return boost::equals(u8"WWW-authenticate", field.first);
+        return boost::equals(u8"WWW-authenticate"_u8c, field.first);
     });
 
     if (current == end)
@@ -364,9 +366,9 @@ std::string sha256_hex(const std::string& in)
 
 std::string get_a1(const http::login& user, const fields& src)
 {
-  const std::string& realm = src.at(u8"realm");
+  const std::string& realm = src.at(u8"realm"_u8c);
   return boost::join(
-    std::vector<std::string>{user.username, realm, std::string(user.password.data(), user.password.size())}, u8":"
+    std::vector<std::string>{user.username, realm, std::string(user.password.data(), user.password.size())}, u8":"_u8c
   );
 }
 
@@ -377,23 +379,23 @@ std::string get_a1(const http::login& user, const auth_responses& responses)
 
 std::string get_a1_sess(const http::login& user, const std::string& cnonce, const auth_responses& responses)
 {
-  const std::string& nonce = responses.at(0).at(u8"nonce");
+  const std::string& nonce = responses.at(0).at(u8"nonce"_u8c);
   return boost::join(
-    std::vector<std::string>{md5_hex(get_a1(user, responses)), nonce, cnonce}, u8":"
+    std::vector<std::string>{md5_hex(get_a1(user, responses)), nonce, cnonce}, u8":"_u8c
   );
 }
 
 std::string get_sha256_a1_sess(const http::login& user, const std::string& cnonce, const auth_responses& responses)
 {
-  const std::string& nonce = responses.at(0).at(u8"nonce");
+  const std::string& nonce = responses.at(0).at(u8"nonce"_u8c);
   return boost::join(
-    std::vector<std::string>{sha256_hex(get_a1(user, responses)), nonce, cnonce}, u8":"
+    std::vector<std::string>{sha256_hex(get_a1(user, responses)), nonce, cnonce}, u8":"_u8c
   );
 }
 
 std::string get_a2(const std::string& uri)
 {
-  return boost::join(std::vector<std::string>{"NOP", uri}, u8":");
+  return boost::join(std::vector<std::string>{"NOP", uri}, u8":"_u8c);
 }
 
 std::string get_nc(std::uint32_t count)
@@ -507,10 +509,10 @@ TEST(HTTP_Server_Auth, MissingAuth)
 TEST(HTTP_Server_Auth, BadSyntax)
 {
   http::http_server_auth auth{{"foo", "bar"}, rng};
-  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"algorithm", "fo\xFF"}}))));
-  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"cnonce", "\"000\xFF\""}}))));
-  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"cnonce \xFF =", "\"000\xFF\""}}))));
-  EXPECT_TRUE(bool(auth.get_response(make_request({{u8" \xFF cnonce", "\"000\xFF\""}}))));
+  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"algorithm"_u8c, "fo\xFF"}}))));
+  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"cnonce"_u8c, "\"000\xFF\""}}))));
+  EXPECT_TRUE(bool(auth.get_response(make_request({{u8"cnonce \xFF ="_u8c, "\"000\xFF\""}}))));
+  EXPECT_TRUE(bool(auth.get_response(make_request({{u8" \xFF cnonce"_u8c, "\"000\xFF\""}}))));
 }
 
 TEST(HTTP_Server_Auth, MD5)
@@ -526,7 +528,7 @@ TEST(HTTP_Server_Auth, MD5)
   ASSERT_LE(2u, fields.size());
   EXPECT_TRUE(has_same_fields(fields));
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -535,15 +537,15 @@ TEST(HTTP_Server_Auth, MD5)
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = md5_hex(
-    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
@@ -556,8 +558,8 @@ TEST(HTTP_Server_Auth, MD5)
   ASSERT_LE(2u, fields2.size());
   EXPECT_TRUE(has_same_fields(fields2));
 
-  EXPECT_NE(nonce, fields2[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", fields2[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, fields2[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, fields2[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, MD5_sess)
@@ -575,7 +577,7 @@ TEST(HTTP_Server_Auth, MD5_sess)
   ASSERT_LE(2u, fields.size());
   EXPECT_TRUE(has_same_fields(fields));
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -584,17 +586,17 @@ TEST(HTTP_Server_Auth, MD5_sess)
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = md5_hex(
-    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"md5-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"md5-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
@@ -607,8 +609,8 @@ TEST(HTTP_Server_Auth, MD5_sess)
   ASSERT_LE(2u, fields2.size());
   EXPECT_TRUE(has_same_fields(fields2));
 
-  EXPECT_NE(nonce, fields2[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", fields2[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, fields2[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, fields2[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, MD5_auth)
@@ -627,7 +629,7 @@ TEST(HTTP_Server_Auth, MD5_auth)
   ASSERT_LE(2u, parsed.size());
   EXPECT_TRUE(has_same_fields(parsed));
 
-  const std::string& nonce = parsed[0].at(u8"nonce");
+  const std::string& nonce = parsed[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -639,21 +641,21 @@ TEST(HTTP_Server_Auth, MD5_auth)
   const auto generate_auth = [&] {
     return md5_hex(
       boost::join(
-        std::vector<std::string>{md5_hex(a1), nonce, nc, cnonce, qop, md5_hex(a2)}, u8":"
+        std::vector<std::string>{md5_hex(a1), nonce, nc, cnonce, qop, md5_hex(a2)}, u8":"_u8c
       )
     );
   };
 
   fields args{
-    {u8"algorithm", quoted(u8"md5")},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nc", nc},
-    {u8"nonce", quoted(nonce)},
-    {u8"qop", quoted(qop)},
-    {u8"realm", quoted(parsed[0].at(u8"realm"))},
-    {u8"response", quoted(generate_auth())},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, quoted(u8"md5"_u8c)},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nc"_u8c, nc},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"qop"_u8c, quoted(qop)},
+    {u8"realm"_u8c, quoted(parsed[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(generate_auth())},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   };
 
   const auto request = make_request(args, uri);
@@ -662,8 +664,8 @@ TEST(HTTP_Server_Auth, MD5_auth)
   for (unsigned i = 2; i < 20; ++i)
   {
     nc = get_nc(i);
-    args.at(u8"nc") = nc;
-    args.at(u8"response") = quoted(generate_auth());
+    args.at(u8"nc"_u8c) = nc;
+    args.at(u8"response"_u8c) = quoted(generate_auth());
     EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
@@ -675,8 +677,8 @@ TEST(HTTP_Server_Auth, MD5_auth)
   ASSERT_LE(2u, parsed_replay.size());
   EXPECT_TRUE(has_same_fields(parsed_replay));
 
-  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, parsed_replay[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, MD5_sess_auth)
@@ -695,7 +697,7 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
   ASSERT_LE(2u, parsed.size());
   EXPECT_TRUE(has_same_fields(parsed));
 
-  const std::string& nonce = parsed[0].at(u8"nonce");
+  const std::string& nonce = parsed[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -707,21 +709,21 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
   const auto generate_auth = [&] {
     return md5_hex(
       boost::join(
-        std::vector<std::string>{md5_hex(a1), nonce, nc, cnonce, qop, md5_hex(a2)}, u8":"
+        std::vector<std::string>{md5_hex(a1), nonce, nc, cnonce, qop, md5_hex(a2)}, u8":"_u8c
       )
     );
   };
 
   fields args{
-    {u8"algorithm", u8"md5-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nc", nc},
-    {u8"nonce", quoted(nonce)},
-    {u8"qop", qop},
-    {u8"realm", quoted(parsed[0].at(u8"realm"))},
-    {u8"response", quoted(generate_auth())},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"md5-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nc"_u8c, nc},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"qop"_u8c, qop},
+    {u8"realm"_u8c, quoted(parsed[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(generate_auth())},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   };
 
   const auto request = make_request(args, uri);
@@ -730,8 +732,8 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
   for (unsigned i = 2; i < 20; ++i)
   {
     nc = get_nc(i);
-    args.at(u8"nc") = nc;
-    args.at(u8"response") = quoted(generate_auth());
+    args.at(u8"nc"_u8c) = nc;
+    args.at(u8"response"_u8c) = quoted(generate_auth());
     EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
@@ -743,8 +745,8 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
   ASSERT_LE(2u, parsed_replay.size());
   EXPECT_TRUE(has_same_fields(parsed_replay));
 
-  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, parsed_replay[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, Algorithms)
@@ -758,17 +760,17 @@ TEST(HTTP_Server_Auth, Algorithms)
 
   const auto parsed = parse_response(*response);
   ASSERT_EQ(4u, parsed.size()); // sha256-sess, sha256, md5-sess, md5
-  EXPECT_STREQ(u8"SHA-256-sess", parsed[0].at(u8"algorithm").c_str());
-  EXPECT_STREQ(u8"SHA-256", parsed[1].at(u8"algorithm").c_str());
-  EXPECT_STREQ(u8"MD5-sess", parsed[2].at(u8"algorithm").c_str());
-  EXPECT_STREQ(u8"MD5", parsed[3].at(u8"algorithm").c_str());
+  EXPECT_STREQ(u8"SHA-256-sess"_u8c, parsed[0].at(u8"algorithm"_u8c).c_str());
+  EXPECT_STREQ(u8"SHA-256"_u8c, parsed[1].at(u8"algorithm"_u8c).c_str());
+  EXPECT_STREQ(u8"MD5-sess"_u8c, parsed[2].at(u8"algorithm"_u8c).c_str());
+  EXPECT_STREQ(u8"MD5"_u8c, parsed[3].at(u8"algorithm"_u8c).c_str());
 
   for (const auto& challenge : parsed)
   {
-    EXPECT_STREQ(u8"auth", challenge.at(u8"qop").c_str()); // RFC 7616: qop MUST be used
-    EXPECT_STREQ(u8"monero-rpc", challenge.at(u8"realm").c_str());
-    EXPECT_EQ(24u, challenge.at(u8"nonce").size());
-    EXPECT_STREQ(u8"false", challenge.at(u8"stale").c_str());
+    EXPECT_STREQ(u8"auth"_u8c, challenge.at(u8"qop"_u8c).c_str()); // RFC 7616: qop MUST be used
+    EXPECT_STREQ(u8"monero-rpc"_u8c, challenge.at(u8"realm"_u8c).c_str());
+    EXPECT_EQ(24u, challenge.at(u8"nonce"_u8c).size());
+    EXPECT_STREQ(u8"false"_u8c, challenge.at(u8"stale"_u8c).c_str());
   }
 }
 
@@ -783,15 +785,15 @@ TEST(HTTP_Server_Auth, DisableMD5_Algorithms)
 
   const auto parsed = parse_response(*response);
   ASSERT_EQ(2u, parsed.size()); // sha256-sess, sha256 only
-  EXPECT_STREQ(u8"SHA-256-sess", parsed[0].at(u8"algorithm").c_str());
-  EXPECT_STREQ(u8"SHA-256", parsed[1].at(u8"algorithm").c_str());
+  EXPECT_STREQ(u8"SHA-256-sess"_u8c, parsed[0].at(u8"algorithm"_u8c).c_str());
+  EXPECT_STREQ(u8"SHA-256"_u8c, parsed[1].at(u8"algorithm"_u8c).c_str());
 
   for (const auto& challenge : parsed)
   {
-    EXPECT_STREQ(u8"auth", challenge.at(u8"qop").c_str());
-    EXPECT_STREQ(u8"monero-rpc", challenge.at(u8"realm").c_str());
-    EXPECT_EQ(24u, challenge.at(u8"nonce").size());
-    EXPECT_STREQ(u8"false", challenge.at(u8"stale").c_str());
+    EXPECT_STREQ(u8"auth"_u8c, challenge.at(u8"qop"_u8c).c_str());
+    EXPECT_STREQ(u8"monero-rpc"_u8c, challenge.at(u8"realm"_u8c).c_str());
+    EXPECT_EQ(24u, challenge.at(u8"nonce"_u8c).size());
+    EXPECT_STREQ(u8"false"_u8c, challenge.at(u8"stale"_u8c).c_str());
   }
 }
 
@@ -807,23 +809,23 @@ TEST(HTTP_Server_Auth, DisableMD5_RejectsMD5)
   const auto fields = parse_response(*response);
   ASSERT_EQ(2u, fields.size());
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   const std::string uri{"/some_foo_thing"};
 
   const std::string a1 = get_a1(user, fields);
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = md5_hex(
-    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"md5"},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"md5"_u8c},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   // MD5 auth must be rejected
@@ -832,11 +834,11 @@ TEST(HTTP_Server_Auth, DisableMD5_RejectsMD5)
   EXPECT_TRUE(is_unauthorized(*rejected));
 
   const auto request_default = make_request({
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   const auto rejected_default = auth.get_response(request_default);
@@ -856,23 +858,23 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256)
   const auto fields = parse_response(*response);
   ASSERT_EQ(2u, fields.size());
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   const std::string uri{"/some_foo_thing"};
 
   const std::string a1 = get_a1(user, fields);
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = sha256_hex(
-    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"sha-256"},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"sha-256"_u8c},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   // SHA-256 auth must succeed
@@ -893,24 +895,24 @@ TEST(HTTP_Server_Auth, DisableMD5_RejectsMD5Sess)
   const auto fields = parse_response(*response);
   ASSERT_EQ(2u, fields.size());
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   const std::string uri{"/some_foo_thing"};
 
   const std::string a1 = get_a1_sess(user, cnonce, fields);
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = md5_hex(
-    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{md5_hex(a1), nonce, md5_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"md5-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"md5-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   // MD5-sess auth must be rejected
@@ -933,24 +935,24 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Sess)
   const auto fields = parse_response(*response);
   ASSERT_EQ(2u, fields.size());
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   const std::string uri{"/some_foo_thing"};
 
   const std::string a1 = get_sha256_a1_sess(user, cnonce, fields);
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = sha256_hex(
-    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"sha-256-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"sha-256-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   // SHA-256-sess auth must succeed
@@ -963,8 +965,8 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Sess)
 
   const auto fields2 = parse_response(*replay);
   ASSERT_EQ(2u, fields2.size());
-  EXPECT_NE(nonce, fields2[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", fields2[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, fields2[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, fields2[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Auth)
@@ -983,7 +985,7 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Auth)
   ASSERT_EQ(2u, parsed.size());
   EXPECT_TRUE(has_same_fields(parsed));
 
-  const std::string& nonce = parsed[0].at(u8"nonce");
+  const std::string& nonce = parsed[0].at(u8"nonce"_u8c);
   const std::string uri{"/some_foo_thing"};
 
   const std::string a1 = get_a1(user, parsed);
@@ -993,21 +995,21 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Auth)
   const auto generate_auth = [&] {
     return sha256_hex(
       boost::join(
-        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"
+        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"_u8c
       )
     );
   };
 
   fields args{
-    {u8"algorithm", quoted(u8"sha-256")},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nc", nc},
-    {u8"nonce", quoted(nonce)},
-    {u8"qop", quoted(qop)},
-    {u8"realm", quoted(parsed[0].at(u8"realm"))},
-    {u8"response", quoted(generate_auth())},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, quoted(u8"sha-256"_u8c)},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nc"_u8c, nc},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"qop"_u8c, quoted(qop)},
+    {u8"realm"_u8c, quoted(parsed[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(generate_auth())},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   };
 
   const auto request = make_request(args, uri);
@@ -1016,8 +1018,8 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Auth)
   for (unsigned i = 2; i < 20; ++i)
   {
     nc = get_nc(i);
-    args.at(u8"nc") = nc;
-    args.at(u8"response") = quoted(generate_auth());
+    args.at(u8"nc"_u8c) = nc;
+    args.at(u8"response"_u8c) = quoted(generate_auth());
     EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
@@ -1029,8 +1031,8 @@ TEST(HTTP_Server_Auth, DisableMD5_AcceptsSHA256Auth)
   const auto parsed_replay = parse_response(*replay);
   ASSERT_EQ(2u, parsed_replay.size());
   EXPECT_TRUE(has_same_fields(parsed_replay));
-  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, parsed_replay[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, SHA256)
@@ -1046,7 +1048,7 @@ TEST(HTTP_Server_Auth, SHA256)
   ASSERT_EQ(4u, fields.size());
   EXPECT_TRUE(has_same_fields(fields));
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -1055,16 +1057,16 @@ TEST(HTTP_Server_Auth, SHA256)
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = sha256_hex(
-    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"sha-256"},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"sha-256"_u8c},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
@@ -1077,8 +1079,8 @@ TEST(HTTP_Server_Auth, SHA256)
   ASSERT_EQ(4u, fields2.size());
   EXPECT_TRUE(has_same_fields(fields2));
 
-  EXPECT_NE(nonce, fields2[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", fields2[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, fields2[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, fields2[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, SHA256_sess)
@@ -1096,7 +1098,7 @@ TEST(HTTP_Server_Auth, SHA256_sess)
   ASSERT_EQ(4u, fields.size());
   EXPECT_TRUE(has_same_fields(fields));
 
-  const std::string& nonce = fields[0].at(u8"nonce");
+  const std::string& nonce = fields[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -1105,17 +1107,17 @@ TEST(HTTP_Server_Auth, SHA256_sess)
   const std::string a2 = get_a2(uri);
 
   const std::string auth_code = sha256_hex(
-    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":")
+    boost::join(std::vector<std::string>{sha256_hex(a1), nonce, sha256_hex(a2)}, u8":"_u8c)
   );
 
   const auto request = make_request({
-    {u8"algorithm", u8"sha-256-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nonce", quoted(nonce)},
-    {u8"realm", quoted(fields[0].at(u8"realm"))},
-    {u8"response", quoted(auth_code)},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"sha-256-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"realm"_u8c, quoted(fields[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(auth_code)},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
@@ -1128,8 +1130,8 @@ TEST(HTTP_Server_Auth, SHA256_sess)
   ASSERT_EQ(4u, fields2.size());
   EXPECT_TRUE(has_same_fields(fields2));
 
-  EXPECT_NE(nonce, fields2[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", fields2[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, fields2[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, fields2[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, SHA256_auth)
@@ -1148,7 +1150,7 @@ TEST(HTTP_Server_Auth, SHA256_auth)
   ASSERT_EQ(4u, parsed.size());
   EXPECT_TRUE(has_same_fields(parsed));
 
-  const std::string& nonce = parsed[0].at(u8"nonce");
+  const std::string& nonce = parsed[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -1160,21 +1162,21 @@ TEST(HTTP_Server_Auth, SHA256_auth)
   const auto generate_auth = [&] {
     return sha256_hex(
       boost::join(
-        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"
+        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"_u8c
       )
     );
   };
 
   fields args{
-    {u8"algorithm", quoted(u8"sha-256")},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nc", nc},
-    {u8"nonce", quoted(nonce)},
-    {u8"qop", quoted(qop)},
-    {u8"realm", quoted(parsed[0].at(u8"realm"))},
-    {u8"response", quoted(generate_auth())},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, quoted(u8"sha-256"_u8c)},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nc"_u8c, nc},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"qop"_u8c, quoted(qop)},
+    {u8"realm"_u8c, quoted(parsed[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(generate_auth())},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   };
 
   const auto request = make_request(args, uri);
@@ -1183,8 +1185,8 @@ TEST(HTTP_Server_Auth, SHA256_auth)
   for (unsigned i = 2; i < 20; ++i)
   {
     nc = get_nc(i);
-    args.at(u8"nc") = nc;
-    args.at(u8"response") = quoted(generate_auth());
+    args.at(u8"nc"_u8c) = nc;
+    args.at(u8"response"_u8c) = quoted(generate_auth());
     EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
@@ -1196,8 +1198,8 @@ TEST(HTTP_Server_Auth, SHA256_auth)
   ASSERT_EQ(4u, parsed_replay.size());
   EXPECT_TRUE(has_same_fields(parsed_replay));
 
-  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, parsed_replay[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Server_Auth, SHA256_sess_auth)
@@ -1216,7 +1218,7 @@ TEST(HTTP_Server_Auth, SHA256_sess_auth)
   ASSERT_EQ(4u, parsed.size());
   EXPECT_TRUE(has_same_fields(parsed));
 
-  const std::string& nonce = parsed[0].at(u8"nonce");
+  const std::string& nonce = parsed[0].at(u8"nonce"_u8c);
   EXPECT_EQ(24, nonce.size());
 
   const std::string uri{"/some_foo_thing"};
@@ -1228,21 +1230,21 @@ TEST(HTTP_Server_Auth, SHA256_sess_auth)
   const auto generate_auth = [&] {
     return sha256_hex(
       boost::join(
-        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"
+        std::vector<std::string>{sha256_hex(a1), nonce, nc, cnonce, qop, sha256_hex(a2)}, u8":"_u8c
       )
     );
   };
 
   fields args{
-    {u8"algorithm", u8"sha-256-sess"},
-    {u8"cnonce", quoted(cnonce)},
-    {u8"nc", nc},
-    {u8"nonce", quoted(nonce)},
-    {u8"qop", qop},
-    {u8"realm", quoted(parsed[0].at(u8"realm"))},
-    {u8"response", quoted(generate_auth())},
-    {u8"uri", quoted(uri)},
-    {u8"username", quoted(user.username)}
+    {u8"algorithm"_u8c, u8"sha-256-sess"_u8c},
+    {u8"cnonce"_u8c, quoted(cnonce)},
+    {u8"nc"_u8c, nc},
+    {u8"nonce"_u8c, quoted(nonce)},
+    {u8"qop"_u8c, qop},
+    {u8"realm"_u8c, quoted(parsed[0].at(u8"realm"_u8c))},
+    {u8"response"_u8c, quoted(generate_auth())},
+    {u8"uri"_u8c, quoted(uri)},
+    {u8"username"_u8c, quoted(user.username)}
   };
 
   const auto request = make_request(args, uri);
@@ -1251,8 +1253,8 @@ TEST(HTTP_Server_Auth, SHA256_sess_auth)
   for (unsigned i = 2; i < 20; ++i)
   {
     nc = get_nc(i);
-    args.at(u8"nc") = nc;
-    args.at(u8"response") = quoted(generate_auth());
+    args.at(u8"nc"_u8c) = nc;
+    args.at(u8"response"_u8c) = quoted(generate_auth());
     EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
@@ -1264,8 +1266,8 @@ TEST(HTTP_Server_Auth, SHA256_sess_auth)
   ASSERT_EQ(4u, parsed_replay.size());
   EXPECT_TRUE(has_same_fields(parsed_replay));
 
-  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
-  EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+  EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"_u8c));
+  EXPECT_STREQ(u8"true"_u8c, parsed_replay[0].at(u8"stale"_u8c).c_str());
 }
 
 TEST(HTTP_Auth, RFC7616_SHA256_Vector)
@@ -1281,13 +1283,13 @@ TEST(HTTP_Auth, RFC7616_SHA256_Vector)
     "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1";
 
   const std::string ha1 = sha256_hex(
-    boost::join(std::vector<std::string>{username, realm, password}, u8":")
+    boost::join(std::vector<std::string>{username, realm, password}, u8":"_u8c)
   );
   const std::string ha2 = sha256_hex(
-    boost::join(std::vector<std::string>{"GET", uri}, u8":")
+    boost::join(std::vector<std::string>{"GET", uri}, u8":"_u8c)
   );
   const std::string response = sha256_hex(
-    boost::join(std::vector<std::string>{ha1, nonce, u8"00000001", cnonce, u8"auth", ha2}, u8":")
+    boost::join(std::vector<std::string>{ha1, nonce, u8"00000001"_u8c, cnonce, u8"auth"_u8c, ha2}, u8":"_u8c)
   );
   EXPECT_STREQ(expected_response, response.c_str());
 }
@@ -1391,7 +1393,7 @@ TEST(HTTP_Auth, DogFood)
   const auth_responses parsed2 = parse_response(*response2);
   ASSERT_LE(1u, parsed1.size());
   ASSERT_LE(1u, parsed2.size());
-  EXPECT_NE(parsed1[0].at(u8"nonce"), parsed2[0].at(u8"nonce"));
+  EXPECT_NE(parsed1[0].at(u8"nonce"_u8c), parsed2[0].at(u8"nonce"_u8c));
 
   // with stale=true client should reset
   request.m_header_info.m_etc_fields.clear();
@@ -1426,11 +1428,11 @@ TEST(HTTP_Client_Auth, MissingAuthenticate)
 TEST(HTTP_Client_Auth, BadSyntax)
 {
   http::http_client_auth auth{{"foo", "bar"}};
-  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"realm", "fo\xFF"}}})));
-  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"domain", "fo\xFF"}}})));
-  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"nonce", "fo\xFF"}}})));
-  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"nonce \xFF =", "fo\xFF"}}})));
-  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8" \xFF nonce", "fo\xFF"}}})));
+  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"realm"_u8c, "fo\xFF"}}})));
+  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"domain"_u8c, "fo\xFF"}}})));
+  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"nonce"_u8c, "fo\xFF"}}})));
+  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8"nonce \xFF ="_u8c, "fo\xFF"}}})));
+  EXPECT_EQ(http::http_client_auth::kParseFailure, auth.handle_401(make_response({{{u8" \xFF nonce"_u8c, "fo\xFF"}}})));
 }
 
 TEST(HTTP_Client_Auth, MD5)
@@ -1443,15 +1445,15 @@ TEST(HTTP_Client_Auth, MD5)
 
   auto response = make_response({
     {
-      {u8"domain", quoted("ignored")},
-      {u8"nonce", quoted(nonce)},
-      {u8"REALM", quoted(realm)}
+      {u8"domain"_u8c, quoted("ignored")},
+      {u8"nonce"_u8c, quoted(nonce)},
+      {u8"REALM"_u8c, quoted(realm)}
     },
     {
-      {u8"algorithm", "null"},
-      {u8"domain", quoted("ignored")},
-      {u8"nonce", quoted(std::string{"e"} + nonce)},
-      {u8"realm", quoted(std::string{"e"} + realm)}
+      {u8"algorithm"_u8c, "null"},
+      {u8"domain"_u8c, quoted("ignored")},
+      {u8"nonce"_u8c, quoted(std::string{"e"} + nonce)},
+      {u8"realm"_u8c, quoted(std::string{"e"} + realm)}
     },
   });
 
@@ -1463,7 +1465,7 @@ TEST(HTTP_Client_Auth, MD5_auth)
   constexpr char method[] = "NOP";
   constexpr char nonce[] = "some crazy nonce";
   constexpr char opaque[] = "this is the opaque";
-  constexpr char qop[] = u8"ignore,auth,ignore";
+  constexpr const auto& qop = u8"ignore,auth,ignore"_u8c;
   constexpr char realm[] = "the only realm";
   constexpr char uri[] = "/some_file";
 
@@ -1472,19 +1474,19 @@ TEST(HTTP_Client_Auth, MD5_auth)
 
   auto response = make_response({
     {
-      {u8"algorithm", u8"MD5"},
-      {u8"domain", quoted("ignored")},
-      {u8"nonce", quoted(std::string{"e"} + nonce)},
-      {u8"realm", quoted(std::string{"e"} + realm)},
-      {u8"qop", quoted("some,thing,to,ignore")}
+      {u8"algorithm"_u8c, u8"MD5"_u8c},
+      {u8"domain"_u8c, quoted("ignored")},
+      {u8"nonce"_u8c, quoted(std::string{"e"} + nonce)},
+      {u8"realm"_u8c, quoted(std::string{"e"} + realm)},
+      {u8"qop"_u8c, quoted("some,thing,to,ignore")}
     },
     {
-      {u8"algorIthm", quoted(u8"md5")},
-      {u8"domain", quoted("ignored")},
-      {u8"noNce", quoted(nonce)},
-      {u8"opaque", quoted(opaque)},
-      {u8"realm", quoted(realm)},
-      {u8"QoP", quoted(qop)}
+      {u8"algorIthm"_u8c, quoted(u8"md5"_u8c)},
+      {u8"domain"_u8c, quoted("ignored")},
+      {u8"noNce"_u8c, quoted(nonce)},
+      {u8"opaque"_u8c, quoted(opaque)},
+      {u8"realm"_u8c, quoted(realm)},
+      {u8"QoP"_u8c, quoted(qop)}
     }
   });
 
@@ -1498,26 +1500,26 @@ TEST(HTTP_Client_Auth, MD5_auth)
     ASSERT_TRUE(bool(auth_field));
 
     const auto parsed = parse_fields(auth_field->second);
-    EXPECT_STREQ(u8"Authorization", auth_field->first.c_str());
-    EXPECT_STREQ(u8"MD5", parsed.at(u8"algorithm").c_str());
-    EXPECT_STREQ(nonce, parsed.at(u8"nonce").c_str());
-    EXPECT_STREQ(opaque, parsed.at(u8"opaque").c_str());
-    EXPECT_STREQ(u8"auth", parsed.at(u8"qop").c_str());
-    EXPECT_STREQ(uri, parsed.at(u8"uri").c_str());
-    EXPECT_EQ(user.username, parsed.at(u8"username"));
-    EXPECT_STREQ(realm, parsed.at(u8"realm").c_str());
-    EXPECT_EQ(nc, parsed.at(u8"nc"));
+    EXPECT_STREQ(u8"Authorization"_u8c, auth_field->first.c_str());
+    EXPECT_STREQ(u8"MD5"_u8c, parsed.at(u8"algorithm"_u8c).c_str());
+    EXPECT_STREQ(nonce, parsed.at(u8"nonce"_u8c).c_str());
+    EXPECT_STREQ(opaque, parsed.at(u8"opaque"_u8c).c_str());
+    EXPECT_STREQ(u8"auth"_u8c, parsed.at(u8"qop"_u8c).c_str());
+    EXPECT_STREQ(uri, parsed.at(u8"uri"_u8c).c_str());
+    EXPECT_EQ(user.username, parsed.at(u8"username"_u8c));
+    EXPECT_STREQ(realm, parsed.at(u8"realm"_u8c).c_str());
+    EXPECT_EQ(nc, parsed.at(u8"nc"_u8c));
 
     const std::string a1 = get_a1(user, parsed);
     const std::string a2 = get_a2(uri);
     const std::string auth_code = md5_hex(
-      boost::join(std::vector<std::string>{md5_hex(a1), nonce, nc, parsed.at(u8"cnonce"), u8"auth", md5_hex(a2)}, u8":")
+      boost::join(std::vector<std::string>{md5_hex(a1), nonce, nc, parsed.at(u8"cnonce"_u8c), u8"auth"_u8c, md5_hex(a2)}, u8":"_u8c)
     );
-    EXPECT_TRUE(boost::iequals(auth_code, parsed.at(u8"response")));
+    EXPECT_TRUE(boost::iequals(auth_code, parsed.at(u8"response"_u8c)));
   }
 
   EXPECT_EQ(http::http_client_auth::kBadPassword, auth.handle_401(response));
-  response.m_header_info.m_etc_fields.back().second.append(u8"," + write_fields({{u8"stale", u8"trUe"}}));
+  response.m_header_info.m_etc_fields.back().second.append(u8","_u8c + write_fields({{u8"stale"_u8c, u8"trUe"_u8c}}));
   EXPECT_EQ(http::http_client_auth::kSuccess, auth.handle_401(response));
 }
 
@@ -1535,26 +1537,26 @@ TEST(HTTP_Client_Auth, SHA256_auth_RFC7616)
 
   auto response = make_response({
     {
-      {u8"algorithm", u8"MD5"},
-      {u8"nonce", quoted(std::string{"e"} + nonce)},
-      {u8"opaque", quoted(std::string{"e"} + opaque)},
-      {u8"realm", quoted(std::string{"e"} + realm)},
-      {u8"qop", quoted(u8"auth")}
+      {u8"algorithm"_u8c, u8"MD5"_u8c},
+      {u8"nonce"_u8c, quoted(std::string{"e"} + nonce)},
+      {u8"opaque"_u8c, quoted(std::string{"e"} + opaque)},
+      {u8"realm"_u8c, quoted(std::string{"e"} + realm)},
+      {u8"qop"_u8c, quoted(u8"auth"_u8c)}
     },
     {
-      {u8"algorithm", u8"SHA-256"},
-      {u8"nonce", quoted(nonce)},
-      {u8"opaque", quoted(opaque)},
-      {u8"realm", quoted(realm)},
-      {u8"qop", quoted(u8"auth, auth-int")}
+      {u8"algorithm"_u8c, u8"SHA-256"_u8c},
+      {u8"nonce"_u8c, quoted(nonce)},
+      {u8"opaque"_u8c, quoted(opaque)},
+      {u8"realm"_u8c, quoted(realm)},
+      {u8"qop"_u8c, quoted(u8"auth, auth-int"_u8c)}
     }
   });
 
   EXPECT_EQ(http::http_client_auth::kSuccess, auth.handle_401(response));
 
   const std::string a1 =
-    boost::join(std::vector<std::string>{user.username, realm, std::string(user.password.data(), user.password.size())}, u8":");
-  const std::string a2 = boost::join(std::vector<std::string>{method, uri}, u8":");
+    boost::join(std::vector<std::string>{user.username, realm, std::string(user.password.data(), user.password.size())}, u8":"_u8c);
+  const std::string a2 = boost::join(std::vector<std::string>{method, uri}, u8":"_u8c);
 
   for (unsigned i = 1; i <= 10; ++i)
   {
@@ -1564,26 +1566,26 @@ TEST(HTTP_Client_Auth, SHA256_auth_RFC7616)
     ASSERT_TRUE(bool(auth_field));
 
     const auto parsed = parse_fields(auth_field->second);
-    EXPECT_STREQ(u8"Authorization", auth_field->first.c_str());
-    EXPECT_STREQ(u8"SHA-256", parsed.at(u8"algorithm").c_str());
-    EXPECT_STREQ(nonce, parsed.at(u8"nonce").c_str());
-    EXPECT_STREQ(opaque, parsed.at(u8"opaque").c_str());
-    EXPECT_STREQ(u8"auth", parsed.at(u8"qop").c_str());
-    EXPECT_STREQ(uri, parsed.at(u8"uri").c_str());
-    EXPECT_EQ(user.username, parsed.at(u8"username"));
-    EXPECT_STREQ(realm, parsed.at(u8"realm").c_str());
-    EXPECT_EQ(nc, parsed.at(u8"nc"));
+    EXPECT_STREQ(u8"Authorization"_u8c, auth_field->first.c_str());
+    EXPECT_STREQ(u8"SHA-256"_u8c, parsed.at(u8"algorithm"_u8c).c_str());
+    EXPECT_STREQ(nonce, parsed.at(u8"nonce"_u8c).c_str());
+    EXPECT_STREQ(opaque, parsed.at(u8"opaque"_u8c).c_str());
+    EXPECT_STREQ(u8"auth"_u8c, parsed.at(u8"qop"_u8c).c_str());
+    EXPECT_STREQ(uri, parsed.at(u8"uri"_u8c).c_str());
+    EXPECT_EQ(user.username, parsed.at(u8"username"_u8c));
+    EXPECT_STREQ(realm, parsed.at(u8"realm"_u8c).c_str());
+    EXPECT_EQ(nc, parsed.at(u8"nc"_u8c));
 
     const std::string auth_code = sha256_hex(
       boost::join(
-        std::vector<std::string>{sha256_hex(a1), nonce, nc, parsed.at(u8"cnonce"), u8"auth", sha256_hex(a2)},
-        u8":")
+        std::vector<std::string>{sha256_hex(a1), nonce, nc, parsed.at(u8"cnonce"_u8c), u8"auth"_u8c, sha256_hex(a2)},
+        u8":"_u8c)
     );
-    EXPECT_TRUE(boost::iequals(auth_code, parsed.at(u8"response")));
+    EXPECT_TRUE(boost::iequals(auth_code, parsed.at(u8"response"_u8c)));
   }
 
   EXPECT_EQ(http::http_client_auth::kBadPassword, auth.handle_401(response));
-  response.m_header_info.m_etc_fields.back().second.append(u8"," + write_fields({{u8"stale", u8"true"}}));
+  response.m_header_info.m_etc_fields.back().second.append(u8","_u8c + write_fields({{u8"stale"_u8c, u8"true"_u8c}}));
   EXPECT_EQ(http::http_client_auth::kSuccess, auth.handle_401(response));
 }
 
