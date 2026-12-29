@@ -3001,7 +3001,7 @@ void Writer::processDispatch() {
   static __thread bool in_dispatch = false;
   if (in_dispatch)
   {
-    if (m_proceed && m_logger != NULL)
+    if (m_logger != nullptr)
     {
       m_logger->stream().str(ELPP_LITERAL(""));
       m_logger->releaseLock();

@@ -49,17 +49,17 @@ PUSH_WARNINGS
 DISABLE_VS_WARNINGS(4018)
       CHECK_AND_ASSERT_THROW_MES(from >=0, "unexpected int value with signed storage value less than 0, and unsigned receiver value");
 DISABLE_GCC_AND_CLANG_WARNING(sign-compare)
-      CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "int value overhead: try to set value " << from << " to type " << typeid(to_type).name() << " with max possible value = " << std::numeric_limits<to_type>::max());
+      CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "int value overhead: try to set value " << +from << " to type " << typeid(to_type).name() << " with max possible value = " << +std::numeric_limits<to_type>::max());
       to = static_cast<to_type>(from);
 POP_WARNINGS
     }
     template<typename from_type, typename to_type>
     void convert_int_to_int(const from_type& from, to_type& to)
     {
-      CHECK_AND_ASSERT_THROW_MES(from >= boost::numeric::bounds<to_type>::lowest(), "int value overhead: try to set value " << from << " to type " << typeid(to_type).name() << " with lowest possible value = " << boost::numeric::bounds<to_type>::lowest());
+      CHECK_AND_ASSERT_THROW_MES(from >= boost::numeric::bounds<to_type>::lowest(), "int value overhead: try to set value " << +from << " to type " << typeid(to_type).name() << " with lowest possible value = " << +boost::numeric::bounds<to_type>::lowest());
 PUSH_WARNINGS
 DISABLE_CLANG_WARNING(tautological-constant-out-of-range-compare)
-      CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "int value overhead: try to set value " << from << " to type " << typeid(to_type).name() << " with max possible value = " << std::numeric_limits<to_type>::max());
+      CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "int value overhead: try to set value " << +from << " to type " << typeid(to_type).name() << " with max possible value = " << +std::numeric_limits<to_type>::max());
 POP_WARNINGS
       to = static_cast<to_type>(from);
     }
@@ -69,7 +69,7 @@ POP_WARNINGS
 PUSH_WARNINGS
 DISABLE_VS_WARNINGS(4018)
 DISABLE_CLANG_WARNING(tautological-constant-out-of-range-compare)
-        CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "uint value overhead: try to set value " << from << " to type " << typeid(to_type).name() << " with max possible value = " << std::numeric_limits<to_type>::max());
+      CHECK_AND_ASSERT_THROW_MES(from <= std::numeric_limits<to_type>::max(), "uint value overhead: try to set value " << +from << " to type " << typeid(to_type).name() << " with max possible value = " << +std::numeric_limits<to_type>::max());
       to = static_cast<to_type>(from);
 POP_WARNINGS
     }
