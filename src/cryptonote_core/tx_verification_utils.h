@@ -119,6 +119,7 @@ public:
     txs_by_txid_t::const_iterator end()   const { return txs_by_txid.end(); }
 
     txs_by_txid_t::iterator find(const crypto::hash& id) { return txs_by_txid.find(id); }
+    txs_by_txid_t::const_iterator find(const crypto::hash& id) const { return txs_by_txid.find(id); }
 
     txs_by_txid_t::iterator erase(txs_by_txid_t::iterator it) { return txs_by_txid.erase(it); }
 

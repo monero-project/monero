@@ -54,6 +54,8 @@ public:
 private:
   cryptonote::block m_last_valid_block;
   size_t m_invalid_tx_index;
+
+protected:
   size_t m_invalid_block_index;
 };
 
@@ -107,6 +109,7 @@ struct gen_double_spend_in_alt_chain_in_the_same_block : public gen_double_spend
   static const uint64_t expected_alice_balance = 0;
 
   bool generate(std::vector<test_event_entry>& events) const;
+  bool check_block_verification_context(const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& block);
 };
 
 

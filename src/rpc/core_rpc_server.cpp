@@ -1713,7 +1713,7 @@ namespace cryptonote
       }
     }
     
-    if(!m_core.check_incoming_block_size(blockblob))
+    if(!m_core.is_within_current_block_blob_size_limit(blockblob.size()))
     {
       error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB_SIZE;
       error_resp.message = "Block blob size is too big, rejecting block";
@@ -1911,44 +1911,56 @@ namespace cryptonote
       error_resp.message = "Wrong block blob";
       return false;
     }
-    
-    // Fixing of high orphan issue for most pools
-    // Thanks Boolberry!
-    block b;
-    crypto::hash blk_id;
-    if(!parse_and_validate_block_from_blob(blockblob, b, blk_id))
-    {
-      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB;
-      error_resp.message = "Wrong block blob";
-      return false;
-    }
-
-    // Fix from Boolberry neglects to check block
-    // size, do that with the function below
-    if(!m_core.check_incoming_block_size(blockblob))
-    {
-      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB_SIZE;
-      error_resp.message = "Block blob size is too big, rejecting block";
-      return false;
-    }
 
     if (m_restricted && ctx)
     {
-      block parent;
-      if (!m_core.get_block_by_hash(b.prev_id, parent))
+      block_header header{};
+      binary_archive<false> ar{strspan<uint8_t>(blockblob)};
+      if (!::serialization::serialize_noeof(ar, header))
+      {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB;
+        error_resp.message = "Wrong block blob";
+        return false;
+      }
+
+      auto &db = m_core.get_blockchain_storage().get_db();
+      db_rtxn_guard txn(&db);
+      alt_block_data_t parent{};
+      if (!db.block_exists(header.prev_id, &parent.height) && !db.get_alt_block(header.prev_id, &parent, nullptr))
       {
         error_resp.code = CORE_RPC_ERROR_CODE_BLOCK_NOT_ACCEPTED;
         error_resp.message = "Unknown parent block";
         return false;
       }
-      const uint64_t block_height = get_block_height(parent) + 1;
-      const uint64_t chain_height = m_core.get_current_blockchain_height();
-      if (crypto::rx_seedheight(block_height) != crypto::rx_seedheight(chain_height))
+      if (crypto::rx_seedheight(parent.height + 1) != crypto::rx_seedheight(db.height()))
       {
         error_resp.code = CORE_RPC_ERROR_CODE_BLOCK_NOT_ACCEPTED;
         error_resp.message = "Block is too old for restricted RPC";
         return false;
       }
+    }
+
+    const auto size_result = m_core.check_incoming_block_size(blockblob);
+    if (size_result == block_size_result::rejected)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB_SIZE;
+      error_resp.message = "Block blob size is too big, rejecting block";
+      return false;
+    }
+    if (size_result == block_size_result::unknown_parent)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_BLOCK_NOT_ACCEPTED;
+      error_resp.message = "Unknown parent block";
+      return false;
+    }
+
+    block b;
+    crypto::hash blk_id;
+    if (!parse_and_validate_block_from_blob(blockblob, b, blk_id))
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_BLOCKBLOB;
+      error_resp.message = "Wrong block blob";
+      return false;
     }
 
     block_verification_context bvc;

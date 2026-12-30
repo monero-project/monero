@@ -29,6 +29,8 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #pragma once
+#include <cstdint>
+#include <vector>
 
 #include "cryptonote_protocol/enums.h"
 
@@ -62,6 +64,8 @@ namespace cryptonote
     bool m_nonzero_unlock_time;
   };
 
+  enum class block_size_result { allowed, rejected, unknown_parent };
+
   struct block_verification_context
   {
     bool m_added_to_main_chain;
@@ -71,5 +75,6 @@ namespace cryptonote
     bool m_partial_block_reward;
     bool m_bad_pow; // if bad pow, ban peer outright for DoS protection
     bool m_missing_txs; // set if, during verif, we don't have all the necessary txs available
+    std::vector<uint64_t> m_missing_tx_indices;
   };
 }

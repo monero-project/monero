@@ -233,15 +233,38 @@ bool gen_double_spend_in_alt_chain_in_the_same_block<txs_keeped_by_block>::gener
   }
   MAKE_TX_LIST(events, txs_1, bob_account, alice_account, send_amount - TESTS_DEFAULT_FEE, blk_1);
   events.insert(events.begin() + tx_1_idx, tx_1);
+  // The hash-only alternative block is missing the second transaction if the pool rejected it.
+  if (has_invalid_tx)
+  {
+    DO_CALLBACK(events, "mark_invalid_block");
+  }
   MAKE_NEXT_BLOCK_TX_LIST(events, blk_3, blk_1r, miner_account, txs_1);
 
-  // Try to switch to alternative chain
-  DO_CALLBACK(events, "mark_invalid_block");
+  // With both transactions available, the attempted switch must still reject the double spend.
+  if (!has_invalid_tx)
+  {
+    DO_CALLBACK(events, "mark_invalid_block");
+  }
   MAKE_NEXT_BLOCK(events, blk_4, blk_3, miner_account);
 
   DO_CALLBACK(events, "check_double_spend");
 
   return true;
+}
+
+template<bool txs_keeped_by_block>
+bool gen_double_spend_in_alt_chain_in_the_same_block<txs_keeped_by_block>::check_block_verification_context(
+    const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& block)
+{
+  if (has_invalid_tx && this->m_invalid_block_index != invalid_index_value)
+  {
+    if (event_idx == this->m_invalid_block_index)
+      return bvc.m_missing_txs && bvc.m_missing_tx_indices == std::vector<uint64_t>{1} &&
+        bvc.m_verifivation_failed && !bvc.m_bad_pow && !bvc.m_marked_as_orphaned && !bvc.m_added_to_main_chain;
+    if (event_idx == this->m_invalid_block_index + 1)
+      return bvc.m_marked_as_orphaned && !bvc.m_verifivation_failed && !bvc.m_added_to_main_chain && !bvc.m_bad_pow;
+  }
+  return gen_double_spend_base<gen_double_spend_in_alt_chain_in_the_same_block>::check_block_verification_context(bvc, event_idx, block);
 }
 
 template<bool txs_keeped_by_block>

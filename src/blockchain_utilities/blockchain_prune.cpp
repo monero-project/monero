@@ -202,7 +202,7 @@ static uint32_t get_blockchain_db_version(MDB_env *env)
   return db_version;
 }
 
-static void copy_table(MDB_env *env0, MDB_env *env1, const char *table, unsigned int flags, unsigned int putflags, int (*cmp)(const MDB_val*, const MDB_val*)=0, void (*f)(const MDB_val&, const MDB_val&) = 0)
+static void copy_table(MDB_env *env0, MDB_env *env1, const char *table, unsigned int flags, unsigned int putflags, int (*cmp)(const MDB_val*, const MDB_val*)=0, void (*f)(const MDB_val&, const MDB_val&) = 0, bool optional = false)
 {
   MDB_dbi dbi0, dbi1;
   MDB_txn *txn0, *txn1;
@@ -225,6 +225,7 @@ static void copy_table(MDB_env *env0, MDB_env *env1, const char *table, unsigned
   tx_active1 = true;
 
   dbr = mdb_dbi_open(txn0, table, flags, &dbi0);
+  if (optional && dbr == MDB_NOTFOUND) return;
   if (dbr) throw std::runtime_error("Failed to open LMDB dbi: " + std::string(mdb_strerror(dbr)));
   if (cmp)
     ((flags & MDB_DUPSORT) ? mdb_set_dupsort : mdb_set_compare)(txn0, dbi0, cmp);
@@ -716,6 +717,7 @@ int main(int argc, char* argv[])
   copy_table(env0, env1, "txpool_meta", 0, 0, BlockchainLMDB::compare_hash32);
   copy_table(env0, env1, "txpool_blob", 0, 0, BlockchainLMDB::compare_hash32);
   copy_table(env0, env1, "alt_blocks", 0, 0, BlockchainLMDB::compare_hash32);
+  copy_table(env0, env1, "alt_block_weights", 0, 0, BlockchainLMDB::compare_hash32, nullptr, true);
   copy_table(env0, env1, "hf_versions", MDB_INTEGERKEY, 0);
   copy_table(env0, env1, "properties", 0, 0, BlockchainLMDB::compare_string);
   if (already_pruned)

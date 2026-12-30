@@ -200,14 +200,10 @@ namespace cryptonote
       */
      bool cleanup_handle_incoming_blocks(bool force_sync = false);
      	     	
-     /**
-      * @brief check the size of a block against the current maximum
-      *
-      * @param block_blob the block to check
-      *
-      * @return whether or not the block is too big
-      */
-     bool check_incoming_block_size(const blobdata& block_blob) const;
+     bool is_within_current_block_blob_size_limit(size_t size) const;
+
+     //! For blobs above the current limit, check the limit at the parent block.
+     block_size_result check_incoming_block_size(const blobdata& block_blob) const;
 
      /**
       * @brief get the cryptonote protocol instance

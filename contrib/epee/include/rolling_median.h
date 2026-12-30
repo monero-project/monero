@@ -36,6 +36,7 @@
 
 #include "misc_language.h"
 
+#include <stdexcept>
 #include <type_traits>
 #include <stdlib.h>
 #include <stdint.h>
@@ -260,6 +261,17 @@ public:
       if (minCt && minSortUp(1))
         minSortDown(1);
     }
+  }
+
+  // Slide a full window back one position, keeping the next forward insertion at its new front.
+  void replace_newest_with_oldest(Item older)
+  {
+    if (N == 0 || sz != N)
+      throw std::logic_error("Cannot rewind a rolling median without a full window");
+    const int newest = idx == 0 ? N - 1 : idx - 1;
+    idx = newest;
+    insert(older);
+    idx = newest;
   }
 
   //returns median item (or average of 2 when item count is even)

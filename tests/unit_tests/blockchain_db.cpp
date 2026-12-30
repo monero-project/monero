@@ -427,6 +427,74 @@ TYPED_TEST(BlockchainDBTest, OpenAndClose)
   ASSERT_NO_THROW(this->m_db->close());
 }
 
+TYPED_TEST(BlockchainDBTest, AlternativeBlockWeights)
+{
+  const auto path = (boost::filesystem::temp_directory_path() / boost::filesystem::unique_path()).string();
+  this->set_prefix(path);
+  auto db = this->m_db;
+  db->open(path);
+  this->get_filenames();
+
+  const auto &block = this->m_blocks.front();
+  const crypto::hash id = get_block_hash(block.first);
+  const alt_block_weights expected{1000, 900, 2000};
+  alt_block_weights weights{};
+  alt_block_data_t data{};
+  block_header header{};
+  {
+    db_wtxn_guard txn(db);
+    db->add_alt_block(id, data, block.second);
+    ASSERT_FALSE(db->get_alt_block_weights(id, weights, &header));
+    db->set_alt_block_weights(id, expected);
+  }
+
+  db->close();
+  db->open(path);
+  ASSERT_TRUE(db->get_alt_block_weights(id, weights, &header));
+  ASSERT_HASH_EQ(block.first.prev_id, header.prev_id);
+  EXPECT_EQ(expected.weight, weights.weight);
+  EXPECT_EQ(expected.long_term_weight, weights.long_term_weight);
+  EXPECT_EQ(expected.next_limit, weights.next_limit);
+  {
+    db_wtxn_guard txn(db);
+    db->remove_alt_block(id);
+    EXPECT_FALSE(db->get_alt_block_weights(id, weights));
+    txn.abort();
+  }
+  ASSERT_TRUE(db->get_alt_block_weights(id, weights));
+  db->close();
+
+  const auto drop_table = [&](const char *name, bool remove) {
+    test_lmdb_env env(path);
+    mdb_txn_safe txn;
+    check_lmdb(mdb_txn_begin(env.get(), nullptr, 0, txn), "Failed to begin LMDB transaction");
+    check_lmdb(mdb_drop(txn, open_test_table(txn, name), remove), "Failed to drop test table");
+    txn.commit();
+  };
+
+  // An older daemon can clear the blocks without touching the weights.
+  drop_table("alt_blocks", false);
+  db->open(path);
+  EXPECT_FALSE(db->get_alt_block_weights(id, weights));
+  EXPECT_FALSE(db->get_alt_block_weights(id, weights, &header));
+  db->drop_alt_blocks();
+  db->close();
+  EXPECT_EQ(0u, test_table_entries(path, "alt_block_weights"));
+
+  // An older database has the block record and no verified-weight table.
+  db->open(path);
+  {
+    db_wtxn_guard txn(db);
+    db->add_alt_block(id, data, block.second);
+  }
+  db->close();
+  drop_table("alt_block_weights", true);
+  db->open(path, DBF_RDONLY);
+  EXPECT_TRUE(db->get_alt_block(id, &data, nullptr));
+  EXPECT_FALSE(db->get_alt_block_weights(id, weights, &header));
+  db->close();
+}
+
 TYPED_TEST(BlockchainDBTest, AddBlock)
 {
 

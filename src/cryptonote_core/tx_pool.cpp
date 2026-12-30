@@ -161,7 +161,7 @@ namespace cryptonote
     const crypto::hash &id, const cryptonote::blobdata &blob, size_t tx_weight,
     tx_verification_context& tvc, relay_method tx_relay, bool relayed,
     uint8_t version, uint8_t nic_verified_hf_version,
-    const crypto::hash &valid_input_verification_id)
+    const crypto::hash &valid_input_verification_id, const std::unordered_set<crypto::hash> *block_txids)
   {
     const bool kept_by_block = (tx_relay == relay_method::block);
 
@@ -404,7 +404,7 @@ namespace cryptonote
 
     MINFO("Transaction added to pool: txid " << id << " weight: " << tx_weight << " fee/byte: " << (fee / (double)(tx_weight ? tx_weight : 1)) << ", count: " << m_added_txs_by_id.size());
 
-    prune(m_txpool_max_weight);
+    prune(m_txpool_max_weight, block_txids);
 
     return true;
   }
@@ -435,7 +435,7 @@ namespace cryptonote
     }
   }
   //---------------------------------------------------------------------------------
-  void tx_memory_pool::prune(size_t bytes)
+  void tx_memory_pool::prune(size_t bytes, const std::unordered_set<crypto::hash> *block_txids)
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
 
@@ -471,8 +471,8 @@ namespace cryptonote
           --it;
           continue;
         }
-        // don't prune the kept_by_block ones, they're likely added because we're adding a block with those
-        if (meta.kept_by_block)
+        // Existing pool txs in the block being processed may not be marked kept_by_block.
+        if (meta.kept_by_block || (block_txids && block_txids->count(txid)))
         {
           --it;
           continue;
