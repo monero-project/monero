@@ -1125,10 +1125,11 @@ namespace net_utils
   template<typename T>
   bool connection<T>::start(
     bool is_income,
-    bool is_multithreaded
+    bool is_multithreaded,
+    t_connection_context* context_out
   )
   {
-    return start_internal(is_income, is_multithreaded, {});
+    return start_internal(is_income, is_multithreaded, {}, {}, context_out);
   }
 
   template<typename T>
@@ -1987,12 +1988,8 @@ namespace net_utils
       CRITICAL_REGION_LOCAL(connections_mutex);
       connections_.erase(new_connection_l);
     }
-    bool r = new_connection_l->start(false, 1 < m_threads_count);
-    if (r)
-    {
-      new_connection_l->get_context(conn_context);
-    }
-    else
+    bool r = new_connection_l->start(false, 1 < m_threads_count, std::addressof(conn_context));
+    if (!r)
     {
       assert(m_state != nullptr); // always set in constructor
       _erro("[sock " << new_connection_l->socket().native_handle() << "] Failed to start connection, connections_count = " << m_state->sock_count);
@@ -2120,10 +2117,9 @@ namespace net_utils
               CRITICAL_REGION_LOCAL(connections_mutex);
               connections_.erase(new_connection_l);
             }
-            bool r = new_connection_l->start(false, 1 < m_threads_count);
+            bool r = new_connection_l->start(false, 1 < m_threads_count, std::addressof(conn_context));
             if (r)
             {
-              new_connection_l->get_context(conn_context);
               cb(conn_context, ec_);
             }
             else

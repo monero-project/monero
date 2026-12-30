@@ -308,7 +308,7 @@ namespace net_utils
     virtual ~connection() noexcept(false);
 
     /// Start the first asynchronous operation for the connection.
-    bool start(bool is_income, bool is_multithreaded);
+    bool start(bool is_income, bool is_multithreaded, t_connection_context* context_out = nullptr);
 
     // `real_remote` is the actual endpoint (if connection is to proxy, etc.)
     // `initial_data`, if non-empty, is treated as already read from the socket.
