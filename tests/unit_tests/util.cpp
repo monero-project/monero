@@ -28,7 +28,101 @@
 
 #include "gtest/gtest.h"
 
+#include <boost/filesystem.hpp>
+#include <iterator>
+#include <string>
+
+#ifndef _WIN32
+  #include <sys/stat.h>
+#endif
+
 #include "common/util.h"
+#include "file_io_utils.h"
+
+namespace
+{
+  struct temp_dir
+  {
+    const boost::filesystem::path path = boost::filesystem::temp_directory_path() /
+      boost::filesystem::unique_path("util_test-%%%%-%%%%-%%%%-%%%%");
+
+    temp_dir() { boost::filesystem::create_directories(path); }
+    ~temp_dir()
+    {
+      boost::system::error_code ec;
+      boost::filesystem::remove_all(path, ec);
+    }
+  };
+
+  std::size_t entry_count(const boost::filesystem::path& dir)
+  {
+    return std::size_t(std::distance(boost::filesystem::directory_iterator{dir}, boost::filesystem::directory_iterator{}));
+  }
+
+#ifndef _WIN32
+  boost::filesystem::perms file_perms(const boost::filesystem::path& path)
+  {
+    return boost::filesystem::status(path).permissions() & boost::filesystem::perms::all_all;
+  }
+
+  constexpr boost::filesystem::perms owner_read_write =
+    boost::filesystem::perms::owner_read | boost::filesystem::perms::owner_write;
+#endif
+}
+
+TEST(save_private_file, writes_owner_only_file)
+{
+  const temp_dir dir;
+  const boost::filesystem::path file = dir.path / "key";
+  ASSERT_FALSE(tools::save_private_file(file.string(), "secret"));
+
+  std::string loaded;
+  ASSERT_TRUE(epee::file_io_utils::load_file_to_string(file.string(), loaded));
+  EXPECT_EQ("secret", loaded);
+  EXPECT_EQ(1u, entry_count(dir.path)); // no temporary file left behind
+#ifndef _WIN32
+  EXPECT_EQ(owner_read_write, file_perms(file));
+#endif
+}
+
+TEST(save_private_file, replaces_existing_file)
+{
+  const temp_dir dir;
+  const boost::filesystem::path file = dir.path / "key";
+  ASSERT_TRUE(epee::file_io_utils::save_string_to_file(file.string(), "old secret, longer"));
+#ifndef _WIN32
+  boost::filesystem::permissions(file, owner_read_write | boost::filesystem::perms::group_read | boost::filesystem::perms::others_read);
+#endif
+  ASSERT_FALSE(tools::save_private_file(file.string(), "new"));
+
+  std::string loaded;
+  ASSERT_TRUE(epee::file_io_utils::load_file_to_string(file.string(), loaded));
+  EXPECT_EQ("new", loaded);
+  EXPECT_EQ(1u, entry_count(dir.path));
+#ifndef _WIN32
+  EXPECT_EQ(owner_read_write, file_perms(file));
+#endif
+}
+
+#ifndef _WIN32
+TEST(save_private_file, ignores_umask)
+{
+  const temp_dir dir;
+  const boost::filesystem::path file = dir.path / "key";
+  const mode_t old_umask = umask(0277);
+  const std::error_code ec = tools::save_private_file(file.string(), "secret");
+  umask(old_umask);
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_EQ(owner_read_write, file_perms(file));
+}
+#endif
+
+TEST(save_private_file, fails_in_missing_directory)
+{
+  const temp_dir dir;
+  EXPECT_TRUE(tools::save_private_file((dir.path / "missing" / "key").string(), "secret"));
+  EXPECT_EQ(0u, entry_count(dir.path));
+}
 
 TEST(LocalAddress, localhost) { ASSERT_TRUE(tools::is_local_address("localhost")); }
 TEST(LocalAddress, localhost_port) { ASSERT_TRUE(tools::is_local_address("localhost:18081")); }
