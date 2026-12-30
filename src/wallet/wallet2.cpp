@@ -2455,6 +2455,9 @@ bool wallet2::spends_one_of_ours(const cryptonote::transaction &tx) const
 void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote::transaction& tx, const std::vector<uint64_t> &o_indices, uint64_t height, uint8_t block_version, uint64_t ts, bool miner_tx, bool pool, bool double_spend_seen, const tx_cache_data &tx_cache_data, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache, bool ignore_callbacks)
 {
   PERF_TIMER(process_new_transaction);
+  if (m_multisig && !get_multisig_status().is_ready)
+    return;
+
   // In this function, tx (probably) only contains the base information
   // (that is, the prunable stuff may or may not be included)
   if (!miner_tx && !pool)
@@ -6400,17 +6403,20 @@ std::string wallet2::exchange_multisig_keys(const epee::wipeable_string &passwor
   // release the local key unlocker before writing the wallet keys file
   unlocker.reset();
 
-  this->create_keys_file(m_wallet_file, false, password, false);
-
   if (multisig_account.multisig_is_ready())
   {
+    // Rescan from the restore height with the final keys.
+    this->clear_soft();
     m_subaddresses.clear();
     m_subaddress_labels.clear();
     this->add_subaddress_account(tr("Primary account"));
 
+    // Save the reset cache before marking the wallet ready.
     if (!m_wallet_file.empty())
       this->store();
   }
+
+  this->create_keys_file(m_wallet_file, false, password, false);
 
   return multisig_account.get_next_kex_round_msg();
 }
