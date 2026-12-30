@@ -955,6 +955,48 @@ TEST(wallet_storage, watch_only_rewrite_preserves_monero_c_passphrase)
     remove(wallet_file);
 }
 
+TEST(wallet_storage, custom_background_keys_omit_monero_c_passphrase)
+{
+    const path wallet_file = unit_test::data_dir / "wallet_background_passphrase";
+    const std::string background_file = wallet_file.string() + ".background";
+    const epee::wipeable_string wallet_password("wallet password");
+    const epee::wipeable_string background_password("background password");
+    const std::string passphrase("stored monero_c passphrase");
+    remove(wallet_file);
+    remove(wallet_file.string() + ".keys");
+    remove(background_file);
+    remove(background_file + ".keys");
+
+    {
+        tools::wallet2 wallet;
+        wallet.generate(wallet_file.string(), wallet_password);
+        {
+            tools::wallet_keys_unlocker unlocker(wallet, &wallet_password);
+            wallet_accessor_test::set_monero_c_passphrase(wallet, passphrase);
+        }
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncCustomPassword,
+            wallet_password, background_password);
+    }
+    {
+        tools::wallet2 wallet;
+        wallet.load(wallet_file.string(), wallet_password);
+        tools::wallet_keys_unlocker unlocker(wallet, &wallet_password);
+        const auto &stored = wallet.get_account().get_keys().m_monero_c_passphrase.buffer;
+        EXPECT_EQ(passphrase, std::string(stored.begin(), stored.end()));
+    }
+    {
+        tools::wallet2 background;
+        background.load(background_file, background_password);
+        EXPECT_EQ(crypto::null_skey, background.get_account().get_keys().m_spend_secret_key);
+        EXPECT_TRUE(background.get_account().get_keys().m_monero_c_passphrase.buffer.empty());
+    }
+
+    remove(background_file + ".keys");
+    remove(background_file);
+    remove(wallet_file.string() + ".keys");
+    remove(wallet_file);
+}
+
 TEST(wallet_storage, change_password_different_file)
 {
     const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
