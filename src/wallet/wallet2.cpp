@@ -8163,6 +8163,15 @@ void wallet2::commit_tx(pending_tx& ptx)
 {
   using namespace cryptonote;
 
+  // Outputs may have been frozen after the transaction was created
+  std::unordered_set<crypto::key_image> key_images;
+  for (const txin_v &in : ptx.tx.vin)
+    if (in.type() == typeid(txin_to_key))
+      key_images.insert(boost::get<txin_to_key>(in).k_image);
+  for (const transfer_details &td : m_transfers)
+    THROW_WALLET_EXCEPTION_IF(td.m_frozen && key_images.count(td.m_key_image),
+      error::wallet_internal_error, "Will not commit tx containing frozen outputs");
+
   // Record the rings before relaying so a rebuild after a failed submission can reuse them.
   // The transaction may have been built elsewhere, so only record rings of this wallet's
   // selected outputs with a usable size.
