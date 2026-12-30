@@ -227,17 +227,17 @@ T request_manager::erase_tx_request(T &it, U &container) {
 
 bool request_manager::remove_request(const crypto::hash &tx_hash) {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
-  auto& by_tx_hash = get_requests_by_tx_hash(m_requested_txs);
-  auto range = by_tx_hash.equal_range(tx_hash);
-  if (range.first == range.second) {
-    MDEBUG("No requests for tx " << tx_hash);
-    return false;
+  auto& by_tx = get_requests_by_tx_and_flight(m_requested_txs);
+  bool removed = false;
+  for (const bool in_flight : {false, true}) {
+    auto range = by_tx.equal_range(boost::make_tuple(tx_hash, in_flight));
+    for (auto it = range.first; it != range.second;) {
+      MDEBUG("Removing tx request " << it->tx_hash << " for peer " << it->peer_id);
+      it = erase_tx_request(it, by_tx);
+      removed = true;
+    }
   }
-  for (auto it = range.first; it != range.second;) {
-    MDEBUG("Removing tx request " << it->tx_hash << " for peer " << it->peer_id);
-    it = erase_tx_request(it, by_tx_hash);
-  }
-  return true;
+  return removed;
 }
 
 bool request_manager::start_processing_txs(const boost::uuids::uuid &peer_id, const uint64_t nonce, const std::size_t n_txs) {
@@ -305,10 +305,6 @@ bool request_manager::record_round(const boost::uuids::uuid &peer_id, uint64_t n
 
 bool request_manager::request_is_in_flight(const crypto::hash &tx_hash) const {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
-  auto& by_tx_hash = get_requests_by_tx_hash(m_requested_txs);
-  auto range = by_tx_hash.equal_range(tx_hash);
-  for (auto it = range.first; it != range.second; ++it)
-    if (it->in_flight)
-      return true;
-  return false;
+  const auto& by_tx = get_requests_by_tx_and_flight(m_requested_txs);
+  return by_tx.find(boost::make_tuple(tx_hash, true)) != by_tx.end();
 }

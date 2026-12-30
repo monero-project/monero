@@ -223,6 +223,23 @@ TEST(request_manager, multiple_peers)
     }
 }
 //----------------------------------------------------------------------------------------------------------------------
+TEST(request_manager, shared_hash_has_one_active_source_after_disconnect)
+{
+    request_manager requests(1);
+    const std::vector<crypto::hash> hashes{crypto::hash{1}};
+    const auto first = uuid_from_char(1), second = uuid_from_char(2), third = uuid_from_char(3);
+    ASSERT_EQ(requests.enqueue_requests(hashes, first).tx_hashes, hashes);
+    ASSERT_TRUE(requests.enqueue_requests(hashes, second).tx_hashes.empty());
+    ASSERT_TRUE(requests.enqueue_requests(hashes, third).tx_hashes.empty());
+
+    ASSERT_TRUE(requests.remove_peer(first));
+    EXPECT_EQ(requests.fly_available_requests(second).tx_hashes, hashes);
+    EXPECT_TRUE(requests.fly_available_requests(third).tx_hashes.empty());
+    EXPECT_TRUE(requests.remove_request(hashes.front()));
+    EXPECT_FALSE(requests.remove_peer(second));
+    EXPECT_FALSE(requests.remove_peer(third));
+}
+//----------------------------------------------------------------------------------------------------------------------
 TEST(request_manager, overlapping_requests_count_as_one_missed_round)
 {
     const uint8_t MAX_IN_FLIGHT = P2P_MIN_SAMPLE_SIZE_FOR_DROPPING;
