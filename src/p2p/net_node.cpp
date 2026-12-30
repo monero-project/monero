@@ -30,6 +30,7 @@
 
 #include <boost/algorithm/string/find_iterator.hpp>
 #include <boost/algorithm/string/finder.hpp>
+#include <boost/asio/ip/address_v6.hpp>
 #include <boost/chrono/duration.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/optional/optional.hpp>
@@ -313,15 +314,33 @@ namespace nodetool
             if (inbounds.back().our_address == epee::net_utils::network_address{})
                 return boost::none;
 
-            std::uint32_t ip = 0;
             std::uint16_t port = 0;
-            if (!epee::string_tools::parse_peer_from_string(ip, port, local_bind))
+            if (local_bind.front() == '[')
             {
-                MERROR("Invalid ipv4:port given for --" << arg_anonymous_inbound.name);
-                return boost::none;
+                const std::size_t close = local_bind.find(']');
+                boost::system::error_code ec;
+                const auto ip = close == std::string::npos ? boost::asio::ip::address_v6{} :
+                    boost::asio::ip::make_address_v6(local_bind.substr(1, close - 1), ec);
+                if (close == std::string::npos || close + 1 >= local_bind.size() || local_bind[close + 1] != ':' ||
+                    ec || !ip.is_loopback() || !epee::string_tools::get_xtype_from_string(port, local_bind.substr(close + 2)))
+                {
+                    MERROR("Invalid IPv6 loopback bind for --" << arg_anonymous_inbound.name);
+                    return boost::none;
+                }
+                inbounds.back().local_ip = ip.to_string();
+                inbounds.back().local_port = local_bind.substr(close + 2);
             }
-            inbounds.back().local_ip = local_bind.substr(0, colon);
-            inbounds.back().local_port = local_bind.substr(colon + 1);
+            else
+            {
+                std::uint32_t ip = 0;
+                if (!epee::string_tools::parse_peer_from_string(ip, port, local_bind))
+                {
+                    MERROR("Invalid ipv4:port given for --" << arg_anonymous_inbound.name);
+                    return boost::none;
+                }
+                inbounds.back().local_ip = local_bind.substr(0, colon);
+                inbounds.back().local_port = local_bind.substr(colon + 1);
+            }
         }
 
         return inbounds;
