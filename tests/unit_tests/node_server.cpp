@@ -2761,6 +2761,83 @@ TEST(node_server, race_condition)
   remove_tree(dir);
 }
 
+TEST(regtest, restored_anchor_marks_live_connection)
+{
+  const path_t anchor_dir = create_temp_dir("anchor-%%%%%%%%%%%%%%%%");
+  const path_t peer_dir = create_temp_dir("anchor-peer-%%%%%%%%%%%%%%%%");
+  ASSERT_FALSE(anchor_dir.empty());
+  ASSERT_FALSE(peer_dir.empty());
+  const epee::scope_guard cleanup([&]{
+    remove_tree(anchor_dir);
+    remove_tree(peer_dir);
+  });
+
+  test_core peer_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> peer_protocol(peer_core, NULL);
+  Server peer(peer_protocol);
+  peer_protocol.set_p2p_endpoint(&peer);
+  peer_protocol.set_no_sync(true);
+  auto peer_options = make_regtest_options(peer_dir);
+  peer_options.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+  peer_options.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+  peer_options.find(nodetool::arg_p2p_allow_local_ip.name)->second = boost::program_options::variable_value(true, false);
+  peer_options.find(nodetool::arg_in_peers.name)->second = boost::program_options::variable_value(int64_t(2), false);
+  ASSERT_TRUE(peer.init(peer_options));
+
+  const auto peer_port = static_cast<uint16_t>(peer.get_this_peer_port());
+  ASSERT_NE(peer_port, 0);
+  nodetool::peerlist_types peers{};
+  peers.anchor.push_back({MAKE_IPV4_ADDRESS_PORT(127, 0, 0, 1, peer_port), 0, time(nullptr)});
+  peers.white.push_back(make_peer(MAKE_IPV4_ADDRESS_PORT(127, 0, 0, 1, 1), 1, time(nullptr)));
+  const path_t state_dir = anchor_dir / "fake";
+  ASSERT_TRUE(boost::filesystem::create_directories(state_dir));
+  ASSERT_TRUE(nodetool::peerlist_storage{}.store((state_dir / P2P_NET_DATA_FILENAME).string(), peers));
+
+  test_core anchor_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> anchor_protocol(anchor_core, NULL);
+  Server anchor(anchor_protocol);
+  anchor_protocol.set_p2p_endpoint(&anchor);
+  anchor_protocol.set_no_sync(true);
+  auto anchor_options = make_regtest_options(anchor_dir);
+  anchor_options.find(cryptonote::arg_offline.name)->second = boost::program_options::variable_value(false, false);
+  anchor_options.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::string("0"), false);
+  anchor_options.find(nodetool::arg_p2p_allow_local_ip.name)->second = boost::program_options::variable_value(true, false);
+  anchor_options.find(nodetool::arg_out_peers.name)->second = boost::program_options::variable_value(int64_t(2), false);
+  ASSERT_TRUE(anchor.init(anchor_options));
+  ASSERT_EQ(anchor.get_public_white_peers_count(), 1u);
+
+  std::thread peer_worker([&]{ peer.run(); });
+  std::thread anchor_worker([&]{ anchor.run(); });
+  const epee::scope_guard stop([&]{
+    anchor.send_stop_signal();
+    peer.send_stop_signal();
+    anchor_worker.join();
+    peer_worker.join();
+    anchor.deinit();
+    peer.deinit();
+  });
+
+  bool handshaked = false;
+  bool marked_anchor = false;
+  nodetool::i_p2p_endpoint<cryptonote::cryptonote_connection_context>& endpoint = anchor;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (std::chrono::steady_clock::now() < deadline && !handshaked)
+  {
+    endpoint.for_each_connection([&](cryptonote::cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t){
+      if (!context.m_is_income && peer_id && context.m_remote_address.port() == peer_port)
+      {
+        handshaked = true;
+        marked_anchor = context.m_anchor;
+      }
+      return true;
+    });
+    if (!handshaked)
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(handshaked);
+  EXPECT_TRUE(marked_anchor);
+}
+
 TEST(regtest, isolates_p2p_state_from_mainnet_data_dir)
 {
   const path_t dir = create_temp_dir("regtest-%%%%%%%%%%%%%%%%");
