@@ -201,6 +201,7 @@ static_assert(CURRENCY_PROTOCOL_MAX_OBJECT_REQUEST_COUNT >= BLOCKS_SYNCHRONIZING
 #define HF_VERSION_BULLETPROOF_PLUS             15
 #define HF_VERSION_VIEW_TAGS                    15
 #define HF_VERSION_2021_SCALING                 15
+#define HF_VERSION_FCMP_PLUS_PLUS               17
 #define MAX_HF_VERSION                          16 // max version supported by code, not necessarily activated/enabled
 
 #define PER_KB_FEE_QUANTIZATION_DECIMALS        8
