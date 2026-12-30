@@ -269,3 +269,122 @@ struct get_test_options<gen_block_miner_tx_out_has_view_tag_from_hf_view_tags> {
     hard_forks, 0
   };
 };
+
+template<uint64_t strict_height>
+struct get_strict_timestamps_test_options {
+  const std::pair<uint8_t, uint64_t> hard_forks[4] = {std::make_pair(1, 0), std::make_pair(HF_VERSION_STRICT_TIMESTAMPS - 1, 1),
+    std::make_pair(HF_VERSION_STRICT_TIMESTAMPS, strict_height), std::make_pair(0, 0)};
+  const cryptonote::test_options test_options = {
+    hard_forks, 0
+  };
+};
+
+#define STRICT_TIMESTAMPS_TEST(name, height, ...) \
+  struct name : public __VA_ARGS__ \
+  { \
+    static constexpr uint64_t strict_height = height; \
+    bool generate(std::vector<test_event_entry>& events) const; \
+  }; \
+  template<> struct get_test_options<name>: public get_strict_timestamps_test_options<height> {}
+
+#define STRICT_TIMESTAMPS_TEMPLATE_TEST(name, height) \
+  struct name : public test_chain_unit_base \
+  { \
+    static constexpr uint64_t strict_height = height; \
+    name(); \
+    bool generate(std::vector<test_event_entry>& events) const; \
+    bool check_templates(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events); \
+  }; \
+  template<> struct get_test_options<name>: public get_strict_timestamps_test_options<height> {}
+
+template<size_t alt_idx, bool rejected>
+struct gen_block_ts_alt_base : public test_chain_unit_base
+{
+  gen_block_ts_alt_base()
+  {
+    REGISTER_CALLBACK("check_alt", gen_block_ts_alt_base::check_alt);
+  }
+
+  bool check_block_verification_context(const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& /*blk*/)
+  {
+    if (event_idx == alt_idx)
+      return rejected ? bvc.m_verifivation_failed : !bvc.m_verifivation_failed && !bvc.m_added_to_main_chain;
+    return !bvc.m_verifivation_failed;
+  }
+
+  bool check_alt(cryptonote::core& c, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
+  {
+    DEFINE_TESTS_ERROR_CONTEXT("gen_block_ts_alt_base::check_alt");
+    CHECK_EQ(alt_idx, c.get_current_blockchain_height());
+    CHECK_EQ((rejected ? 0u : 1u), c.get_alternative_blocks_count());
+    return true;
+  }
+};
+
+STRICT_TIMESTAMPS_TEST(gen_block_ts_equal_prev_before_strict, 12, gen_block_accepted_base<12>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_equal_prev_strict, 10, gen_block_verification_base<11>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_equal_prev_first_strict, 11, gen_block_accepted_base<12>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_future_strict, 3, gen_block_verification_base<11>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_future_first_strict, 11, gen_block_verification_base<11>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_limit_before_strict, 12, gen_block_accepted_base<12>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_limit_first_strict, 11, gen_block_accepted_base<12>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_equal_median_before_strict, 71, gen_block_accepted_base<71>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_below_median_before_strict, 71, gen_block_verification_base<70>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_zero_first_strict, 70, gen_block_accepted_base<71>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_min_first_strict, 70, gen_block_accepted_base<71>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_below_min_first_strict, 70, gen_block_verification_base<70>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_below_median_strict, 70, gen_block_accepted_base<72>);
+
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_equal_prev_before_strict, 12, gen_block_ts_alt_base<12, false>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_equal_prev_strict, 10, gen_block_ts_alt_base<12, true>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_future_before_strict, 12, gen_block_ts_alt_base<12, false>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_future_first_strict, 11, gen_block_ts_alt_base<12, true>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_equal_median_before_strict, 71, gen_block_ts_alt_base<71, false>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_below_median_before_strict, 71, gen_block_ts_alt_base<71, true>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_min_first_strict, 70, gen_block_ts_alt_base<71, false>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_below_min_first_strict, 70, gen_block_ts_alt_base<71, true>);
+STRICT_TIMESTAMPS_TEST(gen_block_ts_alt_below_median_strict, 70, gen_block_ts_alt_base<72, false>);
+
+struct gen_block_ts_reorg_first_strict : public test_chain_unit_base
+{
+  static constexpr uint64_t strict_height = 12;
+  gen_block_ts_reorg_first_strict();
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_block_verification_context(const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& /*blk*/);
+  bool check_reorg(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events);
+};
+template<> struct get_test_options<gen_block_ts_reorg_first_strict>: public get_strict_timestamps_test_options<gen_block_ts_reorg_first_strict::strict_height> {};
+
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_strict, 2);
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_below_strict, 68);
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_first_strict, 70);
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_first_strict_median, 70);
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_alt_before_strict, 1000);
+STRICT_TIMESTAMPS_TEMPLATE_TEST(gen_block_ts_template_tip, 1000);
+
+template<uint64_t height, bool median_chain>
+struct gen_block_ts_miner_data_base : public test_chain_unit_base
+{
+  static constexpr uint64_t strict_height = height;
+  gen_block_ts_miner_data_base();
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_miner_data(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events);
+};
+
+struct gen_block_ts_miner_data_before_strict : public gen_block_ts_miner_data_base<100, true> {};
+template<> struct get_test_options<gen_block_ts_miner_data_before_strict>: public get_strict_timestamps_test_options<gen_block_ts_miner_data_before_strict::strict_height> {};
+
+struct gen_block_ts_miner_data_first_strict : public gen_block_ts_miner_data_base<70, true> {};
+template<> struct get_test_options<gen_block_ts_miner_data_first_strict>: public get_strict_timestamps_test_options<gen_block_ts_miner_data_first_strict::strict_height> {};
+
+struct gen_block_ts_miner_data_strict : public gen_block_ts_miner_data_base<2, false> {};
+template<> struct get_test_options<gen_block_ts_miner_data_strict>: public get_strict_timestamps_test_options<gen_block_ts_miner_data_strict::strict_height> {};
+
+struct gen_block_ts_miner_data_pop : public test_chain_unit_base
+{
+  static constexpr uint64_t strict_height = 70;
+  gen_block_ts_miner_data_pop();
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_pop(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events);
+};
+template<> struct get_test_options<gen_block_ts_miner_data_pop>: public get_strict_timestamps_test_options<gen_block_ts_miner_data_pop::strict_height> {};
