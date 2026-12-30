@@ -905,6 +905,8 @@ private:
     std::string get_subaddress_label(const cryptonote::subaddress_index& index) const;
     void set_subaddress_label(const cryptonote::subaddress_index &index, const std::string &label);
     void set_subaddress_lookahead(size_t major, size_t minor);
+    // Keep the scan range when creating a view-only wallet, without copying private labels.
+    void copy_subaddress_scan_state(const wallet2 &source);
     std::pair<size_t, size_t> get_subaddress_lookahead() const { return {m_subaddress_lookahead_major, m_subaddress_lookahead_minor}; }
     /*!
      * \brief Tells if the wallet file is deprecated.

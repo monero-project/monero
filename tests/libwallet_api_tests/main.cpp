@@ -31,6 +31,7 @@
 #include "gtest/gtest.h"
 
 #include "wallet/api/wallet2_api.h"
+#include "wallet/api/wallet.h"
 #include "wallet/wallet2.h"
 #include "include_base_utils.h"
 #include "common/util.h"
@@ -98,6 +99,31 @@ std::string RING_DATABASE_DIR;
 
 
 using namespace Consts;
+
+class WalletApiAccessorTest
+{
+public:
+    static void stop_async_refresh(Monero::Wallet *wallet)
+    {
+        static_cast<Monero::WalletImpl *>(wallet)->stopRefresh();
+    }
+
+    static std::pair<size_t, size_t> lookahead(const Monero::Wallet *wallet)
+    {
+        return static_cast<const Monero::WalletImpl *>(wallet)->m_wallet->get_subaddress_lookahead();
+    }
+
+    static bool scans(const Monero::Wallet *wallet, const cryptonote::subaddress_index &index)
+    {
+        const auto &wallet2 = *static_cast<const Monero::WalletImpl *>(wallet)->m_wallet;
+        return bool(wallet2.get_subaddress_index(wallet2.get_subaddress(index)));
+    }
+
+    static void one_off(Monero::Wallet *wallet, const cryptonote::subaddress_index &index)
+    {
+        static_cast<Monero::WalletImpl *>(wallet)->m_wallet->create_one_off_subaddress(index);
+    }
+};
 
 static void configure_wallet(Monero::Wallet *wallet)
 {
@@ -702,6 +728,116 @@ TEST_F(WalletManagerTest, WalletSubaddresses)
     ASSERT_TRUE(wmgr->closeWallet(wallet));
 }
 
+class WatchOnlyRefreshListener : public Monero::WalletListener
+{
+public:
+    WatchOnlyRefreshListener(Monero::Wallet *wallet, const std::string &path)
+        : wallet(wallet), path(path) {}
+
+    void moneySpent(const std::string &, uint64_t) override {}
+    void moneyReceived(const std::string &, uint64_t) override {}
+    void unconfirmedMoneyReceived(const std::string &, uint64_t) override {}
+    void newBlock(uint64_t) override {}
+    void updated() override {}
+    void refreshed() override
+    {
+        called = true;
+        exported = wallet->createWatchOnly(path, WALLET_PASS, WALLET_LANG);
+    }
+
+    Monero::Wallet *wallet;
+    std::string path;
+    bool called = false;
+    bool exported = false;
+};
+
+TEST_F(WalletManagerTest, ViewOnlyExportFromRefreshCallback)
+{
+    const std::string view_path = std::string(WALLET_NAME) + "_viewonly_callback";
+    Utils::deleteWallet(view_path);
+
+    Monero::Wallet *source = wmgr->createWallet(WALLET_NAME, WALLET_PASS, WALLET_LANG, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, source->status());
+    ASSERT_TRUE(source->init(DAEMON_ADDRESS));
+    source->setOffline(true);
+    WalletApiAccessorTest::stop_async_refresh(source);
+    WatchOnlyRefreshListener listener(source, view_path);
+    source->setListener(&listener);
+    source->refresh();
+    source->setListener(nullptr);
+
+    EXPECT_TRUE(listener.called);
+    EXPECT_TRUE(listener.exported);
+    ASSERT_TRUE(wmgr->closeWallet(source));
+    Utils::deleteWallet(view_path);
+}
+
+TEST_F(WalletManagerTest, ViewOnlyKeepsCustomLookaheadAndAccounts)
+{
+    const std::string view_path = std::string(WALLET_NAME) + "_viewonly_lookahead";
+    Utils::deleteWallet(view_path);
+
+    Monero::Wallet *source = wmgr->createWallet(WALLET_NAME, WALLET_PASS, WALLET_LANG, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, source->status());
+    source->addSubaddress(0, "Unused recipient");
+    source->addSubaddressAccount("Private account");
+    source->addSubaddress(1, "Private address");
+    source->setSubaddressLookahead(1, 201);
+    const cryptonote::subaddress_index distant{0, 200};
+    const cryptonote::subaddress_index one_off{60, 300};
+    WalletApiAccessorTest::one_off(source, one_off);
+    ASSERT_TRUE(WalletApiAccessorTest::scans(source, distant));
+    ASSERT_TRUE(WalletApiAccessorTest::scans(source, one_off));
+    ASSERT_TRUE(wmgr->closeWallet(source));
+    source = wmgr->openWallet(WALLET_NAME, WALLET_PASS, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, source->status());
+    ASSERT_TRUE(WalletApiAccessorTest::scans(source, one_off));
+    ASSERT_TRUE(source->createWatchOnly(view_path, WALLET_PASS, WALLET_LANG));
+
+    Monero::Wallet *view = wmgr->openWallet(view_path, WALLET_PASS, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, view);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, view->status());
+    EXPECT_EQ(source->numSubaddressAccounts(), view->numSubaddressAccounts());
+    EXPECT_EQ(source->numSubaddresses(0), view->numSubaddresses(0));
+    EXPECT_EQ(source->numSubaddresses(1), view->numSubaddresses(1));
+    EXPECT_TRUE(view->getSubaddressLabel(0, 1).empty());
+    EXPECT_TRUE(view->getSubaddressLabel(1, 1).empty());
+    EXPECT_NE("Private account", view->getSubaddressLabel(1, 0));
+    EXPECT_EQ(WalletApiAccessorTest::lookahead(source), WalletApiAccessorTest::lookahead(view));
+    EXPECT_TRUE(WalletApiAccessorTest::scans(view, distant));
+    EXPECT_TRUE(WalletApiAccessorTest::scans(view, one_off));
+    ASSERT_TRUE(wmgr->closeWallet(view));
+    ASSERT_TRUE(wmgr->closeWallet(source));
+}
+
+TEST_F(WalletManagerTest, ViewOnlyScansIssuedSubaddresses)
+{
+    const std::string view_path = std::string(WALLET_NAME) + "_viewonly_issued";
+    Utils::deleteWallet(view_path);
+
+    Monero::Wallet *source = wmgr->createWallet(WALLET_NAME, WALLET_PASS, WALLET_LANG, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, source->status());
+    for (size_t i = 0; i < 200; ++i)
+        source->addSubaddress(0, "Private recipient");
+
+    const cryptonote::subaddress_index issued{0, 200};
+    ASSERT_EQ(201u, source->numSubaddresses(0));
+    ASSERT_TRUE(WalletApiAccessorTest::scans(source, issued));
+    ASSERT_TRUE(source->createWatchOnly(view_path, WALLET_PASS, WALLET_LANG));
+
+    Monero::Wallet *view = wmgr->openWallet(view_path, WALLET_PASS, WALLET_NETWORK_TYPE);
+    ASSERT_NE(nullptr, view);
+    ASSERT_EQ(Monero::Wallet::Status_Ok, view->status());
+    EXPECT_EQ(source->numSubaddresses(0), view->numSubaddresses(0));
+    EXPECT_TRUE(WalletApiAccessorTest::scans(view, issued));
+    EXPECT_TRUE(view->getSubaddressLabel(0, 200).empty());
+    ASSERT_TRUE(wmgr->closeWallet(view));
+    ASSERT_TRUE(wmgr->closeWallet(source));
+}
 
 TEST_F(WalletTest1, WalletGeneratesPaymentId)
 {

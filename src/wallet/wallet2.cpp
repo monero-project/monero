@@ -2134,6 +2134,44 @@ void wallet2::set_subaddress_lookahead(size_t major, size_t minor)
   expand_subaddresses({0, 0});
 }
 //----------------------------------------------------------------------------------------------------
+void wallet2::copy_subaddress_scan_state(const wallet2 &source)
+{
+  THROW_WALLET_EXCEPTION_IF(!m_watch_only || this == &source,
+    error::wallet_internal_error, "Subaddress scan state requires a separate view-only wallet");
+  const auto &keys = m_account.get_keys();
+  const auto &source_keys = source.m_account.get_keys();
+  THROW_WALLET_EXCEPTION_IF(m_nettype != source.m_nettype ||
+    keys.m_account_address.m_spend_public_key != source_keys.m_account_address.m_spend_public_key ||
+    keys.m_account_address.m_view_public_key != source_keys.m_account_address.m_view_public_key ||
+    keys.m_view_secret_key != source_keys.m_view_secret_key,
+    error::wallet_internal_error, "Cannot copy subaddresses from a different wallet");
+  THROW_WALLET_EXCEPTION_IF(source.m_subaddress_labels.empty() ||
+    source.m_subaddress_lookahead_major == 0 || source.m_subaddress_lookahead_minor == 0,
+    error::wallet_internal_error, "Invalid source subaddress scan state");
+
+  std::vector<std::vector<std::string>> labels;
+  labels.reserve(source.m_subaddress_labels.size());
+  for (size_t major = 0; major < source.m_subaddress_labels.size(); ++major)
+  {
+    const size_t count = source.m_subaddress_labels[major].size();
+    THROW_WALLET_EXCEPTION_IF(count == 0, error::wallet_internal_error, "Subaddress account has no addresses");
+    labels.emplace_back(count);
+    labels.back()[0] = major == 0 ? tr("Primary account") : "Untitled account";
+  }
+
+  for (const auto &entry : source.m_subaddresses)
+  {
+    THROW_WALLET_EXCEPTION_IF(get_subaddress_spend_public_key(entry.second) != entry.first,
+      error::wallet_internal_error, "Invalid source subaddress scan key");
+  }
+
+  m_subaddresses = source.m_subaddresses;
+  m_subaddress_labels = std::move(labels);
+  m_subaddress_lookahead_major = source.m_subaddress_lookahead_major;
+  m_subaddress_lookahead_minor = source.m_subaddress_lookahead_minor;
+  get_account_tags();
+}
+//----------------------------------------------------------------------------------------------------
 /*!
  * \brief Tells if the wallet file is deprecated.
  */
