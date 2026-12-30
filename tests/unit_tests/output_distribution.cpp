@@ -205,3 +205,15 @@ TEST(output_distribution, pre_rct)
   ASSERT_FALSE(get_mainnet_output_distribution(0, 0, test_distribution_size, start_height, distribution, base));
   ASSERT_FALSE(get_mainnet_output_distribution(0, test_distribution_size, test_distribution_size, start_height, distribution, base));
 }
+
+TEST(output_distribution, pre_rct_decreasing)
+{
+  boost::optional<cryptonote::rpc::output_distribution_data> res;
+
+  for (uint64_t to = 20; to >= 15; --to)
+  {
+    res = cryptonote::rpc::RpcHandler::get_output_distribution(::get_mainnet_output_distribution, 0, 0, to, ::get_mainnet_block_hash, false, test_distribution_size);
+    ASSERT_TRUE(res != boost::none);
+    ASSERT_TRUE(res->distribution.empty());
+  }
+}
