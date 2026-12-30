@@ -340,11 +340,11 @@ bool CurveTreesGlobalTree::audit_tree(const std::size_t expected_n_leaf_tuples) 
 
     // Convert output pairs to leaf tuples
     std::vector<CurveTreesV1::LeafTuple> leaf_tuples;
-    leaf_tuples.reserve(leaves.size());
-    for (const auto &leaf : leaves)
+    leaf_tuples.resize(leaves.size());
+    for (std::size_t i = 0; i < leaves.size(); ++i)
     {
-        auto leaf_tuple = m_curve_trees.leaf_tuple(leaf);
-        leaf_tuples.emplace_back(std::move(leaf_tuple));
+        CHECK_AND_ASSERT_MES(m_curve_trees.leaf_tuple(leaves.at(i), leaf_tuples.at(i)), false,
+            "Failed to convert output pair to leaf tuple");
     }
 
     // Now validate leaves
@@ -552,7 +552,9 @@ void CurveTreesGlobalTree::log_tree_extension(const CurveTreesV1::TreeExtension 
     for (std::size_t i = 0; i < tree_extension.leaves.tuples.size(); ++i)
     {
         const auto &output_pair = tree_extension.leaves.tuples[i].output_pair;
-        const auto leaf = m_curve_trees.leaf_tuple(output_pair);
+        CurveTreesV1::LeafTuple leaf;
+        CHECK_AND_ASSERT_THROW_MES(m_curve_trees.leaf_tuple(output_pair, leaf),
+            "Failed to convert output pair to leaf tuple");
 
         const auto O_x = m_curve_trees.m_c1->to_string(leaf.O_x);
         const auto O_y = m_curve_trees.m_c1->to_string(leaf.O_y);
@@ -614,7 +616,9 @@ void CurveTreesGlobalTree::log_tree()
 
     for (std::size_t i = 0; i < m_tree.leaves.size(); ++i)
     {
-        const auto leaf = m_curve_trees.leaf_tuple(m_tree.leaves[i]);
+        CurveTreesV1::LeafTuple leaf;
+        CHECK_AND_ASSERT_THROW_MES(m_curve_trees.leaf_tuple(m_tree.leaves[i], leaf),
+            "Failed to convert output pair to leaf tuple");
 
         const auto O_x = m_curve_trees.m_c1->to_string(leaf.O_x);
         const auto O_y = m_curve_trees.m_c1->to_string(leaf.O_y);

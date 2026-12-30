@@ -240,8 +240,9 @@ static void audit_tree(const CurveTreesV1 &ct, const Tree &tree)
   FUZZ_CHECK(sizes.back() == 1);
 
   std::vector<CurveTreesV1::LeafTuple> tuples;
-  for (const auto &leaf : tree.leaves)
-    tuples.push_back(ct.leaf_tuple(leaf));
+  tuples.resize(tree.leaves.size());
+  for (size_t i = 0; i < tree.leaves.size(); ++i)
+    FUZZ_CHECK(ct.leaf_tuple(tree.leaves[i], tuples.at(i)));
   audit_layer<Selene>(ct.m_c1, tree.c1_layers[0], ct.flatten_leaves(std::move(tuples)), ct.m_leaf_layer_chunk_width);
 
   for (size_t layer = 1; layer < sizes.size(); ++layer)
