@@ -2625,6 +2625,13 @@ namespace cryptonote
   {
     RPC_TRACKER(get_base_fee_estimate);
 
+    if (req.grace_blocks > CRYPTONOTE_REWARD_BLOCKS_WINDOW)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "grace_blocks must be at most " + std::to_string(CRYPTONOTE_REWARD_BLOCKS_WINDOW);
+      return false;
+    }
+
     {
       m_core.get_blockchain_storage().get_dynamic_base_fee_estimate_2021_scaling(req.grace_blocks, res.fees);
       res.fee = res.fees[0];
