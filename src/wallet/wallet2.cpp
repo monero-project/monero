@@ -14446,6 +14446,9 @@ void wallet2::reset_background_sync_data(background_sync_data_t &background_sync
 {
   background_sync_data.first_refresh_done = false;
   background_sync_data.start_height = get_blockchain_current_height();
+  // A separately opened custom-password cache can use different scan settings.
+  if (m_background_sync_type == BackgroundSyncReusePassword)
+    background_sync_data.start_height = std::max({background_sync_data.start_height, m_skip_to_height, m_refresh_from_block_height});
   background_sync_data.txs.clear();
 
   background_sync_data.wallet_refresh_from_block_height = m_refresh_from_block_height;
