@@ -104,7 +104,8 @@ FullMessage::FullMessage(std::string&& json_string, bool request)
   if (request)
   {
     get_method_field(doc); // throws on errors
-    OBJECT_HAS_MEMBER_OR_THROW(doc, params_field)
+    if (!doc.HasMember(params_field))
+      doc.AddMember(rapidjson::StringRef(params_field), rapidjson::Value(rapidjson::kObjectType), doc.GetAllocator());
     validate_id_field(doc);
   }
   else
