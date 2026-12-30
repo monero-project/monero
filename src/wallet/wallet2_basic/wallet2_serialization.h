@@ -1,4 +1,4 @@
-// Copyright (c) 2025, The Monero Project
+// Copyright (c) 2025-2026, The Monero Project
 //
 // All rights reserved.
 //
@@ -57,7 +57,8 @@ BEGIN_SERIALIZE_OBJECT_FN(multisig_info)
     FIELD_F(m_partial_key_images)
 END_SERIALIZE()
 
-BEGIN_SERIALIZE_OBJECT_FN(transfer_details)
+BEGIN_SERIALIZE_OBJECT_FN(transfer_details, const bool versioned)
+    OPTIONAL_VERSION_FIELD(1, versioned)
     FIELD_F(m_block_height)
     FIELD_F(m_tx)
     FIELD_F(m_txid)
