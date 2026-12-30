@@ -3726,15 +3726,7 @@ uint64_t Blockchain::get_adjusted_time(uint64_t height) const
   {
       return static_cast<uint64_t>(time(NULL));
   }
-  std::vector<uint64_t> timestamps;
-
-  // need most recent 60 blocks, get index of first of those
-  size_t offset = height - BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW;
-  timestamps.reserve(height - offset);
-  for(;offset < height; ++offset)
-  {
-    timestamps.push_back(m_db->get_block_timestamp(offset));
-  }
+  auto timestamps = m_db->get_block_timestamps(height - BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW, BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW);
   uint64_t median_ts = epee::misc_utils::median(timestamps);
 
   // project the median to match approximately when the block being validated will appear
@@ -3796,16 +3788,8 @@ bool Blockchain::check_block_timestamp_main_chain(const block& b, uint64_t* medi
 
   const auto h = m_db->height();
 
-  std::vector<uint64_t> timestamps;
-
-  // need most recent 60 blocks, get index of first of those
-  size_t offset = (h >= BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) ? (h - BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) : 0;
-  assert(offset <= h);
-  timestamps.reserve(h - offset);
-  for(;offset < h; ++offset)
-  {
-    timestamps.push_back(m_db->get_block_timestamp(offset));
-  }
+  const size_t count = std::min<uint64_t>(h, BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW);
+  auto timestamps = m_db->get_block_timestamps(h - count, count);
 
   return check_block_timestamp(timestamps, b, median_ts_out);
 }

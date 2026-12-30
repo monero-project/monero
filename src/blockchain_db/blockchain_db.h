@@ -1103,6 +1103,10 @@ public:
    */
   virtual uint64_t get_block_timestamp(const uint64_t& height) const = 0;
 
+  /// Return exactly count timestamps in height order, starting at start_height.
+  /// Throw BLOCK_DNE if any requested height is outside the chain.
+  virtual std::vector<uint64_t> get_block_timestamps(uint64_t start_height, size_t count) const = 0;
+
   /**
    * @brief fetch a block's cumulative number of rct outputs
    *
