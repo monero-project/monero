@@ -7263,6 +7263,8 @@ void wallet2::store_to(const std::string &path, const epee::wipeable_string &pas
 
   THROW_WALLET_EXCEPTION_IF(m_is_background_wallet && !same_file, error::wallet_internal_error,
     "Cannot save background wallet files to a different location");
+  THROW_WALLET_EXCEPTION_IF(m_background_syncing && (!same_file || force_rewrite_keys), error::wallet_internal_error,
+    "Cannot rewrite wallet keys while background syncing");
 
   if (!same_file)
   {
