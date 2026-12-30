@@ -1,9 +1,9 @@
 [source.crates-io]
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/kayabaNerve/crypto-bigint?branch=c-repr"]
+[source."git+https://github.com/kayabaNerve/crypto-bigint?rev=78352771313f1e9b8e48abe5ce30d50d6bdd291d"]
 git = "https://github.com/kayabaNerve/crypto-bigint"
-branch = "c-repr"
+rev = "78352771313f1e9b8e48abe5ce30d50d6bdd291d"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/monero-oxide/monero-oxide?rev=77788c368145127f2dde2ac3e2ddce919f3ddd01"]
