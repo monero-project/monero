@@ -527,6 +527,52 @@ TYPED_TEST(BlockchainDBTest, RetrieveBlockData)
   ASSERT_HASH_EQ(get_block_hash(this->m_blocks[1].first), hashes[1]);
 }
 
+TYPED_TEST(BlockchainDBTest, GetBlocksFromOutputIndices)
+{
+  boost::filesystem::path tempPath = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
+  std::string dirPath = tempPath.string();
+
+  this->set_prefix(dirPath);
+
+  ASSERT_NO_THROW(this->m_db->open(dirPath));
+  this->get_filenames();
+  this->init_hard_fork();
+
+  {
+    db_wtxn_guard guard(this->m_db);
+    for (size_t i = 0; i < 2; ++i)
+    {
+      std::unordered_map<uint64_t, rct::key> transparent_amount_commitments;
+      cryptonote::collect_transparent_amount_commitments(this->m_blocks[i].first.miner_tx, this->m_txs[i], transparent_amount_commitments);
+      ASSERT_NO_THROW(this->m_db->add_block(this->m_blocks[i], t_sizes[i], t_sizes[i], t_diffs[i], t_coins[i], this->m_txs[i], transparent_amount_commitments));
+    }
+  }
+
+  const auto expected_indices = [&](size_t height)
+  {
+    uint64_t tx_id = 0;
+    EXPECT_TRUE(this->m_db->tx_exists(get_transaction_hash(this->m_blocks[height].first.miner_tx), tx_id));
+    return this->m_db->get_tx_amount_output_indices(tx_id, 1 + this->m_txs[height].size());
+  };
+
+  for (const uint64_t start_height: {0, 1})
+  for (const bool pruned: {false, true})
+  for (const bool get_miner_tx_hash: {false, true})
+  {
+    std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>> blocks;
+    std::vector<std::vector<std::vector<uint64_t>>> output_indices;
+    ASSERT_TRUE(this->m_db->get_blocks_from(start_height, 1, 10, 100, 1 << 20, blocks, pruned, get_miner_tx_hash, &output_indices));
+    ASSERT_EQ(2 - start_height, blocks.size());
+    ASSERT_EQ(blocks.size(), output_indices.size());
+    for (size_t i = 0; i < blocks.size(); ++i)
+    {
+      ASSERT_EQ(1 + blocks[i].second.size(), output_indices[i].size());
+      ASSERT_FALSE(output_indices[i].front().empty());
+      ASSERT_EQ(expected_indices(start_height + i), output_indices[i]);
+    }
+  }
+}
+
 TYPED_TEST(BlockchainDBTest, ResumeInterruptedPruning)
 {
   static constexpr size_t checkpoint_records = 4096;

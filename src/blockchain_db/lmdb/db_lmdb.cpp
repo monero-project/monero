@@ -4100,7 +4100,14 @@ std::vector<crypto::hash> BlockchainLMDB::get_txids_loose(const crypto::hash& tx
   return matching_hashes;
 }
 
-bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const
+static void copy_output_indices(const MDB_val &v, std::vector<uint64_t> &indices)
+{
+  indices.resize(v.mv_size / sizeof(uint64_t));
+  if (!indices.empty())
+    memcpy(indices.data(), v.mv_data, indices.size() * sizeof(uint64_t));
+}
+
+bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash, std::vector<std::vector<std::vector<uint64_t>>> *output_indices) const
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
   check_open();
@@ -4117,13 +4124,30 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
   {
     RCURSOR(txs_prunable);
   }
+  if (output_indices)
+  {
+    RCURSOR(tx_outputs);
+    output_indices->clear();
+    output_indices->reserve(std::min<size_t>(max_block_count, 10000));
+  }
+
+  MDB_val val_tx_id;
+  const auto add_output_indices = [&](std::vector<std::vector<uint64_t>> &block_indices)
+  {
+    MDB_val v;
+    const int result = mdb_cursor_get(m_cur_tx_outputs, &val_tx_id, &v, MDB_SET);
+    if (result)
+      throw0(DB_ERROR(lmdb_error("Error attempting to retrieve tx output indices from the db: ", result).c_str()));
+    block_indices.emplace_back();
+    copy_output_indices(v, block_indices.back());
+  };
 
   blocks.reserve(std::min<size_t>(max_block_count, 10000)); // guard against very large max count if only checking bytes
   const uint64_t blockchain_height = height();
   uint64_t size = 0;
   size_t num_txes = 0;
   MDB_val_copy<uint64_t> key(start_height);
-  MDB_val v, val_tx_id;
+  MDB_val v;
   uint64_t tx_id = ~0;
   for (uint64_t h = start_height; h < blockchain_height && blocks.size() < max_block_count && (size < max_size || blocks.size() < min_block_count); ++h)
   {
@@ -4148,7 +4172,7 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
     // get the tx_id for the first tx (the first block's coinbase tx)
     if (h == start_height)
     {
-      crypto::hash hash = cryptonote::get_transaction_hash(b.miner_tx);
+      crypto::hash hash = get_miner_tx_hash ? current_block.first.second : cryptonote::get_transaction_hash(b.miner_tx);
       MDB_val_set(v, hash);
       result = mdb_cursor_get(m_cur_tx_indices, (MDB_val *)&zerokval, &v, MDB_GET_BOTH);
       if (result)
@@ -4170,6 +4194,12 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
         if (result)
           throw0(DB_ERROR(lmdb_error("Error attempting to retrieve transaction data from the db: ", result).c_str()));
       }
+      if (output_indices)
+      {
+        output_indices->emplace_back();
+        output_indices->back().reserve(1 + b.tx_hashes.size());
+        add_output_indices(output_indices->back());
+      }
     }
 
     op = MDB_NEXT;
@@ -4184,6 +4214,7 @@ bool BlockchainLMDB::get_blocks_from(uint64_t start_height, size_t min_block_cou
       if (result)
         throw0(DB_ERROR(lmdb_error("Error attempting to retrieve transaction data from the db: ", result).c_str()));
       tx_blob.assign((const char*)v.mv_data, v.mv_size);
+      if (output_indices) add_output_indices(output_indices->back());
 
       crypto::hash prunable_hash = crypto::null_hash;
       if (pruned)
@@ -4458,16 +4489,8 @@ std::vector<std::vector<uint64_t>> BlockchainLMDB::get_tx_amount_output_indices(
 
     op = MDB_NEXT;
 
-    const uint64_t* indices = (const uint64_t*)v.mv_data;
-    size_t num_outputs = v.mv_size / sizeof(uint64_t);
-
-    amount_output_indices_set.resize(amount_output_indices_set.size() + 1);
-    std::vector<uint64_t> &amount_output_indices = amount_output_indices_set.back();
-    amount_output_indices.reserve(num_outputs);
-    for (size_t i = 0; i < num_outputs; ++i)
-    {
-      amount_output_indices.push_back(indices[i]);
-    }
+    amount_output_indices_set.emplace_back();
+    copy_output_indices(v, amount_output_indices_set.back());
   }
 
   TXN_POSTFIX_RDONLY();
