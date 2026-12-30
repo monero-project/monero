@@ -211,6 +211,17 @@ class GetOutputDistributionTest():
         for h in range(len(d.distribution)):
             assert d.distribution[h] == 0
 
+        # json never gets the binary encoding, whether binary is omitted or set
+        expected = daemon.get_output_distribution([0], 0, 0, binary = False).distributions[0].distribution
+        for binary in [None, True]:
+            params = {'amounts': [0], 'from_height': 0, 'to_height': 0}
+            if binary is not None:
+                params['binary'] = binary
+            res = daemon.rpc.send_json_rpc_request({'method': 'get_output_distribution', 'params': params, 'jsonrpc': '2.0', 'id': '0'})
+            d = res.distributions[0]
+            assert d.binary == False
+            assert d.distribution == expected
+
 
 class Guard:
     def __enter__(self):
