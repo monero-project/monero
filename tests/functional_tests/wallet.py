@@ -42,6 +42,7 @@ class WalletTest():
     def run_test(self):
       self.reset()
       self.create()
+      self.create_rejects_seed()
       self.set_daemon_with_proxy()
       self.check_main_address()
       self.check_keys()
@@ -56,6 +57,23 @@ class WalletTest():
       self.generate_from_json()
       self.change_password()
       self.store()
+
+    def create_rejects_seed(self):
+        print('Checking create_wallet rejects seed and restore height')
+        wallet = Wallet()
+        filename = 'create-with-seed'
+        seed = 'velvet lymph giddy number token physics poetry unquoted nibs useful sabotage limits benches lifestyle eden nitrogen anvil fewest avoid batch vials washing fences goat unquoted'
+        util_resources.remove_wallet_files(filename)
+        for extra in [{'seed': seed}, {'restore_height': 1}]:
+            params = {'filename': filename, 'password': '', 'language': 'English'}
+            params.update(extra)
+            ok = False
+            try: wallet.rpc.send_json_rpc_request({'method': 'create_wallet', 'params': params, 'jsonrpc': '2.0', 'id': '0'})
+            except Exception as e:
+                assert 'restore_deterministic_wallet' in str(e), e
+                ok = True
+            assert ok
+            assert not util_resources.file_exists(filename + '.keys')
 
     def set_daemon_with_proxy(self):
         print('Testing daemon URLs with a proxy')

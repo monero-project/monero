@@ -30,6 +30,7 @@
 #ifndef _HTTP_SERVER_H_
 #define _HTTP_SERVER_H_
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -64,6 +65,8 @@ namespace net_utils
 			std::size_t m_max_private_ip_connections{25};
 			std::size_t m_max_connections{100};
 			bool m_disable_md5{false};
+			std::chrono::steady_clock::time_point m_last_limit_warning{};
+			std::size_t m_unlogged_limit_drops{0};
 			critical_section m_lock;
 
 			unsigned get_timeout_shift(const net_utils::network_address& address, unsigned shift);

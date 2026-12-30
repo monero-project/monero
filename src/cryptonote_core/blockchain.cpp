@@ -2338,8 +2338,10 @@ bool Blockchain::get_output_distribution(uint64_t amount, uint64_t from_height, 
   uint64_t db_height = m_db->height();
   if (db_height == 0)
     return false;
-  if (start_height >= db_height || to_height >= db_height)
+  if (from_height >= db_height || to_height >= db_height)
     return false;
+  if (to_height < start_height) // no outputs in range (e.g. RingCT before v4)
+    return true;
   if (amount == 0)
   {
     std::vector<uint64_t> heights;

@@ -104,6 +104,9 @@ TEST(ZmqFullMessage, Request)
     "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"foo\\u0000bar\",\"params\":[]}", true
   };
   EXPECT_EQ(std::string("foo\0bar", 7), embedded_null.getRequestType());
+
+  cryptonote::rpc::FullMessage no_params{"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"foo\"}", true};
+  EXPECT_TRUE(no_params.getMessage().IsObject());
 }
 
 TEST(ZmqRestrictedMethods, BasicCoverage)

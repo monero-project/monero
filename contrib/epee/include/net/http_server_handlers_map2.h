@@ -64,7 +64,7 @@
   if(false) return true; //just a stub to have "else if"
 
 #define MAP_URI_AUTO_JON2_IF(s_pattern, callback_f, command_type, cond) \
-    else if((query_info.m_URI == s_pattern) && (cond)) \
+    else if((query_info.m_uri_content.m_path == s_pattern) && (cond)) \
     { \
       handled = true; \
       uint64_t ticks = epee::misc_utils::get_tick_count(); \
@@ -100,7 +100,7 @@
 #define MAP_URI_AUTO_JON2(s_pattern, callback_f, command_type) MAP_URI_AUTO_JON2_IF(s_pattern, callback_f, command_type, true)
 
 #define MAP_URI_AUTO_BIN2(s_pattern, callback_f, command_type) \
-    else if(query_info.m_URI == s_pattern) \
+    else if(query_info.m_uri_content.m_path == s_pattern) \
     { \
       handled = true; \
       uint64_t ticks = epee::misc_utils::get_tick_count(); \
@@ -138,7 +138,7 @@
 #define END_URI_MAP2() return handled;}
 
 
-#define BEGIN_JSON_RPC_MAP(uri)    else if(query_info.m_URI == uri) \
+#define BEGIN_JSON_RPC_MAP(uri)    else if(query_info.m_uri_content.m_path == uri) \
     { \
     uint64_t ticks = epee::misc_utils::get_tick_count(); \
     response_info.m_mime_tipe = "application/json"; \

@@ -2257,12 +2257,16 @@ namespace wallet_rpc
       std::string password;
       std::string language;
       bool polyseed;
+      std::string seed;
+      uint64_t restore_height;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(filename)
         KV_SERIALIZE(password)
         KV_SERIALIZE(language)
         KV_SERIALIZE_OPT(polyseed, true)
+        KV_SERIALIZE_OPT(seed, std::string())
+        KV_SERIALIZE_OPT(restore_height, (uint64_t)0)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;

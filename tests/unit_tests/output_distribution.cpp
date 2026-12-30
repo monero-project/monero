@@ -178,3 +178,42 @@ TEST(output_distribution, part_noncumulative)
   ASSERT_EQ(res->distribution.size(), 5);
   ASSERT_EQ(res->distribution, std::vector<uint64_t>({0, 1, 5, 1, 4}));
 }
+
+// db stays below mainnet v4, like a node still syncing
+bool get_mainnet_output_distribution(uint64_t amount, uint64_t from, uint64_t to, uint64_t &start_height, std::vector<uint64_t> &distribution, uint64_t &base)
+{
+  cryptonote::BlockchainAndPool bap;
+  bool r = bap.blockchain.init(new TestDB(test_distribution_size), cryptonote::MAINNET, true, NULL, 0, NULL);
+  return r && bap.blockchain.get_output_distribution(amount, from, to, start_height, distribution, base);
+}
+
+// distinct from get_block_hash so the shared rpc cache never matches other tests
+crypto::hash get_mainnet_block_hash(uint64_t height)
+{
+  crypto::hash hash = get_block_hash(height);
+  hash.data[31] = 1;
+  return hash;
+}
+
+TEST(output_distribution, pre_rct)
+{
+  uint64_t start_height, base;
+  std::vector<uint64_t> distribution;
+  ASSERT_TRUE(get_mainnet_output_distribution(0, 0, 20, start_height, distribution, base));
+  ASSERT_TRUE(distribution.empty());
+  ASSERT_EQ(base, 0);
+  ASSERT_FALSE(get_mainnet_output_distribution(0, 0, test_distribution_size, start_height, distribution, base));
+  ASSERT_FALSE(get_mainnet_output_distribution(0, test_distribution_size, test_distribution_size, start_height, distribution, base));
+}
+
+TEST(output_distribution, pre_rct_decreasing)
+{
+  boost::optional<cryptonote::rpc::output_distribution_data> res;
+
+  for (uint64_t to = 20; to >= 15; --to)
+  {
+    res = cryptonote::rpc::RpcHandler::get_output_distribution(::get_mainnet_output_distribution, 0, 0, to, ::get_mainnet_block_hash, false, test_distribution_size);
+    ASSERT_TRUE(res != boost::none);
+    ASSERT_TRUE(res->distribution.empty());
+  }
+}

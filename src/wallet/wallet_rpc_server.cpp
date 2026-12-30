@@ -3877,6 +3877,12 @@ namespace tools
       er.message = "No wallet dir configured";
       return false;
     }
+    if (!req.seed.empty() || req.restore_height)
+    {
+      er.code = WALLET_RPC_ERROR_CODE_UNKNOWN_ERROR;
+      er.message = "create_wallet does not take a seed or restore height, use restore_deterministic_wallet";
+      return false;
+    }
 
     namespace po = boost::program_options;
     po::variables_map vm2;
