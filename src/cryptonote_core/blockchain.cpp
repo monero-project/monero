@@ -1418,7 +1418,7 @@ void Blockchain::get_last_n_blocks_weights(std::vector<uint64_t>& weights, size_
   auto h = m_db->height();
 
   // this function is meaningless for an empty blockchain...granted it should never be empty
-  if(h == 0)
+  if(h == 0 || count == 0)
     return;
 
   // add weight of last <count> blocks to vector <weights> (or less, if blockchain size < count)
