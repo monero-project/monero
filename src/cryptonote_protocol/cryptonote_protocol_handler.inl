@@ -2287,6 +2287,8 @@ skip:
           return true;
         if (!ctx.m_is_income)
           ++n_out_peers;
+        else if (!context.m_is_income)
+          return true;
         if (ctx.m_state >= cryptonote_connection_context::state_synchronizing &&
             ctx.m_remote_blockchain_height > needed_height &&
             (ctx.m_pruning_seed == 0 || tools::get_pruning_stripe(ctx.m_pruning_seed) == next_stripe))
@@ -3273,7 +3275,7 @@ page_done:
     const uint32_t subsequent_pruning_stripe = 1 + next_pruning_stripe % (1<<CRYPTONOTE_PRUNING_LOG_STRIPES);
     const uint64_t subsequent_height = want_height + (CRYPTONOTE_PRUNING_STRIPE_SIZE - want_height % CRYPTONOTE_PRUNING_STRIPE_SIZE);
     m_p2p->for_each_connection([&](const connection_context &context, nodetool::peerid_type peer_id, uint32_t support_flags) {
-      if (context.m_remote_address.get_zone() == epee::net_utils::zone::public_
+      if (!context.m_is_income && context.m_remote_address.get_zone() == epee::net_utils::zone::public_
           && context.m_state >= cryptonote_connection_context::state_synchronizing
           && context.m_remote_blockchain_height > want_height)
       {
