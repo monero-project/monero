@@ -28,12 +28,12 @@
 
 #include "include_base_utils.h"
 #include "file_io_utils.h"
-#include "common/utf8.h"
+#include "mnemonics/utf8.h"
 #include "fuzzer.h"
 
 BEGIN_INIT_SIMPLE_FUZZER()
 END_INIT_SIMPLE_FUZZER()
 
 BEGIN_SIMPLE_FUZZER()
-  tools::utf8canonical(std::string((const char*)buf, len), [](wint_t c)->wint_t { return c; });
+  tools::utf8canonical(std::string((const char*)buf, len), [](utf8proc_int32_t c)->utf8proc_int32_t { return c; });
 END_SIMPLE_FUZZER()

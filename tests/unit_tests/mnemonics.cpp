@@ -354,6 +354,9 @@ TEST(mnemonics, utf8prefix)
   ASSERT_TRUE(Language::utf8prefix(epee::wipeable_string("æon"), 2) == "æo");
   ASSERT_TRUE(Language::utf8prefix(epee::wipeable_string("æon"), 3) == "æon");
   ASSERT_TRUE(Language::utf8prefix(epee::wipeable_string("æon"), 4) == "æon");
+  // CP1252 "mesón" must not be cut to "mes"
+  ASSERT_TRUE(Language::utf8prefix(epee::wipeable_string("mes\xf3n"), 4) == "mes\xf3n");
+  ASSERT_TRUE(Language::utf8prefix(epee::wipeable_string("mes\xf3n"), 3) == "mes");
 }
 
 TEST(mnemonics, case_tolerance)
@@ -389,4 +392,23 @@ TEST(mnemonics, partial_word_tolerance)
     res = crypto::ElectrumWords::words_to_bytes(seed_1, key_1, language_name_1);
     ASSERT_EQ(true, res);
     ASSERT_STREQ(language_name_1.c_str(), "English");
+}
+
+TEST(mnemonics, utf8canonical_supplementary)
+{
+  // U+10400 -> U+10428
+  const std::string upper = "\xF0\x90\x90\x80";
+  const std::string lower = "\xF0\x90\x90\xA8";
+  ASSERT_EQ(tools::utf8canonical(upper, [](utf8proc_int32_t c) { return c; }), upper);
+  ASSERT_EQ(tools::utf8canonical(upper, [](utf8proc_int32_t c) { return utf8proc_tolower(c); }), lower);
+}
+
+TEST(mnemonics, invalid_utf8)
+{
+  crypto::secret_key key;
+  std::string language_name;
+  const std::string seed = "\xC3 bam scamp gna limi woma wron tuit birth mundane donuts square cohesive dolphin titans narrate fue saved wrap aloof magic mirr toget upda";
+  bool res = true;
+  ASSERT_NO_THROW(res = crypto::ElectrumWords::words_to_bytes(seed, key, language_name));
+  ASSERT_FALSE(res);
 }
