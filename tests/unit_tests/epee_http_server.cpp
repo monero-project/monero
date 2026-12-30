@@ -422,6 +422,46 @@ TEST(http_server, send_failure_stops_requests)
   }
 }
 
+TEST(http_server, too_much_data_sends_413)
+{
+  namespace http = epee::net_utils::http;
+
+  struct endpoint_t final : epee::net_utils::i_service_endpoint
+  {
+    bool do_send(epee::byte_slice message) override
+    {
+      sent.append(reinterpret_cast<const char*>(message.data()), message.size());
+      return true;
+    }
+    bool send_done() override { return true; }
+    bool close(bool) override { return true; }
+    bool call_run_once_service_io() override { return true; }
+    bool request_callback() override { return true; }
+    boost::asio::io_context& get_io_context() override { return context; }
+
+    boost::asio::io_context context;
+    std::string sent;
+  };
+
+  endpoint_t endpoint;
+  http::http_server_config config;
+  config.m_max_content_length = 64;
+  epee::net_utils::connection_context_base context;
+  http::simple_http_connection_handler<> handler{&endpoint, config, context};
+
+  const std::string request = "POST / HTTP/1.1\r\nConnection: close\r\nContent-Length: 64\r\n\r\n" + std::string(64, 'x');
+  EXPECT_FALSE(handler.handle_recv(request.data(), request.size()));
+  EXPECT_EQ(0u, endpoint.sent.rfind("HTTP/1.1 413 Payload Too Large\r\n", 0));
+  const std::size_t close_header = endpoint.sent.find("Connection: close\r\n");
+  EXPECT_NE(std::string::npos, close_header);
+  EXPECT_EQ(close_header, endpoint.sent.rfind("Connection: close\r\n")); // only one
+
+  // the error state is terminal and the response is not sent twice
+  const std::size_t sent = endpoint.sent.size();
+  EXPECT_FALSE(handler.handle_recv(request.data(), request.size()));
+  EXPECT_EQ(sent, endpoint.sent.size());
+}
+
 TEST(http_server, private_ip_limit)
 {
   namespace http = boost::beast::http;

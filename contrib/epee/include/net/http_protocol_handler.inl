@@ -287,6 +287,17 @@ namespace net_utils
 		if (m_bytes_read > m_config.m_max_content_length)
 		{
 			LOG_ERROR("simple_http_connection_handler::handle_buff_in: Too much data: got " << m_bytes_read);
+			if (m_state != http_state_error)
+			{
+				// tell the client why the connection is closed instead of dropping it silently
+				http_response_info response{};
+				response.m_response_code = 413;
+				response.m_response_comment = "Payload Too Large";
+				response.m_additional_fields.emplace_back("Connection", "close");
+				m_query_info.m_header_info.m_connection.clear(); // avoid a second Connection header
+				if (m_psnd_hndlr->do_send(byte_slice{get_response_header(response)}))
+					m_psnd_hndlr->send_done();
+			}
 			m_state = http_state_error;
 			return false;
 		}
