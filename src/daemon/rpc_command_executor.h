@@ -56,6 +56,19 @@ private:
   cryptonote::core_rpc_server* m_rpc_server;
   bool m_is_rpc;
 
+  template <typename Req, typename Res>
+  using rpc_handler = bool (cryptonote::core_rpc_server::*)(const Req&, Res&, const cryptonote::core_rpc_server::connection_context*);
+  template <typename Req, typename Res>
+  using json_rpc_handler = bool (cryptonote::core_rpc_server::*)(const Req&, Res&, epee::json_rpc::error&, const cryptonote::core_rpc_server::connection_context*);
+
+  // Calls the daemon over RPC or the local server directly; prints fail_msg on failure
+  template <typename Req, typename Res>
+  bool invoke(Req& req, Res& res, const char* path, rpc_handler<Req, Res> handler, const std::string& fail_msg);
+  template <typename Req, typename Res>
+  bool invoke(Req& req, Res& res, const char* method, json_rpc_handler<Req, Res> handler, const std::string& fail_msg);
+  // Returns false on a fatal error; over RPC, a failure only clears has_info
+  bool get_mining_status(cryptonote::COMMAND_RPC_MINING_STATUS::response& res, bool& has_info, bool& busy, const std::string& fail_msg);
+
 public:
   t_rpc_command_executor(
       uint32_t ip
