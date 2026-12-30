@@ -4902,7 +4902,7 @@ boost::optional<wallet2::keys_file_data> wallet2::get_keys_file_data(const crypt
 
   if (watch_only || background_keys_file)
     account.forget_spend_key();
-  if (sanitize_watch_only_export)
+  if (sanitize_watch_only_export || background_keys_file)
     account.forget_monero_c_passphrase();
 
   account.encrypt_keys(key);
