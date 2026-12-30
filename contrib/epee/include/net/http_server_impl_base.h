@@ -153,17 +153,33 @@ namespace epee
     {
       auto& config = m_net_server.get_config_object();
       CRITICAL_REGION_LOCAL(config.m_lock);
-      if (config.m_max_connections <= config.m_connection_count)
+      const auto drop = [&config, &na](const char *limit, std::size_t max)
+      {
+        // rate limited, any client can trigger this
+        const auto now = std::chrono::steady_clock::now();
+        if (now - config.m_last_limit_warning < std::chrono::seconds(10))
+        {
+          ++config.m_unlogged_limit_drops;
+          return true;
+        }
+
+        MCWARNING("net.http.limit", "Dropping RPC connection from " << na.host_str() << ": " << limit << " connection limit (" << max << ") reached"
+          << (config.m_unlogged_limit_drops ? ", " + std::to_string(config.m_unlogged_limit_drops) + " more dropped since last warning" : std::string()));
+        config.m_last_limit_warning = now;
+        config.m_unlogged_limit_drops = 0;
         return true;
+      };
+
+      if (config.m_max_connections <= config.m_connection_count)
+        return drop("total", config.m_max_connections);
 
       const bool is_private = na.is_loopback() || na.is_local();
       const auto elem = config.m_connections.find(net_utils::http::get_rpc_connection_limit_key(na));
       if (elem != config.m_connections.end())
       {
-        if (is_private)
-          return config.m_max_private_ip_connections <= elem->second;
-        else
-          return config.m_max_public_ip_connections <= elem->second;
+        const std::size_t max_ip = is_private ? config.m_max_private_ip_connections : config.m_max_public_ip_connections;
+        if (max_ip <= elem->second)
+          return drop(is_private ? "private IP" : "public IP", max_ip);
       }
       return false;
     }
