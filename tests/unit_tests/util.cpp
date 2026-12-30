@@ -28,6 +28,9 @@
 
 #include "gtest/gtest.h"
 
+#include <cstdint>
+#include <ctime>
+
 #include "common/util.h"
 
 TEST(LocalAddress, localhost) { ASSERT_TRUE(tools::is_local_address("localhost")); }
@@ -48,3 +51,11 @@ TEST(LocalAddress, valid_domain) { ASSERT_FALSE(tools::is_local_address("getmone
 TEST(LocalAddress, local_prefix) { ASSERT_FALSE(tools::is_local_address("localhost.com")); }
 TEST(LocalAddress, invalid) { ASSERT_FALSE(tools::is_local_address("test")); }
 TEST(LocalAddress, empty) { ASSERT_FALSE(tools::is_local_address("")); }
+
+TEST(get_human_readable_timestamp, valid) { ASSERT_EQ("2009-02-13 23:31:30Z", tools::get_human_readable_timestamp(1234567890)); }
+TEST(get_human_readable_timestamp, too_early) { ASSERT_EQ("<unknown>", tools::get_human_readable_timestamp(0)); }
+TEST(get_human_readable_timestamp, out_of_range)
+{
+  if (sizeof(std::time_t) > 4)
+    ASSERT_EQ("<unknown>", tools::get_human_readable_timestamp(uint64_t(1) << 62));
+}

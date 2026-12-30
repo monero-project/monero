@@ -807,7 +807,8 @@ namespace tools
       return "<unknown>";
     time_t tt = ts;
     struct tm tm;
-    misc_utils::get_gmt_time(tt, tm);
+    if (!misc_utils::get_gmt_time(tt, tm))
+      return "<unknown>";
     strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%SZ", &tm);
     return std::string(buffer);
   }

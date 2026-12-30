@@ -65,6 +65,7 @@
 #include "span.h"
 #include "string_tools.h"
 #include "storages/parserse_base_utils.h"
+#include "time_helper.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -2329,3 +2330,28 @@ TEST(FileIOUtils, SaveStringToFileRefusesFifo)
   ASSERT_TRUE(S_ISFIFO(st.st_mode));
 }
 #endif
+
+TEST(time_helper, get_gmt_time)
+{
+  struct tm tm{};
+  ASSERT_TRUE(epee::misc_utils::get_gmt_time(1234567890, tm));
+  EXPECT_EQ(109, tm.tm_year);
+  EXPECT_EQ(1, tm.tm_mon);
+  EXPECT_EQ(13, tm.tm_mday);
+  EXPECT_EQ(23, tm.tm_hour);
+  EXPECT_EQ(31, tm.tm_min);
+  EXPECT_EQ(30, tm.tm_sec);
+
+  // a timestamp no struct tm can hold must be reported as a failure
+  if (sizeof(std::time_t) > 4)
+    EXPECT_FALSE(epee::misc_utils::get_gmt_time(std::time_t(1) << 62, tm));
+}
+
+TEST(time_helper, get_internet_time_str)
+{
+  EXPECT_FALSE(epee::misc_utils::get_internet_time_str(1234567890).empty());
+
+  // no string may be formatted from a struct tm that was never filled in
+  if (sizeof(std::time_t) > 4)
+    EXPECT_TRUE(epee::misc_utils::get_internet_time_str(std::time_t(1) << 62).empty());
+}
