@@ -1,45 +1,64 @@
-# Monero License Library
+# Monero license library
 
-## API usage
+Link the CMake target `monero_license` and include `license/monero_license.h`.
+The catalog covers Monero and its dependencies, including optional components.
+It is the same across builds, so an entry does not imply that a particular
+component was linked.
 
-There are two functions exposed:
-* `monero_license_num()`
-* `monero_license_get()`
+## Reading the catalog
 
-`monero_license_num()` returns the number of license entries, and
-`monero_license_get(N)` is used to fetch the `N`-th license entry.
+`monero_license_num()` returns the number of entries. If the catalog is
+malformed, it returns zero and no entries are available. `monero_license_get(i)`
+uses a zero-based index and returns a zeroed struct for an out-of-range index.
 
-A license entry contains the following info:
-* Source Location: a URL or other string to access the source coe
-* Copyright year range
-* Copyright holder's name
-* License text
+Each field is a borrowed byte range that remains valid while the library is
+loaded. Use the supplied lengths because the fields need not be NUL-terminated.
+Display the copyright line as well as the text, which can include additional
+copyright notices.
 
-## Adding / removing entries
+```c
+#include "license/monero_license.h"
+#include <stdio.h>
 
-The license entries are entered into the file `sublicenses.txt.in`, which gets
-compiled into the `monero_license` library target. The format for
-`sublicenses.txt.in` is simply multiple license entries concatenated together.
-A single license entry follows the format:
-
+void print_licenses(void)
+{
+    const size_t count = monero_license_num();
+    for (size_t i = 0; i < count; ++i)
+    {
+        const monero_license_entry_t entry = monero_license_get(i);
+        fwrite(entry.source_location, 1, entry.source_location_len, stdout);
+        fputs("\nCopyright (c) ", stdout);
+        fwrite(entry.year, 1, entry.year_len, stdout);
+        fputc(' ', stdout);
+        fwrite(entry.holder, 1, entry.holder_len, stdout);
+        fputs("\n\n", stdout);
+        fwrite(entry.text, 1, entry.text_len, stdout);
+        fputc('\n', stdout);
+    }
+}
 ```
-%%%%%% .... %%%%
-<Source location URL>
+
+## Updating the catalog
+
+Edit `sublicenses.txt.in`. Each entry starts with a line containing only
+percent signs, followed by the source location, copyright line and license text.
+
+```text
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+<Source location>
 
 Copyright (c) <Year> <Holder>
 
-<License text
-More...
-...
-...
-Last line>
+<License text>
 ```
 
-A line composed entirely of `%` symbols denotes the start of a new entry. `Year`
-can be a single year, a range of years, `present`, etc as long as it doesn't
-contain a space. `Holder` may contain spaces.
+Use the exact prefix `Copyright (c) ` for the first copyright line. The year
+field must contain no spaces. Use commas for discrete years (e.g. `2005,2007,2009`)
+and `unknown` when the source gives no date. The holder may contain spaces.
+Preserve any additional notices in the text. When updating a dependency, check
+its license and notices against the version in the submodule, depends recipe
+or Cargo.lock.
 
-You can verify your changes to `sublicenses.txt.in` by:
-1. Compiling the unit tests with `CMAKE_BUILD_TYPE=Debug`
-2. Running `unit_tests --gtest_filter=license.dump_all_short --log-level=1`
-3. Observing the printed output and checking that it matches the intentions
+Rebuild `unit_tests` and run `unit_tests --gtest_filter='license.*' --log-level=1`
+in Debug or Release. The `dump_all_short` test prints each entry's header and
+the first 160 bytes of its text.

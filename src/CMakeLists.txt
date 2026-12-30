@@ -83,6 +83,21 @@ function (monero_add_executable name)
   monero_set_target_strip    ("${name}")
 endfunction ()
 
+# Embed binary data with its exact byte length, including any embedded NULs.
+function(monero_embed_file name input)
+  set(generator "${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake")
+  add_custom_command(
+    OUTPUT "generated_${name}.c"
+    MAIN_DEPENDENCY "${CMAKE_CURRENT_SOURCE_DIR}/${input}"
+    DEPENDS "${generator}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-DINPUT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/${input}"
+      "-DBLOB_NAME=${name}"
+      "-DOUTPUT_C_SOURCE=${CMAKE_CURRENT_BINARY_DIR}/generated_${name}.c"
+      -P "${generator}"
+    VERBATIM)
+endfunction()
+
 include(Version)
 monero_add_library(version SOURCES ${PROJECT_BINARY_DIR}/version.cpp DEPENDS genversion)
 

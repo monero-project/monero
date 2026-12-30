@@ -38,13 +38,16 @@
 extern "C" {
 #endif
 
+/** Each field is a borrowed byte range, valid for the lifetime of the library.
+ *  Use its length rather than relying on a trailing NUL.
+ */
 typedef struct
 {
     /** info about source location */
     const char *source_location;
     size_t source_location_len;
 
-    /** copyright year */
+    /** Year, year range, comma-separated years or "unknown". */
     const char *year;
     size_t year_len;
 
@@ -52,19 +55,19 @@ typedef struct
     const char *holder;
     size_t holder_len;
 
-    /** license text, not including copyright line */
+    /** License text after the first copyright line, including original line endings. */
     const char *text;
     size_t text_len;
 } monero_license_entry_t;
 
 /**
- * @brief Return number of licenses used by Monero
+ * @brief Return the number of catalog entries, or zero if the catalog is malformed.
  */
 size_t monero_license_num(void);
 
 /**
  * @brief Return `idx`-th (0-based) license entry
- * @note Undefined behavior if `idx >= monero_license_num()`
+ * @note Returns a zeroed entry if `idx >= monero_license_num()`.
  */
 monero_license_entry_t monero_license_get(size_t idx);
 
