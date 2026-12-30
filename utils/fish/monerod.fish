@@ -33,7 +33,7 @@ complete -c monerod -l show-time-stats -r -d "(=0) Show time-stats when processi
 complete -c monerod -l block-sync-size -r -d "(=0) How many blocks to sync at once during chain synchronization (0 = adaptive). Default: 0"
 complete -c monerod -l batch-max-weight -r -d "How many megabytes to sync in one batch during chain synchronization. Default: 10"
 complete -c monerod -l block-sync-queue-time -r -d "Target duration of block synchronization data to keep queued, in minutes. Default: 2"
-complete -c monerod -l check-updates -x -a "disabled notify download update" -d "Check for new versions of monero. Default: notify"
+complete -c monerod -l check-updates -x -a "disabled notify download update" -d "Check for new versions of Monero. Default: notify"
 complete -c monerod -l test-dbg-lock-sleep -r -d "Sleep time in ms, defaults to 0 (off), used to debug before/after locking mutex. Values 100 to 1000 are good for tests."
 complete -c monerod -l offline -d "Do not listen for peers, nor connect to any"
 complete -c monerod -l disable-dns-checkpoints -d "Do not retrieve checkpoints from DNS"
