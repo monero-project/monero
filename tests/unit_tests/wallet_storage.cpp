@@ -1264,6 +1264,41 @@ TEST(wallet_keys_unlocker, is_key_encryption_enabled)
     }
 }
 
+TEST(wallet_storage, store_to_rejects_keys_rewrite_while_background_syncing)
+{
+    const path dir = temp_directory_path() / unique_path("wallet-bg-reuse-move-%%%%-%%%%");
+    create_directories(dir);
+    epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+
+    const path source = dir / "source";
+    const path target = dir / "target";
+    const epee::wipeable_string password("wallet password");
+    std::string address;
+    {
+        tools::wallet2 wallet;
+        wallet.generate(source.string(), password);
+        address = wallet.get_address_as_str();
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncReusePassword, password, boost::none);
+        wallet.start_background_sync();
+        ASSERT_TRUE(wallet.is_background_syncing());
+
+        EXPECT_NO_THROW(wallet.store_to(source.string(), password));
+        EXPECT_THROW(wallet.store_to(source.string(), password, true), tools::error::wallet_internal_error);
+        EXPECT_THROW(wallet.store_to(target.string(), password), tools::error::wallet_internal_error);
+        EXPECT_EQ(source.string(), wallet.path());
+        EXPECT_TRUE(is_file_exist(source.string()));
+        EXPECT_TRUE(is_file_exist(source.string() + ".keys"));
+        EXPECT_FALSE(is_file_exist(target.string()));
+        EXPECT_FALSE(is_file_exist(target.string() + ".keys"));
+
+        EXPECT_NO_THROW(wallet.stop_background_sync(password));
+    }
+
+    tools::wallet2 reopened;
+    ASSERT_NO_THROW(reopened.load(source.string(), password));
+    EXPECT_EQ(address, reopened.get_address_as_str());
+}
+
 TEST(wallet_keys_unlocker, is_deterministic_with_encrypted_keys)
 {
     const epee::wipeable_string password("correct horse battery staple");
