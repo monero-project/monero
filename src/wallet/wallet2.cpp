@@ -816,18 +816,19 @@ std::string strjoin(const std::vector<size_t> &V, const char *sep)
 }
 
 static bool emplace_or_replace(std::unordered_multimap<crypto::hash, tools::wallet2::pool_payment_details> &container,
-  const crypto::hash &key, const tools::wallet2::pool_payment_details &pd)
+  const crypto::hash &key, tools::wallet2::pool_payment_details pd)
 {
   auto range = container.equal_range(key);
   for (auto i = range.first; i != range.second; ++i)
   {
     if (i->second.m_pd.m_tx_hash == pd.m_pd.m_tx_hash && i->second.m_pd.m_subaddr_index == pd.m_pd.m_subaddr_index)
     {
-      i->second = pd;
+      pd.m_scan_order = i->second.m_scan_order;
+      i->second = std::move(pd);
       return false;
     }
   }
-  container.emplace(key, pd);
+  container.emplace(key, std::move(pd));
   return true;
 }
 
@@ -2463,6 +2464,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
   // per receiving subaddress index
   std::unordered_map<cryptonote::subaddress_index, uint64_t> tx_money_got_in_outs;
   std::unordered_map<cryptonote::subaddress_index, amounts_container> tx_amounts_individual_outs;
+  std::unordered_map<cryptonote::subaddress_index, std::vector<std::pair<crypto::public_key, uint64_t>>> pool_outputs;
 
   crypto::public_key tx_pub_key = null_pkey;
   bool notify = false;
@@ -2688,6 +2690,10 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       {
 	THROW_WALLET_EXCEPTION_IF(tx.vout.size() <= o, error::wallet_internal_error, "wrong out in transaction: internal index=" +
 				  std::to_string(o) + ", total_outs=" + std::to_string(tx.vout.size()));
+
+        // Retain the full amount so pending credits can be recalculated after pool or chain changes.
+        if (pool)
+          pool_outputs[tx_scan_info[o].received->index].emplace_back(tx_scan_info[o].output_public_key, tx_scan_info[o].amount);
 
         auto kit = m_pub_keys.find(tx_scan_info[o].output_public_key);
 	THROW_WALLET_EXCEPTION_IF(kit != m_pub_keys.end() && kit->second >= m_transfers.size(),
@@ -3068,14 +3074,24 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       payment.m_coinbase     = miner_tx;
       payment.m_subaddr_index = i.first;
       if (pool) {
-        if (emplace_or_replace(m_unconfirmed_payments, payment_id, pool_payment_details{payment, double_spend_seen}))
+        pool_payment_details ppd{payment, double_spend_seen};
+        ppd.m_received_outputs = std::move(pool_outputs[i.first]);
+        ppd.m_scan_order = m_pool_payment_sequence++;
+        if (emplace_or_replace(m_unconfirmed_payments, payment_id, std::move(ppd)))
           all_same = false;
-        if (0 != m_callback)
-          m_callback->on_unconfirmed_money_received(height, txid, tx, payment.m_amount, payment.m_subaddr_index);
       }
       else
         m_payments.emplace(payment_id, payment);
       LOG_PRINT_L2("Payment found in " << (pool ? "pool" : "block") << ": " << payment_id << " / " << payment.m_tx_hash << " / " << payment.m_amount);
+    }
+
+    if (pool && m_callback)
+    {
+      std::list<std::pair<crypto::hash, pool_payment_details>> payments;
+      get_unconfirmed_payments(payments);
+      for (const auto &p: payments)
+        if (p.second.m_pd.m_tx_hash == txid)
+          m_callback->on_unconfirmed_money_received(height, txid, tx, p.second.m_pd.m_amount, p.second.m_pd.m_subaddr_index);
     }
 
     // if it's a pool tx and we already had it, don't notify again
@@ -6883,6 +6899,10 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
   load_wallet_cache(use_fs, cache_buf);
   if (remove_stale_address_files)
     remove_address_files(m_wallet_file);
+  // Output identities for pool payments are transient. Recover them on the next pool scan.
+  m_unconfirmed_payments.clear();
+  m_scanned_pool_txs[0].clear();
+  m_scanned_pool_txs[1].clear();
 
   // Wallets used to wipe, but not erase, old unused multisig key info, which lead to huge memory leaks.
   // Here we erase these multisig keys if they're zero'd out to free up space.
@@ -7459,7 +7479,9 @@ std::vector<wallet2::account_balance> wallet2::balances_per_account(const std::v
       }
     }
 
-    for (const auto& utx: m_unconfirmed_payments)
+    std::list<std::pair<crypto::hash, pool_payment_details>> payments;
+    get_unconfirmed_payments(payments);
+    for (const auto& utx: payments)
     {
       const auto& payment = utx.second.m_pd;
       if (payment.m_subaddr_index.major < balances.size() && selected[payment.m_subaddr_index.major])
@@ -7522,7 +7544,9 @@ std::vector<std::map<uint32_t, wallet2::subaddress_balance>> wallet2::balances_p
       }
     }
 
-    for (const auto& utx: m_unconfirmed_payments)
+    std::list<std::pair<crypto::hash, pool_payment_details>> payments;
+    get_unconfirmed_payments(payments);
+    for (const auto& utx: payments)
     {
       const auto& payment = utx.second.m_pd;
       if (payment.m_subaddr_index.major < balances.size())
@@ -7606,7 +7630,9 @@ std::map<uint32_t, uint64_t> wallet2::balance_per_subaddress(uint32_t index_majo
     }
    }
 
-   for (const auto& utx: m_unconfirmed_payments)
+   std::list<std::pair<crypto::hash, pool_payment_details>> payments;
+   get_unconfirmed_payments(payments, index_major);
+   for (const auto& utx: payments)
    {
     if (utx.second.m_pd.m_subaddr_index.major == index_major)
     {
@@ -7744,10 +7770,49 @@ void wallet2::get_unconfirmed_payments_out(std::list<std::pair<crypto::hash,wall
 //----------------------------------------------------------------------------------------------------
 void wallet2::get_unconfirmed_payments(std::list<std::pair<crypto::hash,wallet2::pool_payment_details>>& unconfirmed_payments, const boost::optional<uint32_t>& subaddr_account, const std::set<uint32_t>& subaddr_indices) const
 {
-  for (auto i = m_unconfirmed_payments.begin(); i != m_unconfirmed_payments.end(); ++i) {
-    if ((!subaddr_account || *subaddr_account == i->second.m_pd.m_subaddr_index.major) &&
-      (subaddr_indices.empty() || subaddr_indices.count(i->second.m_pd.m_subaddr_index.minor) == 1))
-    unconfirmed_payments.push_back(*i);
+  std::vector<const decltype(m_unconfirmed_payments)::value_type *> payments;
+  payments.reserve(m_unconfirmed_payments.size());
+  for (const auto &p: m_unconfirmed_payments)
+    payments.push_back(&p);
+  std::sort(payments.begin(), payments.end(), [](const auto *a, const auto *b) {
+    return a->second.m_scan_order < b->second.m_scan_order;
+  });
+
+  // Replay in scan order: only the largest unspent output for each one-time key is usable.
+  // Use current confirmed outputs and all pool payments, even when the caller filters accounts.
+  std::unordered_map<crypto::public_key, uint64_t> received;
+  for (const auto *p: payments)
+  {
+    pool_payment_details payment{p->second.m_pd, p->second.m_double_spend_seen};
+    if (!p->second.m_received_outputs.empty())
+    {
+      payment.m_pd.m_amount = 0;
+      payment.m_pd.m_amounts.clear();
+    }
+    for (const auto &out: p->second.m_received_outputs)
+    {
+      auto entry = received.emplace(out.first, 0);
+      uint64_t &amount = entry.first->second;
+      if (entry.second)
+      {
+        const auto it = m_pub_keys.find(out.first);
+        if (it != m_pub_keys.end())
+        {
+          const transfer_details &td = m_transfers.at(it->second);
+          amount = td.m_spent ? std::numeric_limits<uint64_t>::max() : td.amount();
+        }
+      }
+      if (out.second > amount)
+      {
+        const uint64_t extra = out.second - amount;
+        payment.m_pd.m_amount += extra;
+        payment.m_pd.m_amounts.push_back(extra);
+        amount = out.second;
+      }
+    }
+    if ((!subaddr_account || *subaddr_account == payment.m_pd.m_subaddr_index.major) &&
+      (subaddr_indices.empty() || subaddr_indices.count(payment.m_pd.m_subaddr_index.minor) == 1))
+      unconfirmed_payments.emplace_back(p->first, std::move(payment));
   }
 }
 //----------------------------------------------------------------------------------------------------

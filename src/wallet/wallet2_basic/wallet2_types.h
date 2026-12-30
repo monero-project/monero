@@ -247,6 +247,9 @@ struct pool_payment_details
 {
     payment_details m_pd;
     bool m_double_spend_seen;
+    // Transient scan data: pool payments are rebuilt after loading the wallet cache.
+    std::vector<std::pair<crypto::public_key, uint64_t>> m_received_outputs;
+    uint64_t m_scan_order = 0;
 };
 
 // GUI Address book
