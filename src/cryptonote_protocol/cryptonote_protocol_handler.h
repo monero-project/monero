@@ -160,7 +160,8 @@ namespace cryptonote
     //----------------------------------------------------------------------------------
     //bool get_payload_sync_data(HANDSHAKE_DATA::request& hshd, cryptonote_connection_context& context);
     void set_sync_state(cryptonote_connection_context& context, cryptonote_connection_context::state state);
-    bool should_drop_connection(cryptonote_connection_context& context, uint32_t next_stripe);
+    std::pair<uint32_t, uint32_t> get_needed_pruning_stripes(uint64_t chain_height, uint64_t want_height) const;
+    bool should_drop_connection(cryptonote_connection_context& context, uint32_t next_stripe, uint64_t needed_height);
     void send_initial_chain_request(cryptonote_connection_context& context);
     void send_chain_request(cryptonote_connection_context& context, NOTIFY_REQUEST_CHAIN::request& request);
     enum class peer_rotation { none, outgoing, flush_spans };
