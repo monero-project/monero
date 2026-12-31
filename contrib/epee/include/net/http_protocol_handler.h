@@ -127,7 +127,6 @@ namespace net_utils
 				http_body_transfer_measure,//mean "Content-Length" valid
 				http_body_transfer_chunked_instead_measure, 
 				http_body_transfer_connection_close,
-				http_body_transfer_multipart,
 				http_body_transfer_undefined
 			};
 
