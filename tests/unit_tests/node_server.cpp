@@ -2843,6 +2843,11 @@ namespace
     static_cast<epee::net_utils::connection_context_base&>(context) =
       epee::net_utils::connection_context_base{id, address, false, false};
   }
+
+  void set_incoming(epee::net_utils::connection_context_base& context)
+  {
+    context = {context.m_connection_id, context.m_remote_address, true, context.m_ssl};
+  }
 }
 
 TEST(cryptonote_protocol_handler, hidden_peers_do_not_select_sync_pruning_stripe)
@@ -2913,6 +2918,12 @@ TEST(cryptonote_protocol_handler, pruning_stripe_selection_checks_peer_heights)
   peers.back().m_remote_blockchain_height = boundary;
   EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 2u);
   peers.back().m_remote_blockchain_height = boundary + 1;
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 1u);
+
+  // Inbound peers do not cover either stripe when choosing an outgoing connection.
+  set_incoming(peers.back());
+  EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 2u);
+  set_incoming(peers.front());
   EXPECT_EQ(handler.get_next_needed_pruning_stripe().second, 1u);
 }
 
@@ -3924,6 +3935,31 @@ TEST(cryptonote_protocol_handler, pruned_sync_falls_back_to_available_full_data)
     ASSERT_FALSE(request.blocks.empty());
     EXPECT_EQ(request.blocks.front(), pruning_test_hash(fixture.core.current_height));
     EXPECT_EQ(fixture.p2p.drops, 0u);
+  }
+}
+
+TEST(cryptonote_protocol_handler, incoming_peer_does_not_prevent_outgoing_stripe_rotation)
+{
+  for (const bool incoming : {false, true})
+  {
+    SCOPED_TRACE(incoming);
+    pruning_test_fixture fixture;
+    fixture.core.pruning_seed = tools::make_pruning_seed(6, CRYPTONOTE_PRUNING_LOG_STRIPES);
+    fixture.second_peer.m_pruning_seed = fixture.core.pruning_seed;
+    set_incoming(fixture.second_peer);
+    if (incoming)
+      set_incoming(fixture.peer);
+    ASSERT_TRUE(fixture.init());
+    fixture.handler.set_max_out_peers(epee::net_utils::zone::public_, incoming ? 0 : 1);
+
+    // Only the outgoing peer can free a slot for the missing stripe.
+    ASSERT_TRUE(fixture.receive_chain(fixture.peer));
+    EXPECT_EQ(fixture.p2p.drops, incoming ? 0u : 1u);
+
+    // We can still download from the incoming peer on our stripe.
+    ASSERT_TRUE(fixture.receive_chain(fixture.second_peer));
+    ASSERT_EQ(fixture.p2p.requests.size(), 1u);
+    EXPECT_EQ(fixture.p2p.requests.front().first, fixture.second_peer.m_connection_id);
   }
 }
 
