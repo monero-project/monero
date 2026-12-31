@@ -11020,6 +11020,19 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
   boost::unique_lock<hw::device> hwdev_lock (hwdev);
   hw::reset_mode rst(hwdev);  
 
+  // Reject conflicting address types before merging destinations or splitting the payment.
+  if (dsts.size() > 1)
+  {
+    std::unordered_map<account_public_address, size_t> first_index;
+    for (size_t i = 0; i < dsts.size(); ++i)
+    {
+      const auto [it, inserted] = first_index.emplace(dsts[i].addr, i);
+      THROW_WALLET_EXCEPTION_IF(!inserted && dsts[it->second].is_subaddress != dsts[i].is_subaddress,
+        error::wallet_internal_error, "destinations[" + std::to_string(it->second) + "] and destinations[" +
+        std::to_string(i) + "] use the same keys for a standard address and a subaddress");
+    }
+  }
+
   auto original_dsts = dsts;
 
   std::vector<std::pair<uint32_t, std::vector<size_t>>> unused_transfers_indices_per_subaddr;
