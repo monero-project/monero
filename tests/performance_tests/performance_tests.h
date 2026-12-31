@@ -70,7 +70,7 @@ private:
 
 struct Params final
 {
-  TimingsDatabase td;
+  std::shared_ptr<TimingsDatabase> td;
   bool verbose;
   bool stats;
   unsigned loop_multiplier;
@@ -240,35 +240,35 @@ bool run_test(const std::string &filter, ParamsT &params_shuttle, const char* te
      unit = "µs";
 #endif
     }
-    const auto quantiles = runner.get_quantiles(10);
-    double min = runner.get_min();
-    double max = runner.get_max();
-    double med = runner.get_median();
-    double mean = runner.get_mean();
-    double stddev = runner.get_stddev();
-    double npskew = runner.get_non_parametric_skew();
-
-    const TimingsDatabase::instance* prev_instance = params.td.get_most_recent(test_name);
-    params.td.add(test_name, {time(NULL), runner.get_size(), min, max, mean, med, stddev, npskew, quantiles});
-
     std::cout << (params.verbose ? "  time per call: " : " ") << time_per_call << " " << unit << "/call" << (params.verbose ? "\n" : "");
     if (params.stats)
     {
+      const auto quantiles = runner.get_quantiles(10);
+      double min = runner.get_min();
+      double max = runner.get_max();
+      double med = runner.get_median();
+      double mean = runner.get_mean();
+      double stddev = runner.get_stddev();
+      double npskew = runner.get_non_parametric_skew();
+
       uint64_t mins = min / scale;
       uint64_t meds = med / scale;
       uint64_t p95s = quantiles[9] / scale;
       uint64_t stddevs = stddev / scale;
       std::string cmp;
+      const auto *prev_instance = params.td ? params.td->get_most_recent(test_name) : nullptr;
       if (prev_instance)
       {
         if (!runner.is_same_distribution(prev_instance->npoints, prev_instance->mean, prev_instance->stddev))
         {
-          double pc = fabs(100. * (prev_instance->mean - runner.get_mean()) / prev_instance->mean);
+          double pc = fabs(100. * (prev_instance->mean - mean) / prev_instance->mean);
           cmp = ", " + std::to_string(pc) + "% " + (mean > prev_instance->mean ? "slower" : "faster");
         }
         cmp += "  -- " + std::to_string(prev_instance->mean);
       }
       std::cout << " (min " << mins << " " << unit << ", 90th " << p95s << " " << unit << ", median " << meds << " " << unit << ", std dev " << stddevs << " " << unit << ")" << cmp;
+      if (params.td)
+        params.td->add(test_name, {time(NULL), runner.get_size(), min, max, mean, med, stddev, npskew, quantiles});
     }
     std::cout << std::endl;
   }

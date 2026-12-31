@@ -87,7 +87,7 @@ int main(int argc, char** argv)
   const command_line::arg_descriptor<bool> arg_verbose = { "verbose", "Verbose output", false };
   const command_line::arg_descriptor<bool> arg_stats = { "stats", "Including statistics (min/median)", false };
   const command_line::arg_descriptor<unsigned> arg_loop_multiplier = { "loop-multiplier", "Run for that many times more loops", 1 };
-  const command_line::arg_descriptor<std::string> arg_timings_database = { "timings-database", "Keep timings history in a file" };
+  const command_line::arg_descriptor<std::string> arg_timings_database = { "timings-database", "Keep timings history in a file (requires --stats)" };
   command_line::add_arg(desc_options, arg_filter);
   command_line::add_arg(desc_options, arg_verbose);
   command_line::add_arg(desc_options, arg_stats);
@@ -111,11 +111,12 @@ int main(int argc, char** argv)
   const std::string filter = tools::glob_to_regex(command_line::get_arg(vm, arg_filter));
   const std::string timings_database = command_line::get_arg(vm, arg_timings_database);
   Params core_params;
-  if (!timings_database.empty())
-    core_params.td = TimingsDatabase(timings_database);
   core_params.verbose = command_line::get_arg(vm, arg_verbose);
   core_params.stats = command_line::get_arg(vm, arg_stats);
   core_params.loop_multiplier = command_line::get_arg(vm, arg_loop_multiplier);
+
+  if (core_params.stats && !timings_database.empty())
+    core_params.td = std::make_shared<TimingsDatabase>(timings_database);
 
   ParamsShuttle p{core_params};
 
