@@ -937,14 +937,6 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
   CURSOR(tx_indices)
 
   MDB_val_set(val_tx_id, tx_id);
-  MDB_val_set(val_h, tx_hash);
-  result = mdb_cursor_get(m_cur_tx_indices, (MDB_val *)&zerokval, &val_h, MDB_GET_BOTH);
-  if (result == 0) {
-    txindex *tip = (txindex *)val_h.mv_data;
-    throw1(TX_EXISTS(std::string("Attempting to add transaction that's already in the db (tx id ").append(boost::lexical_cast<std::string>(tip->data.tx_id)).append(")").c_str()));
-  } else if (result != MDB_NOTFOUND) {
-    throw1(DB_ERROR(lmdb_error(std::string("Error checking if tx index exists for tx hash ") + epee::string_tools::pod_to_hex(tx_hash) + ": ", result).c_str()));
-  }
 
   txindex ti;
   ti.key = tx_hash;
@@ -952,10 +944,14 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
   ti.data.unlock_time = tx.unlock_time;
   ti.data.block_id = m_height;  // we don't need blk_hash since we know m_height
 
-  val_h.mv_size = sizeof(ti);
-  val_h.mv_data = (void *)&ti;
-
-  result = mdb_cursor_put(m_cur_tx_indices, (MDB_val *)&zerokval, &val_h, 0);
+  MDB_val_set(val_h, ti);
+  result = mdb_cursor_put(m_cur_tx_indices, (MDB_val *)&zerokval, &val_h, MDB_NODUPDATA);
+  if (result == MDB_KEYEXIST)
+  {
+    uint64_t existing_id;
+    if (tx_exists(tx_hash, existing_id))
+      throw1(TX_EXISTS(std::string("Attempting to add transaction that's already in the db (tx id ").append(boost::lexical_cast<std::string>(existing_id)).append(")").c_str()));
+  }
   if (result)
     throw0(DB_ERROR(lmdb_error("Failed to add tx data to db transaction: ", result).c_str()));
 
