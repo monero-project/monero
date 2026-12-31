@@ -131,7 +131,7 @@ def kill():
     except: pass
 
 # wait for error/startup
-startup_timeout = 10
+startup_timeout = 30
 deadline = time.monotonic() + startup_timeout
 for port in ports:
   addr = ('127.0.0.1', port)
