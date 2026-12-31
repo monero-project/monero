@@ -6567,7 +6567,7 @@ void wallet2::rewrite(const std::string& wallet_name, const epee::wipeable_strin
   // Update the background keys file when we rewrite the main wallet keys file
   if (m_background_sync_type == BackgroundSyncCustomPassword && m_custom_background_key)
   {
-    const std::string background_keys_filename = make_background_keys_file_name(wallet_name);
+    const std::string background_keys_filename = make_background_keys_file_name(m_wallet_file);
     if (!lock_background_keys_file(background_keys_filename))
     {
       LOG_ERROR("Background keys file " << background_keys_filename << " is opened by another wallet program and cannot be rewritten");
