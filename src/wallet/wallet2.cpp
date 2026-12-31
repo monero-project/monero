@@ -2036,6 +2036,10 @@ void wallet2::scan_tx(const std::unordered_set<crypto::hash> &txids)
   THROW_WALLET_EXCEPTION_IF(m_background_syncing || m_is_background_wallet, error::wallet_internal_error,
     "cannot scan tx from background wallet");
 
+  const epee::scope_guard keys_reencryptor([this]() {
+    m_encrypt_keys_after_refresh.reset();
+  });
+
   // Get the transactions from daemon in batches sorted lowest height to highest
   tx_entry_data txs_to_scan = get_tx_entries(txids);
   if (txs_to_scan.tx_entries.empty())
@@ -4136,6 +4140,10 @@ void wallet2::update_pool_state_from_pool_data(bool incremental, const std::vect
 void wallet2::process_pool_state(const std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> &txs)
 {
   MTRACE("process_pool_state start");
+  const epee::scope_guard keys_reencryptor([this]() {
+    m_encrypt_keys_after_refresh.reset();
+  });
+
   bool complete = false;
   const epee::scope_guard reset_pool_on_failure([&]() {
     if (!complete)
