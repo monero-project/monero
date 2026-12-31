@@ -796,6 +796,9 @@ if(USE_HARDENING)
     set(CXX_SECURITY_FLAGS "${CXX_SECURITY_FLAGS} -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2")
   endif()
 
+  # C++ standard library: abort if e.g. the index of a vector is out of range (libstdc++, libc++ >= 18)
+  set(CXX_SECURITY_FLAGS "${CXX_SECURITY_FLAGS} -D_GLIBCXX_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST")
+
   # warnings
   add_c_flag_if_supported(-Wformat C_SECURITY_FLAGS)
   add_cxx_flag_if_supported(-Wformat CXX_SECURITY_FLAGS)
