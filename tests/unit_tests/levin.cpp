@@ -293,7 +293,8 @@ namespace
         virtual void on_connection_new(cryptonote::levin::detail::p2p_context& context) override final
         {
             if (notifier)
-                notifier->on_handshake_complete(context.m_connection_id, context.m_is_income, false);
+                notifier->on_handshake_complete(context.m_connection_id, context.m_is_income,
+                    context.support_flags & P2P_SUPPORT_FLAG_TX_RELAY_V2);
         }
 
         virtual void on_connection_close(cryptonote::levin::detail::p2p_context& context) override final
@@ -369,9 +370,11 @@ namespace
 
         cryptonote::levin::connections& get_connections() noexcept { return *connections_; }
 
-        void add_connection(const bool is_incoming)
+        void add_connection(const bool is_incoming, const bool tx_relay_v2 = false)
         {
             contexts_.emplace_back(std::make_shared<test_connection>(io_service_, *connections_, random_generator_, is_incoming));
+            if (tx_relay_v2)
+                contexts_.back()->context.support_flags |= P2P_SUPPORT_FLAG_TX_RELAY_V2;
             connections_->after_init_connection(contexts_.back());
             EXPECT_TRUE(connection_ids_.emplace(contexts_.back()->get_id()).second);
             EXPECT_EQ(connection_ids_.size(), connections_->get_connections_count());
@@ -706,6 +709,109 @@ TEST_F(levin_notify, fluff_without_padding)
             EXPECT_TRUE(notification.dandelionpp_fluff);
         }
     }
+}
+
+TEST_F(levin_notify, fluff_skips_hashes_advertised_by_each_v2_peer)
+{
+    const auto notifier = make_notifier(0, true, false);
+    add_connection(true, true);
+    add_connection(false, true);
+    add_connection(true); // legacy
+
+    const std::vector<cryptonote::blobdata> txs{"a", "b"};
+    const auto hashes = mock_tx_hashes(2);
+    notifier->on_tx_pool_hash(contexts_[0]->get_id(), {hashes[0]});
+    notifier->on_tx_pool_hash(contexts_[2]->get_id(), hashes);
+    ASSERT_TRUE(notifier->send_txs(txs, mock_tx_hashes(2), {}, cryptonote::relay_method::fluff));
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+
+    EXPECT_EQ(txs, events_.take_relayed(cryptonote::relay_method::fluff));
+    ASSERT_EQ(1u, contexts_[0]->process_send_queue());
+    EXPECT_EQ(std::vector<crypto::hash>{hashes[1]}, receiver_.get_notification<cryptonote::NOTIFY_TX_POOL_HASH>().second.t);
+    ASSERT_EQ(1u, contexts_[1]->process_send_queue());
+    EXPECT_EQ(hashes, receiver_.get_notification<cryptonote::NOTIFY_TX_POOL_HASH>().second.t);
+    ASSERT_EQ(1u, contexts_[2]->process_send_queue());
+    EXPECT_EQ(txs, receiver_.get_notification<cryptonote::NOTIFY_NEW_TRANSACTIONS>().second.txs);
+}
+
+TEST_F(levin_notify, fluff_rechecks_hashes_advertised_before_flush)
+{
+    const auto notifier = make_notifier(0, true, false);
+    add_connection(true, true);
+    add_connection(false, true);
+
+    const std::vector<cryptonote::blobdata> txs{"a", "b"};
+    const auto hashes = mock_tx_hashes(2);
+    ASSERT_TRUE(notifier->send_txs(txs, mock_tx_hashes(2), {}, cryptonote::relay_method::fluff));
+    // Dispatch to the same strand after queueing but before running the timer.
+    notifier->on_tx_pool_hash(contexts_[0]->get_id(), hashes);
+    notifier->on_tx_pool_hash(contexts_[1]->get_id(), {hashes[1]});
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+
+    EXPECT_EQ(txs, events_.take_relayed(cryptonote::relay_method::fluff));
+    EXPECT_EQ(0u, contexts_[0]->process_send_queue());
+    ASSERT_EQ(1u, contexts_[1]->process_send_queue());
+    EXPECT_EQ(std::vector<crypto::hash>{hashes[0]}, receiver_.get_notification<cryptonote::NOTIFY_TX_POOL_HASH>().second.t);
+}
+
+TEST_F(levin_notify, fluff_bounds_advertised_hashes_per_connection)
+{
+    const auto notifier = make_notifier(0, true, false);
+    add_connection(true, true);
+    const auto& id = contexts_.front()->get_id();
+    const crypto::hash old{1};
+    std::vector<crypto::hash> inventory(4096);
+    for (std::size_t i = 0; i < inventory.size(); ++i)
+        std::memcpy(inventory[i].data + 1, &i, sizeof(i));
+
+    // A hash skipped at queue time must stay out of the pending batch even
+    // when a full cache of newer announcements arrives before the flush.
+    notifier->on_tx_pool_hash(id, {old});
+    ASSERT_TRUE(notifier->send_txs({"a"}, {old}, {}, cryptonote::relay_method::fluff));
+    notifier->on_tx_pool_hash(id, inventory);
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+    EXPECT_EQ(std::vector<cryptonote::blobdata>{"a"}, events_.take_relayed(cryptonote::relay_method::fluff));
+    EXPECT_EQ(0u, contexts_.front()->process_send_queue());
+
+    const std::vector<cryptonote::blobdata> txs{"a", "b", "c"};
+    ASSERT_TRUE(notifier->send_txs(txs, {old, inventory.front(), inventory.back()}, {}, cryptonote::relay_method::fluff));
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+    EXPECT_EQ(txs, events_.take_relayed(cryptonote::relay_method::fluff));
+    ASSERT_EQ(1u, contexts_.front()->process_send_queue());
+    EXPECT_EQ(std::vector<crypto::hash>{old}, receiver_.get_notification<cryptonote::NOTIFY_TX_POOL_HASH>().second.t);
+}
+
+TEST_F(levin_notify, fluff_forgets_advertised_hashes_on_disconnect)
+{
+    const auto notifier = make_notifier(0, true, false);
+    add_connection(true, true);
+    const auto& id = contexts_.front()->get_id();
+    const std::vector<cryptonote::blobdata> txs{"a"};
+    notifier->on_tx_pool_hash(id, mock_tx_hashes(1));
+    ASSERT_TRUE(notifier->send_txs(txs, mock_tx_hashes(1), {}, cryptonote::relay_method::fluff));
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+    EXPECT_EQ(txs, events_.take_relayed(cryptonote::relay_method::fluff));
+    EXPECT_EQ(0u, contexts_.front()->process_send_queue());
+
+    notifier->on_connection_close(id);
+    notifier->on_handshake_complete(id, true, true);
+    ASSERT_TRUE(notifier->send_txs(txs, mock_tx_hashes(1), {}, cryptonote::relay_method::fluff));
+    io_service_.poll();
+    notifier->run_fluff();
+    io_service_.poll();
+    EXPECT_EQ(txs, events_.take_relayed(cryptonote::relay_method::fluff));
+    ASSERT_EQ(1u, contexts_.front()->process_send_queue());
+    EXPECT_EQ(mock_tx_hashes(1), receiver_.get_notification<cryptonote::NOTIFY_TX_POOL_HASH>().second.t);
 }
 
 TEST_F(levin_notify, stem_without_padding)

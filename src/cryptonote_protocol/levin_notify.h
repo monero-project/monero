@@ -106,6 +106,9 @@ namespace levin
     void on_handshake_complete(const boost::uuids::uuid &id, bool is_income, bool tx_relay_v2);
     void on_connection_close(const boost::uuids::uuid &id);
 
+    //! Suppress redundant fluff announcements to the connection that advertised these hashes.
+    void on_tx_pool_hash(const boost::uuids::uuid& id, const std::vector<crypto::hash>& hashes);
+
     //! Run the logic for the next epoch immediately. Only use in testing.
     void run_epoch();
 

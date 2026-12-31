@@ -55,6 +55,7 @@ namespace nodetool
     virtual ~i_p2p_endpoint() = default;
     virtual bool relay_notify_to_list(int command, epee::levin::message_writer message, std::vector<std::pair<epee::net_utils::zone, boost::uuids::uuid>> connections)=0;
     virtual epee::net_utils::zone send_txs(std::vector<cryptonote::blobdata> txs, std::vector<crypto::hash> &&tx_hashes, const epee::net_utils::zone origin, const boost::uuids::uuid& source, cryptonote::relay_method tx_relay)=0;
+    virtual void on_tx_pool_hash(const epee::net_utils::connection_context_base& context, const std::vector<crypto::hash>& hashes)=0;
     virtual bool invoke_notify_to_peer(int command, epee::levin::message_writer message, const epee::net_utils::connection_context_base& context)=0;
     virtual bool drop_connection(const epee::net_utils::connection_context_base& context)=0;
     virtual void request_callback(const epee::net_utils::connection_context_base& context)=0;
@@ -82,6 +83,7 @@ namespace nodetool
     {
       return epee::net_utils::zone::invalid;
     }
+    virtual void on_tx_pool_hash(const epee::net_utils::connection_context_base&, const std::vector<crypto::hash>&) {}
     virtual bool invoke_notify_to_peer(int command, epee::levin::message_writer message, const epee::net_utils::connection_context_base& context)
     {
       return true;
