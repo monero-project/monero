@@ -36,11 +36,11 @@
 #include "address_book.h"
 #include "subaddress.h"
 #include "subaddress_account.h"
-#include "wallet_ssl_options.h"
 #include "common_defines.h"
 #include "common/util.h"
 #include "scope_guard.h"
 #include "multisig/multisig_account.h"
+#include "ssl_options.h"
 
 #include "mnemonics/electrum-words.h"
 #include "mnemonics/english.h"
@@ -2701,16 +2701,13 @@ void WalletImpl::pendingTxPostProcess(PendingTransactionImpl * pending)
 
 bool WalletImpl::doInit(const string &daemon_address, const std::string &proxy_address, uint64_t upper_transaction_size_limit, bool ssl)
 {
-    // The trusted-daemon decision was taken after init() below; it is taken here
-    // instead so it can be passed explicitly, which keeps it the fifth argument's
-    // value now that the sixth is named. `ssl` is not consulted: it never selected
-    // anything, because autodetect already tries TLS first and falls back. The one
-    // thing that changes is a .onion or .i2p daemon, where the handshake cannot
-    // succeed and is now skipped.
-    (void)ssl;
+    // Whether the daemon is this machine's is decided once, before the wallet is
+    // initialised, and the same answer goes to wallet2 and to setTrustedDaemon
+    // below. Until now wallet2 was left on its default of trusted, and a remote
+    // node was treated as trusted for as long as it took to correct it afterwards.
     const bool trusted_daemon = Utils::isAddressLocal(daemon_address);
     if (!m_wallet->init(daemon_address, m_daemon_login, proxy_address, upper_transaction_size_limit,
-          trusted_daemon, wallet_api::daemon_ssl_options(daemon_address)))
+                        trusted_daemon, Utils::sslOptionsForDaemon(daemon_address, ssl)))
        return false;
 
     // in case new wallet, this will force fast-refresh (pulling hashes instead of blocks)
