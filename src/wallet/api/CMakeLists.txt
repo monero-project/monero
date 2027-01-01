@@ -37,6 +37,7 @@ set(wallet_api_sources
   transaction_history.cpp
   pending_transaction.cpp
   utils.cpp
+  ssl_options.cpp
   address_book.cpp
   subaddress.cpp
   subaddress_account.cpp

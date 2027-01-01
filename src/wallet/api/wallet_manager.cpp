@@ -30,6 +30,7 @@
 
 
 #include "wallet_manager.h"
+#include "ssl_options.h"
 #include "wallet.h"
 #include "common_defines.h"
 #include "common/dns_utils.h"
@@ -244,7 +245,10 @@ std::string WalletManagerImpl::errorString() const
 
 void WalletManagerImpl::setDaemonAddress(const std::string &address)
 {
-    m_http_client.set_server(address, std::nullopt);
+    // The manager's own client is used before a wallet exists, so it follows the
+    // same address rule the wallet does rather than leaving every address on
+    // autodetect.
+    m_http_client.set_server(address, std::nullopt, Utils::sslOptionsForDaemon(address, false));
 }
 
 bool WalletManagerImpl::connected(uint32_t *version)
