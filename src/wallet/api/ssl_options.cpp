@@ -69,9 +69,11 @@ epee::net_utils::ssl_options_t sslOptionsForDaemon(const std::string &daemon_add
 {
     // An empty address is not a hidden service and states no scheme. wallet2 turns
     // it into http://localhost further down, so the answer here is the one every
-    // caller gets today.
+    // caller gets today unless the caller asked for TLS: use_ssl still decides.
     if (daemon_address.empty())
-        return epee::net_utils::ssl_options_t{epee::net_utils::ssl_support_t::e_ssl_support_autodetect};
+        return epee::net_utils::ssl_options_t{use_ssl
+            ? epee::net_utils::ssl_support_t::e_ssl_support_enabled
+            : epee::net_utils::ssl_support_t::e_ssl_support_autodetect};
 
     // parse_url keeps the scheme as it was typed, so "HTTPS://" arrives here as
     // "HTTPS" and a case-sensitive comparison would miss it. It also decides what
