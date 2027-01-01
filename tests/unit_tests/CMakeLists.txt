@@ -105,8 +105,9 @@ set(unit_tests_sources
   vercmp.cpp
   ringdb.cpp
   wallet_pool.cpp
-  wallet_api_ssl_options.cpp
   wallet_storage.cpp
+  wallet_api_ssl_options.cpp
+  ${PROJECT_SOURCE_DIR}/src/wallet/api/ssl_options.cpp
   wipeable_string.cpp
   is_hdd.cpp
   aligned.cpp

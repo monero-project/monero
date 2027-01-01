@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2026, The Monero Project
+// Copyright (c) 2014-2024, The Monero Project
 //
 // All rights reserved.
 //
@@ -26,50 +26,114 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#include "gtest/gtest.h"
+#include "../../src/wallet/api/ssl_options.h"
 
-#include "wallet/api/wallet_ssl_options.h"
+#include <string>
+
+#include "gtest/gtest.h"
 
 namespace
 {
-  epee::net_utils::ssl_support_t support_for(const std::string &address)
-  {
-    return wallet_api::daemon_ssl_options(address).support;
-  }
+using epee::net_utils::ssl_options_t;
+using epee::net_utils::ssl_support_t;
+
+ssl_support_t supportFor(const std::string &address, bool use_ssl)
+{
+    const ssl_options_t options = Monero::Utils::sslOptionsForDaemon(address, use_ssl);
+    return options.support;
+}
 }
 
-TEST(wallet_api_ssl_options, hidden_service_daemons_disable_tls)
+TEST(wallet_api_ssl_options, an_https_address_requires_tls_whatever_the_host_is)
 {
-  // The transport authenticates on these networks, so a handshake cannot succeed.
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("abcdefghijklmnop.onion:18081"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("abcdefghijklmnop.onion"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("http://abcdefghijklmnop.onion:18081"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("xyz.b32.i2p:18081"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("xyz.i2p"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_disabled, support_for("ABCDEF.ONION:18081"));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://node.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://127.0.0.1:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://node.example.com:18081/json_rpc", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://abcdefghijklmnop.onion:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://abcdefghijklmnop.i2p:18081", false));
 }
 
-TEST(wallet_api_ssl_options, clearnet_daemons_keep_autodetect)
+TEST(wallet_api_ssl_options, the_scheme_is_matched_without_its_case)
 {
-  // Nothing here changes: autodetect tries TLS first and falls back to cleartext.
-  for (const char *address : {
-      "127.0.0.1:18081",
-      "localhost:18081",
-      "node.example.org:18081",
-      "node.example.org",
-      "https://node.example.org:18081",
-      "http://127.0.0.1:18081",
-      "",
-    })
-  {
-    EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_autodetect, support_for(address)) << "address: " << address;
-  }
+    // parse_url keeps the scheme as it was typed, so "HTTPS" reaches the rule as
+    // "HTTPS" and a case-sensitive comparison would miss the trigger.
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("HTTPS://node.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("Https://node.example.com:18081", false));
 }
 
-TEST(wallet_api_ssl_options, an_onion_in_the_path_is_not_a_hidden_service)
+TEST(wallet_api_ssl_options, a_malformed_scheme_is_read_the_way_parse_url_reads_it)
 {
-  // Only the host decides. A path or a query that mentions .onion must not turn
-  // TLS off for a clearnet daemon.
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_autodetect, support_for("https://node.example.org/onion"));
-  EXPECT_EQ(epee::net_utils::ssl_support_t::e_ssl_support_autodetect, support_for("node.example.org:18081/onion"));
+    // One slash is not a scheme: parse_url gives no scheme and a host of "https".
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("https:/node.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("https:/abcdefghijklmnop.onion", false));
+}
+
+TEST(wallet_api_ssl_options, an_empty_address_keeps_autodetect)
+{
+    // wallet2 turns an empty address into http://localhost further down, and an
+    // empty string is not a hidden service.
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("", true));
+}
+
+TEST(wallet_api_ssl_options, a_hidden_service_with_no_scheme_does_not_negotiate_tls)
+{
+    EXPECT_EQ(ssl_support_t::e_ssl_support_disabled, supportFor("abcdefghijklmnop.onion:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_disabled, supportFor("abcdefghijklmnop.i2p:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_disabled, supportFor("abcdefghijklmnop.onion", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_disabled, supportFor("ABCDEFGHIJKLMNOP.ONION:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_disabled, supportFor("abcdefghijklmnop.onion:18081/json_rpc", false));
+}
+
+TEST(wallet_api_ssl_options, use_ssl_requires_tls_wherever_it_is_set)
+{
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("abcdefghijklmnop.onion:18081", true));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("abcdefghijklmnop.i2p:18081", true));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("node.example.com:18081", true));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("http://node.example.com:18081", true));
+}
+
+TEST(wallet_api_ssl_options, everything_else_keeps_autodetect)
+{
+    // What every caller gets today, and what monero-gui relies on: it passes false
+    // and connects to https daemons, which stay on autodetect because the address
+    // states the scheme.
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("http://node.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("node.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("127.0.0.1:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("http://[::1]:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("[::1]:18081", false));
+}
+
+TEST(wallet_api_ssl_options, a_port_decides_nothing)
+{
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("node.example.com:443", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("node.example.com:80", false));
+}
+
+TEST(wallet_api_ssl_options, an_ipv6_literal_is_a_host_like_any_other)
+{
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://[::1]:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("[::1]:18081", false));
+}
+
+TEST(wallet_api_ssl_options, a_name_or_path_that_merely_contains_onion_is_not_a_hidden_service)
+{
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("onion.example.com:18081", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("node.example.com:18081/onion", false));
+    EXPECT_EQ(ssl_support_t::e_ssl_support_autodetect, supportFor("notonion:18081", false));
+    // https:// wins on the scheme row for any host, path included.
+    EXPECT_EQ(ssl_support_t::e_ssl_support_enabled, supportFor("https://example.com/onion", false));
+}
+
+TEST(wallet_api_ssl_options, verification_follows_the_support_mode)
+{
+    // Built from the support mode rather than set by hand: system_ca for enabled
+    // and autodetect, none for disabled.
+    EXPECT_EQ(epee::net_utils::ssl_verification_t::system_ca,
+              Monero::Utils::sslOptionsForDaemon("https://node.example.com:18081", false).verification);
+    EXPECT_EQ(epee::net_utils::ssl_verification_t::system_ca,
+              Monero::Utils::sslOptionsForDaemon("node.example.com:18081", false).verification);
+    EXPECT_EQ(epee::net_utils::ssl_verification_t::none,
+              Monero::Utils::sslOptionsForDaemon("abcdefghijklmnop.onion:18081", false).verification);
 }
