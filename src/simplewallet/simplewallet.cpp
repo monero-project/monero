@@ -79,6 +79,7 @@
 #include <climits>
 #else
 #include <fcntl.h>
+#include <termios.h>
 #include <unistd.h>
 #include <thread>
 #endif
@@ -3772,6 +3773,7 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
 {
   const epee::scope_guard scope_exit_handler([&](){
     m_electrum_seed.wipe();
+    m_recovery_key.scrub();
   });
 
   const std::string wallet_dir = command_line::get_arg(vm, arg_wallet_dir);
@@ -10547,6 +10549,11 @@ int main(int argc, char* argv[])
   {
     return 0;
   }
+
+#ifndef _WIN32
+  // Drop unread input on exit, e.g. the rest of a multi-line paste, so it can't reach the shell.
+  const epee::scope_guard flush_stdin_guard([](){ if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH); });
+#endif
 
   cryptonote::simple_wallet w;
   const bool r = w.init(*vm);
