@@ -1035,6 +1035,16 @@ bool get_pruned_tx(const cryptonote::COMMAND_RPC_GET_TRANSACTIONS::entry &entry,
     CHECK_AND_ASSERT_MES(epee::string_tools::hex_to_pod(entry.prunable_hash, ph), false, "Failed to parse prunable hash");
     CHECK_AND_ASSERT_MES(epee::string_tools::parse_hexstr_to_binbuff(entry.pruned_as_hex, bd), false, "Failed to parse pruned data");
     CHECK_AND_ASSERT_MES(parse_and_validate_tx_base_from_blob(bd, tx), false, "Invalid base tx data");
+    // Older daemons return v1 coinbases in split form even when no pruning was
+    // requested. A coinbase has no prunable data, so its base is the full tx.
+    if (tx.version == 1 && tx.is_coinbase())
+    {
+      CHECK_AND_ASSERT_MES(cryptonote::parse_and_validate_tx_from_blob(bd, tx), false, "Invalid coinbase tx data");
+      tx_hash = cryptonote::get_transaction_hash(tx);
+      CHECK_AND_ASSERT_MES(entry.tx_hash.empty() || epee::string_tools::pod_to_hex(tx_hash) == entry.tx_hash, false,
+          "Response claims a different hash than the data yields");
+      return true;
+    }
     // only v2 txes can calculate their txid after pruned
     if (bd[0] > 1)
     {
@@ -1837,16 +1847,21 @@ wallet2::tx_entry_data wallet2::get_tx_entries(const std::unordered_set<crypto::
       ++it;
     }
 
+    bool trusted_daemon;
     {
       const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+      trusted_daemon = m_trusted_daemon;
       bool r = epee::net_utils::invoke_http_json("/gettransactions", req, res, *m_http_client, rpc_timeout);
       THROW_WALLET_EXCEPTION_IF(!r, error::wallet_internal_error, "Failed to get transaction from daemon");
       THROW_WALLET_EXCEPTION_IF(res.txs.size() != req.txs_hashes.size(), error::wallet_internal_error, "Failed to get transaction from daemon");
     }
 
+    const size_t first_entry = tx_entries.tx_entries.size();
+    std::vector<size_t> pruned_v1_indices;
     auto expected_txid = expected_txid_begin;
-    for (auto& tx_info : res.txs)
+    for (size_t i = 0; i < res.txs.size(); ++i)
     {
+      auto& tx_info = res.txs[i];
       if (!tx_info.in_pool)
       {
         tx_entries.lowest_height = std::min(tx_info.block_height, tx_entries.lowest_height);
@@ -1859,8 +1874,39 @@ wallet2::tx_entry_data wallet2::get_tx_entries(const std::unordered_set<crypto::
       THROW_WALLET_EXCEPTION_IF(tx_hash != *expected_txid, error::wallet_internal_error, "Failed to get the right transaction from daemon");
       if (!tx_info.in_pool)
         check_output_indices(tx, tx_info.output_indices);
+      if (!trusted_daemon && tx.version == 1 && tx.pruned)
+        pruned_v1_indices.push_back(i);
       ++expected_txid;
       tx_entries.tx_entries.emplace_back(process_tx_entry_t{ std::move(tx_info), std::move(tx), std::move(tx_hash) });
+    }
+
+    if (!pruned_v1_indices.empty())
+    {
+      cryptonote::COMMAND_RPC_GET_TRANSACTIONS::request full_req = AUTO_VAL_INIT(full_req);
+      cryptonote::COMMAND_RPC_GET_TRANSACTIONS::response full_res = AUTO_VAL_INIT(full_res);
+      full_req.decode_as_json = false;
+      full_req.prune = false;
+      for (size_t i : pruned_v1_indices)
+        full_req.txs_hashes.push_back(req.txs_hashes[i]);
+
+      {
+        const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+        bool r = epee::net_utils::invoke_http_json("/gettransactions", full_req, full_res, *m_http_client, rpc_timeout);
+        THROW_WALLET_EXCEPTION_IF(!r || full_res.txs.size() != pruned_v1_indices.size(),
+          error::wallet_internal_error, "Failed to get full v1 transactions from daemon");
+      }
+
+      for (size_t i = 0; i < pruned_v1_indices.size(); ++i)
+      {
+        auto& scanned_tx = tx_entries.tx_entries[first_entry + pruned_v1_indices[i]];
+        cryptonote::transaction full_tx;
+        crypto::hash full_hash;
+        THROW_WALLET_EXCEPTION_IF(!get_pruned_tx(full_res.txs[i], full_tx, full_hash) || full_tx.pruned || full_hash != scanned_tx.tx_hash,
+          error::wallet_internal_error, "Failed to verify v1 transaction from daemon");
+        if (!scanned_tx.tx_entry.in_pool)
+          check_output_indices(full_tx, scanned_tx.tx_entry.output_indices);
+        scanned_tx.tx = std::move(full_tx);
+      }
     }
   }
 
