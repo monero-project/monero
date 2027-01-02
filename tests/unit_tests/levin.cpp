@@ -341,6 +341,19 @@ namespace
         std::shared_ptr<cryptonote::levin::notify> notifier{};
     };
 
+    struct test_io_context : boost::asio::io_context
+    {
+        std::size_t poll()
+        {
+            std::size_t total = 0;
+            std::size_t count;
+            // Boost 1.93 polls the scheduler's task only once per call.
+            while ((count = boost::asio::io_context::poll()) != 0)
+                total += count;
+            return total;
+        }
+    };
+
     class levin_notify : public ::testing::Test
     {
         const std::shared_ptr<cryptonote::levin::connections> connections_;
@@ -390,7 +403,7 @@ namespace
         }
 
         boost::uuids::random_generator random_generator_;
-        boost::asio::io_context io_service_;
+        test_io_context io_service_;
         test_receiver receiver_;
         std::deque<std::shared_ptr<test_connection>> contexts_;
         test_core_events events_;
