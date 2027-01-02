@@ -662,6 +662,8 @@ Install valgrind and run as `valgrind /path/to/monerod`. It will be very slow.
 
 ### LMDB
 
+See [DB_SYNC_MODE](docs/DB_SYNC_MODE.md) for how `--db-sync-mode` and `--db-salvage` work.
+
 Instructions for debugging suspected blockchain corruption as per @HYC
 
 There is an `mdb_stat` command in the LMDB source that can print statistics about the database but it's not routinely built. This can be built with the following command:
