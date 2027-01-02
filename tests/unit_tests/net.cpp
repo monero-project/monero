@@ -65,6 +65,7 @@
 #include "net/host.h"
 #include "net/i2p_address.h"
 #include "net/net_helper.h"
+#include "net/net_ssl.h"
 #include "net/net_utils_base.h"
 #include "net/socks.h"
 #include "net/socks_connect.h"
@@ -1674,6 +1675,52 @@ TEST(get_network_address, i2p)
     EXPECT_EQ(epee::net_utils::address_type::i2p, address->get_type_id());
     EXPECT_STREQ(standard_i2p, address->host_str().c_str());
     EXPECT_EQ(std::string{standard_i2p}, address->str());
+}
+
+TEST(ssl_options, has_strong_verification)
+{
+    const epee::net_utils::ssl_options_t ssl_options{
+        epee::net_utils::ssl_support_t::e_ssl_support_enabled
+    };
+    ASSERT_EQ(epee::net_utils::ssl_verification_t::system_ca, ssl_options.verification);
+
+    // the label is the server's own key, so the transport authenticates it
+    EXPECT_TRUE(ssl_options.has_strong_verification(v3_onion));
+    EXPECT_TRUE(ssl_options.has_strong_verification(v3_onion_2));
+    EXPECT_TRUE(ssl_options.has_strong_verification(b32_i2p));
+    EXPECT_TRUE(ssl_options.has_strong_verification(b32_i2p_2));
+
+    // the host reaches the proxy as written, and an i2p socks proxy only knows lower case
+    EXPECT_FALSE(ssl_options.has_strong_verification(v3_onion_upper));
+    EXPECT_FALSE(ssl_options.has_strong_verification(b32_i2p_upper));
+    EXPECT_FALSE(ssl_options.has_strong_verification(
+        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopn.B32.I2P"));
+
+    // resolved through the router's address book, so it names no destination
+    const std::string b32_under_name = std::string{b32_i2p} + ".i2p";
+    EXPECT_FALSE(ssl_options.has_strong_verification(standard_i2p));
+    EXPECT_FALSE(ssl_options.has_strong_verification(standard_i2p_2));
+    EXPECT_FALSE(ssl_options.has_strong_verification("abc-123.i2p"));
+    EXPECT_FALSE(ssl_options.has_strong_verification(b32_under_name));
+
+    // not a v3 label
+    const std::string short_onion{v3_onion + 1};
+    EXPECT_FALSE(ssl_options.has_strong_verification(v2_onion));
+    EXPECT_FALSE(ssl_options.has_strong_verification(".onion"));
+    EXPECT_FALSE(ssl_options.has_strong_verification(".b32.i2p"));
+    EXPECT_FALSE(ssl_options.has_strong_verification("example.onion"));
+    EXPECT_FALSE(ssl_options.has_strong_verification(short_onion));
+
+    // base32 excludes 0, 1, 8 and 9
+    std::string not_base32{v3_onion};
+    not_base32.at(10) = '1';
+    EXPECT_FALSE(ssl_options.has_strong_verification(not_base32));
+
+    // user certificates verify any host
+    const epee::net_utils::ssl_options_t user_certificates{{}, "/tmp/ca.crt"};
+    ASSERT_EQ(epee::net_utils::ssl_verification_t::user_certificates, user_certificates.verification);
+    EXPECT_TRUE(user_certificates.has_strong_verification(standard_i2p));
+    EXPECT_TRUE(user_certificates.has_strong_verification("example.com"));
 }
 
 TEST(get_network_address, ipv4)
