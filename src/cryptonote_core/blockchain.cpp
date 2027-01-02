@@ -4629,6 +4629,8 @@ bool Blockchain::cleanup_handle_incoming_blocks(bool force_sync)
       }
       else if(m_db_sync_mode == db_sync)
       {
+        m_sync_counter = 0;
+        m_bytes_to_sync = 0;
         store_blockchain();
       }
       else // db_nosync
