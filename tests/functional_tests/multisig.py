@@ -28,9 +28,12 @@
 # STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import glob
 import json
+import os
 import random
 import time
+import uuid
 
 """Test multisig transfers
 """
@@ -60,6 +63,7 @@ class MultisigTest():
 
         print('Testing in-depth transferring with many different multisig setups')
 
+        self.test_wallet_switch()
         self.test_states()
         self.test_nofn_fast_setup()
 
@@ -111,6 +115,67 @@ class MultisigTest():
         print("Mining some blocks")
         daemon = Daemon()
         daemon.generateblocks(address, blocks)
+
+    @classmethod
+    def test_wallet_switch(cls):
+        print('Testing multisig setup with one wallet RPC')
+        wallet = Wallet(idx = 5) # offline wallet RPC
+        prefix = 'multisig-switch-' + uuid.uuid4().hex
+        names = [prefix + '-' + str(i) for i in range(4)]
+        names[2] += '.keys.keys' # exercise a wallet whose cache name ends in .keys
+        password = 'test'
+
+        def make_pair(pair, enable_on_open):
+            info = []
+            for name in pair:
+                wallet.create_wallet(name, password)
+                info.append(wallet.prepare_multisig(enable_multisig_experimental = True).multisig_info)
+
+            next_info = []
+            for name in pair:
+                wallet.open_wallet(name, password, enable_multisig_experimental = enable_on_open)
+                next_info.append(wallet.make_multisig(info, 2, password).multisig_info)
+            wallet.open_wallet(pair[0], password)
+            return next_info
+
+        try:
+            next_info = make_pair(names[:2], True)
+            wallet.exchange_multisig_keys(next_info, password)
+
+            next_info = make_pair(names[2:], False)
+            try:
+                wallet.exchange_multisig_keys(next_info, password)
+            except Exception as e:
+                assert 'multisig is disabled' in str(e)
+            else:
+                assert False, 'multisig should still require explicit opt-in'
+
+            wallet.close_wallet()
+            try:
+                wallet.open_wallet(names[2], 'wrong password', enable_multisig_experimental = True)
+            except Exception:
+                pass
+            else:
+                assert False, 'opening with the wrong password should fail'
+
+            wallet.open_wallet(names[2], password)
+            try:
+                wallet.exchange_multisig_keys(next_info, password)
+            except Exception as e:
+                assert 'multisig is disabled' in str(e)
+            else:
+                assert False, 'the wrong password must not enable multisig'
+
+            wallet.close_wallet()
+            wallet.open_wallet(names[2], password, enable_multisig_experimental = True)
+            wallet.close_wallet()
+            wallet.open_wallet(names[2], password)
+            wallet.exchange_multisig_keys(next_info, password)
+        finally:
+            try: wallet.close_wallet()
+            except: pass
+            for path in glob.glob(os.path.join(os.environ['WALLET_DIRECTORY'], prefix + '-*')):
+                os.remove(path)
 
     # This method sets up N_total wallets with a threshold of M_threshold doing the following steps:
     #   * restore_deterministic_wallet(w/ hardcoded seeds)
